@@ -204,14 +204,6 @@ Shows the same grounding concept through the OpenWebUI integration path
 (`RAGChatService`). Useful for validating that API/UI output preserves
 evidence links, not just CLI output; matching text is not proof of accuracy.
 
-### OpenWebUI grounded example (local results)
-
-![OpenWebUI grounded answer](https://raw.githubusercontent.com/HarinezumIgel/RAG-LCC/main/Documentation/Pics/OpenWebuiGrounded.jpg)
-
-This example shows an OpenWebUI answer with source attribution, including a web
-result. Source links help inspect retrieved evidence but do not prove answer
-accuracy.
-
 ## Documentation hub
 
 - Project overview
