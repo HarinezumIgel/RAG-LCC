@@ -163,7 +163,7 @@ class _Shell:
 
     pretty = types.SimpleNamespace(write=_pretty_write)
     cfg = types.SimpleNamespace(get_str=_cfg_get_str)
-    fileUtils = types.SimpleNamespace(is_safe_delete_path=lambda _path: True)
+    fileUtils = types.SimpleNamespace(is_safe_path=lambda _path: True)
 
     @staticmethod
     def _supports_osc8() -> bool:
@@ -454,7 +454,7 @@ class TestCleanupDir:
         project_root.mkdir()
         outside = tmp_path / "outside"
         outside.mkdir()
-        with pytest.raises(RuntimeError, match="is_safe_delete_path rejected"):
+        with pytest.raises(RuntimeError, match="outside the RAGChat temp store"):
             _mdv._cleanup_dir(
                 str(outside),
                 project_root=str(project_root),
@@ -489,6 +489,22 @@ class TestCleanupDir:
         )
         assert not d.exists()
 
+    def test_cleanup_rejects_home_shorthand_project_root(self, tmp_path, monkeypatch):
+        import Chat.MarkedDocsViewer as _mdv
+
+        home = tmp_path / "home"
+        target = home / "project" / "tmp" / "ragchat" / "rag_marked_12345678"
+        target.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        with pytest.raises(ValueError, match="Home shorthand"):
+            _mdv._cleanup_dir(
+                str(target),
+                project_root=os.path.join("~", "project"),
+                file_utils=_FileUtilsGuard(),
+            )
+        assert target.exists()
+
     def test_refuses_to_delete_shared_or_other_service_temp_roots(self, tmp_path):
         import Chat.MarkedDocsViewer as _mdv
 
@@ -521,7 +537,7 @@ class TestCleanupDir:
         project_root = tmp_path / "project"
         target = project_root / "tmp" / "ragchat" / "run"
         target.mkdir(parents=True)
-        with pytest.raises(RuntimeError, match="is_safe_delete_path rejected"):
+        with pytest.raises(RuntimeError, match="deletion failed"):
             _mdv._cleanup_dir(
                 str(target),
                 project_root=str(project_root),
@@ -542,7 +558,7 @@ class TestCleanupDir:
         monkeypatch.setattr("shutil.rmtree", _fail_rmtree)
 
         root = os.path.splitdrive(os.path.abspath(os.sep))[0] + os.sep
-        with pytest.raises(RuntimeError, match="is_safe_delete_path rejected"):
+        with pytest.raises(RuntimeError, match="outside the RAGChat temp store"):
             _mdv._cleanup_dir(
                 root,
                 project_root=root,
@@ -558,10 +574,11 @@ class TestCleanupDir:
             )
 
         monkeypatch.setattr("shutil.rmtree", _fail_rmtree)
+        monkeypatch.setattr(_mdv.os.path, "exists", lambda _path: True)
 
         root = os.path.splitdrive(os.path.abspath(os.sep))[0] + os.sep
         child = os.path.join(root, "tmp", "ragchat", "rag_marked_x")
-        with pytest.raises(RuntimeError, match="is_safe_delete_path rejected"):
+        with pytest.raises(RuntimeError, match="deletion failed"):
             _mdv._cleanup_dir(
                 child,
                 project_root=root,
@@ -574,7 +591,7 @@ class TestCleanupDir:
         project_root = tmp_path / "project"
         project_root.mkdir()
 
-        with pytest.raises(RuntimeError, match="is_safe_delete_path rejected"):
+        with pytest.raises(RuntimeError, match="outside the RAGChat temp store"):
             _mdv._cleanup_dir(
                 "C:\\",
                 project_root=str(project_root),
@@ -607,6 +624,8 @@ class TestCleanupDir:
         files = list((tmp_path / "tmp" / "ragchat").rglob("source_marked.pdf"))
         assert len(files) == 1
         run_dir = files[0].parent
+        assert list(run_dir.iterdir()) == [files[0]]
+        assert list(run_dir.parent.iterdir()) == [run_dir]
         other_service_dir = tmp_path / "tmp" / "ragchatservice" / "run"
         other_service_dir.mkdir(parents=True)
         (other_service_dir / "keep.dat").write_bytes(b"keep")
@@ -615,7 +634,7 @@ class TestCleanupDir:
         callback, args = registered[0]
         callback(*args)
 
-        assert file_utils.paths == [str(run_dir)]
+        assert str(run_dir) in file_utils.paths
         assert not run_dir.exists()
         assert (other_service_dir / "keep.dat").read_bytes() == b"keep"
 
@@ -638,9 +657,66 @@ class _FileUtilsGuard:
         self.allowed = allowed
         self.paths: list[str] = []
 
-    def is_safe_delete_path(self, path: str) -> bool:
+    def is_safe_path(self, path: str) -> bool:
         self.paths.append(path)
         return self.allowed
+
+    def delete_file_or_dir(self, path: str) -> bool:
+        import shutil
+
+        if not self.is_safe_path(path):
+            return False
+        shutil.rmtree(path)
+        return True
+
+
+class TestStartupSweep:
+    def test_removes_only_matching_directories_via_guard(self, tmp_path):
+        import shutil
+        import Chat.MarkedDocsViewer as viewer
+
+        store = tmp_path / "tmp" / "ragchat"
+        stale = store / "rag_marked_12345678"
+        stale.mkdir(parents=True)
+        (stale / "source.pdf").write_bytes(b"old")
+        unrelated = store / "other"
+        unrelated.mkdir()
+        matching_file = store / "rag_marked_abcdefgh"
+        matching_file.write_bytes(b"keep")
+        deleted: list[str] = []
+
+        class Guard:
+            def is_safe_path(self, path: str) -> bool:
+                return True
+
+            def delete_file_or_dir(self, path: str) -> bool:
+                deleted.append(path)
+                shutil.rmtree(path)
+                return True
+
+        viewer.sweep_marked_documents(str(tmp_path), Guard(), _PrettyRecorder())
+        assert deleted == [str(stale)]
+        assert not stale.exists()
+        assert unrelated.exists()
+        assert matching_file.read_bytes() == b"keep"
+
+    def test_refused_deletion_is_reported(self, tmp_path):
+        import Chat.MarkedDocsViewer as viewer
+
+        stale = tmp_path / "tmp" / "ragchat" / "rag_marked_12345678"
+        stale.mkdir(parents=True)
+        pretty = _PrettyRecorder()
+
+        class Guard:
+            def is_safe_path(self, path: str) -> bool:
+                return True
+
+            def delete_file_or_dir(self, path: str) -> bool:
+                return False
+
+        viewer.sweep_marked_documents(str(tmp_path), Guard(), pretty)
+        assert stale.exists()
+        assert any("Could not remove" in line for line in pretty.lines)
 
 
 class TestOpenGroundedAnswerHtml:

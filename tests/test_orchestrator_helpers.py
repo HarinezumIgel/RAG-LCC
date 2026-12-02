@@ -54,8 +54,13 @@ def _helpers() -> tuple[OrchestratorOverrides, OrchestratorMessages, Any]:
     return overrides, messages, host
 
 
+def _debug_session() -> Any:
+    return SimpleNamespace(debug_level=2800, debug_mode="is")
+
+
 def _query_status(messages: OrchestratorMessages, query: str) -> None:
     messages.write_indexed_stage_query_status(
+        mySession=_debug_session(),
         flow_name="test",
         target_language="de",
         primary_query_source="REWRITTEN_QUERY",
@@ -70,6 +75,66 @@ def _query_status(messages: OrchestratorMessages, query: str) -> None:
         guardrail_disabled_reason="disabled_by_flow",
         indexed_shaping_enabled=False,
     )
+
+
+@pytest.mark.parametrize(
+    ("level", "mode", "visible"),
+    [
+        (0, "le", False),
+        (2799, "le", False),
+        (2800, "le", True),
+        (3000, "le", True),
+        (2800, "is", True),
+        (2900, "is", False),
+        (2800, "ge", True),
+        (2801, "ge", False),
+    ],
+)
+def test_orchestration_progress_and_details_follow_session_debug(
+    level: int,
+    mode: str,
+    visible: bool,
+) -> None:
+    _, messages, host = _helpers()
+    session: Any = SimpleNamespace(debug_level=level, debug_mode=mode)
+
+    messages.trace(session, "stage started")
+    messages.debug_query_step(session, "indexed stage details")
+
+    assert [call[1] for call in host.pretty.calls] == (
+        ["Retrieval Orchestration", "QueryPlan"] if visible else []
+    )
+    assert all(call[3] for call in host.pretty.calls)
+    assert host.pretty.always_on is False
+
+
+def test_orchestration_warnings_and_confidence_survive_disabled_debug() -> None:
+    _, messages, host = _helpers()
+    events: list[dict[str, Any]] = []
+    host.confidence_logger = SimpleNamespace(
+        log_step=lambda _session, **kwargs: events.append(kwargs)
+    )
+    session: Any = SimpleNamespace(debug_level=0, debug_mode="le")
+
+    messages.emit_flow_knob_stage_status(
+        mySession=session,
+        stage_name="Vector",
+        knob_name="run_vector",
+        enabled=True,
+    )
+    messages.warn_indexed_translation_once(
+        session,
+        language="de",
+        category="primary",
+        message="Translation failed",
+        query="example",
+    )
+
+    assert session.orchestration_step_confidence == {"Vector": "PENDING"}
+    assert events[0]["step_name"] == "Vector"
+    assert [(call[0], call[2]) for call in host.pretty.calls] == [
+        ("W", "Translation failed")
+    ]
 
 
 def test_orchestrator_composes_named_helpers() -> None:
@@ -135,12 +200,17 @@ def test_always_on_is_restored_even_when_writing_fails(writer: str, fail: bool) 
     _, messages, host = _helpers()
     host.pretty.fail = fail
     write = getattr(messages, writer)
+    kwargs = (
+        {"mySession": _debug_session()}
+        if writer == "write_retrieval_orchestration"
+        else {}
+    )
 
     if fail:
         with pytest.raises(RuntimeError, match="writer failed"):
-            write(severity="I", message="status")
+            write(severity="I", message="status", **kwargs)
     else:
-        write(severity="I", message="status")
+        write(severity="I", message="status", **kwargs)
 
     assert host.pretty.calls[0][3] is True
     assert host.pretty.always_on is False
@@ -183,7 +253,12 @@ def test_always_on_writers_allow_an_unset_or_read_only_flag(writer: str) -> None
             calls.append((severity, stage, message, kwargs))
 
     host.pretty = _ReadOnlyPretty()
-    getattr(messages, writer)(severity="I", message="read-only", color=None)
+    kwargs = (
+        {"mySession": _debug_session()}
+        if writer == "write_retrieval_orchestration"
+        else {}
+    )
+    getattr(messages, writer)(severity="I", message="read-only", color=None, **kwargs)
     assert calls[0][2:] == ("read-only", {"color": None})
 
     host.pretty = SimpleNamespace(
@@ -191,7 +266,7 @@ def test_always_on_writers_allow_an_unset_or_read_only_flag(writer: str) -> None
             (severity, stage, message, kwargs)
         )
     )
-    getattr(messages, writer)(severity="I", message="unset", color=None)
+    getattr(messages, writer)(severity="I", message="unset", color=None, **kwargs)
     assert calls[1][2:] == ("unset", {"color": None})
 
 
@@ -215,7 +290,9 @@ def test_rerank_fallback_statuses_preserve_flow_and_session_details(
     rescue: bool,
 ) -> None:
     overrides, messages, host = _helpers()
-    session: Any = SimpleNamespace(rerank=session_rerank)
+    session: Any = SimpleNamespace(
+        rerank=session_rerank, debug_level=2800, debug_mode="is"
+    )
     baseline = overrides.resolve_orchestration_flow_profile(session)
     profile = replace(
         baseline,
@@ -271,7 +348,7 @@ def test_trace_preserves_scope_language_and_spacing(
     expected: str,
 ) -> None:
     _, messages, host = _helpers()
-    session: Any = SimpleNamespace()
+    session: Any = _debug_session()
 
     messages.trace(
         session,
@@ -522,7 +599,7 @@ def test_original_indexed_leg_preserves_gate_filter_and_unshaped_query(
 ) -> None:
     _, _, host = _helpers()
     orchestrator = Orchestrator(host)
-    session: Any = SimpleNamespace()
+    session: Any = _debug_session()
     calls: list[dict[str, Any]] = []
     expected_result = IndexedStageResult([], [], [], 0, 0)
 
@@ -537,7 +614,7 @@ def test_original_indexed_leg_preserves_gate_filter_and_unshaped_query(
     result = orchestrator._run_original_query_indexed_leg(
         session,
         original_query_leg=OriginalQueryLeg(leg_enabled, "raw query", "de", "test"),
-        indexed_specs=[("BM25", True, weight, None, 10, None)],
+        indexed_specs=[("BM25", True, weight, None, 1000, None)],
         file_filter={"FileName": "A.txt", "Language": "en"},
     )
 
@@ -564,7 +641,7 @@ def test_nested_deferred_reports_restore_outer_buffer_after_failure() -> None:
             with messages.deferred_indexed_status():
                 _query_status(messages, "inner query")
                 raise RuntimeError("preflight failed")
-        messages.flush_indexed_stage_query_status()
+        messages.flush_indexed_stage_query_status(_debug_session())
 
     assert len(host.pretty.calls) == 1
     assert "outer query" in host.pretty.calls[0][2]
@@ -576,7 +653,7 @@ def test_nested_deferred_reports_restore_outer_buffer_after_failure() -> None:
 
 def test_corpus_language_status_cache_is_owned_by_messages() -> None:
     _, messages, host = _helpers()
-    session: Any = SimpleNamespace()
+    session: Any = _debug_session()
 
     for _ in range(2):
         messages.emit_vector_store_language_status(
@@ -681,7 +758,7 @@ def test_web_prefilters_run_bm25_then_cosine_and_report_dropped_docs() -> None:
         )
     )
     orchestrator = Orchestrator(host)
-    session: Any = SimpleNamespace(query="bees", debug_level=30, debug_mode="ge")
+    session: Any = SimpleNamespace(query="bees", debug_level=3000, debug_mode="ge")
 
     result = orchestrator._apply_web_prefilters(session, ["a", "b", "c"])
 
@@ -711,7 +788,7 @@ def test_native_indexed_leg_merge_returns_docs_and_stats_per_retriever() -> None
         top_k_post_rewrite_query_en=0,
     )
 
-    merged, stats = orchestrator._merge_native_indexed_leg(base, None)
+    merged, stats = orchestrator._merge_native_indexed_leg(_debug_session(), base, None)
     assert merged == {"bm25": base.bm25_docs, "graph": [], "regex": base.regex_docs}
     assert set(stats.values()) == {0} and len(stats) == 9
     assert host.pretty.calls == []
@@ -723,7 +800,9 @@ def test_native_indexed_leg_merge_returns_docs_and_stats_per_retriever() -> None
         top_k_orig_query_en=0,
         top_k_post_rewrite_query_en=0,
     )
-    merged, stats = orchestrator._merge_native_indexed_leg(base, native)
+    merged, stats = orchestrator._merge_native_indexed_leg(
+        _debug_session(), base, native
+    )
     assert [doc.metadata["chunk_id"] for doc in merged["bm25"]] == ["b1", "b2"]
     assert [doc.metadata["chunk_id"] for doc in merged["graph"]] == ["g1"]
     assert (

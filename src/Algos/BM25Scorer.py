@@ -99,7 +99,7 @@ class BM25Scorer(SingletonMixin, ScorerBase):
                     "len": phrase_len,
                 }
             )
-            if DebugHelper.check(self.cfg, 40):
+            if DebugHelper.check(self.cfg, 4000):
                 self.pretty.write(
                     "D",
                     "BM25 Scorer Cache",
@@ -295,7 +295,7 @@ class BM25Scorer(SingletonMixin, ScorerBase):
             f"{compliance_slot}.PIPELINE.{self.algo}.NORM_PERCENTILE"
         )
 
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "D",
                 "BM25 Scorer",
@@ -313,7 +313,7 @@ class BM25Scorer(SingletonMixin, ScorerBase):
             phrase: str = entry.get("phrase", "")
             entry_toks: list[str] = entry.get("toks", []) or []
             overlap: set[str] = qset & set(entry_toks)
-            if DebugHelper.check(self.cfg, 40):
+            if DebugHelper.check(self.cfg, 4000):
                 self.pretty.write(
                     "D",
                     "BM25 Scorer",
@@ -324,7 +324,7 @@ class BM25Scorer(SingletonMixin, ScorerBase):
             raw: float = self._bm25_score_from_entry(
                 query_tokens, entry, idf, avg_len, k1, b
             )
-            if DebugHelper.check(self.cfg, 40):
+            if DebugHelper.check(self.cfg, 4000):
                 self.pretty.write(
                     "D", "BM25 Scorer", f"raw: {raw} min_raw_score: {min_raw_score}"
                 )

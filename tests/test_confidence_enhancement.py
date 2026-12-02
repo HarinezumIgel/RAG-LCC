@@ -101,7 +101,7 @@ def test_modes_keep_scorers_separate_and_preserve_baseline(mode, judge_budget):
         )
         assert llm.call_llm.call_args.kwargs["model"] == "test-model"
         assert llm.call_llm.call_args.kwargs["model_role"] == "_ACTIVE_LLM_JUDGE"
-        assert llm.call_llm.call_args.kwargs["ollama_options"] == {
+        assert llm.call_llm.call_args.kwargs["options"] == {
             "temperature": 0.0,
             "num_ctx": 8192,
         }
@@ -274,7 +274,7 @@ def test_judge_passes_session_window_within_model_limit(
         confidence_evaluator=Mock(),
         token_budget=judge_budget,
     )
-    assert llm.call_llm.call_args.kwargs["ollama_options"] == {
+    assert llm.call_llm.call_args.kwargs["options"] == {
         "temperature": 0.3,
         "num_ctx": expected_window,
     }

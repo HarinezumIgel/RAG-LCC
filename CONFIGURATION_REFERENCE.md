@@ -58,7 +58,7 @@ These are **session settings**, not application-startup flags:
 ```text
 orchestrator_flow=ENGLISH_ALL
 keyword_action_splitter=true
-debug_level=30
+debug_level=3000
 keyword_action_splitter?
 ```
 
@@ -70,24 +70,35 @@ override the flow default; picking a different flow reapplies that flow's defaul
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `max_retrieval_queries` | `8` | Bound local information-need fan-out. |
-| `min_keywords` / `max_keywords` | `3` / `8` | Validate retrieval keyword counts. |
-| `LLM_PARAM` | temperature `0.05`, top_k `10`, top_p `0.9`, num_predict `1024` | Requested decomposition sampling/output parameters; shared model/token-budget resolution determines the effective call limits. |
-| `LLM_PARAM.use_ollama_gpu` | `True` | When `False`, supplies `num_gpu=0` to the existing Ollama call path; does not reconfigure a vLLM server. |
+| `min_keywords` / `max_keywords` | `3` / `8` | Suggested minimum and enforced maximum for retrieval keywords; fewer valid terms are accepted. |
+| `LLM_PARAM` | temperature `0.05`, top_k `10`, top_p `0.9`, num_predict `1024` | Requested decomposition sampling/output parameters; shared model/token-budget resolution determines the effective call limits. GPU use follows the central `OLLAMA_USES_GPU` endpoint switch. |
 
-The JSON result has `retrieval_queries`, `key_words`, `entities`, `action_part`,
-and `answer_instruction`; it has **no `intent` field**. Existing retrieval/intent
-gates remain and run before splitting. Enabled Vector, BM25,
+The JSON result has `subject_query`, `retrieval_queries`, `key_words`, `entities`,
+`action_part`, `answer_instruction`, and boolean `requires_previous_context`;
+it has **no `intent` field**. For a
+follow-up in salient modes, reference resolution runs before splitting and
+normalization preserves its decision. In `last_answer` mode, splitting preserves
+unresolved references and eligible contextual questions consult the latest
+compatible answer. Self-contained split questions skip history rewriting.
+Only the questions are normalized; actions and answer
+instructions are kept unchanged. Retrieval, compliance, and intent gates
+check each resolved question before retrieval.
+Enabled Vector, BM25,
 Graph and Regex retrievers search the information needs; BM25 also gets a keyword-only
 leg when enabled with nonzero weight. Existing language shaping and metadata filters still apply. Decomposition
 replaces MultiQuery paraphrase generation for that turn rather than multiplying
-its fan-out. A warned decomposition failure restores the existing pipeline.
+its fan-out. Decomposition failure stops retrieval and requests clarification.
 Generic action verbs accidentally returned as keywords are removed with an
 explicit warning. The remaining keywords must still satisfy the configured
 count limits; otherwise decomposition fails rather than inventing replacements.
-String lists are deduplicated case-insensitively. Entities must occur in the
-supplied original, translated, or accepted-rewrite text. Invalid JSON, schema,
-counts, or entity grounding cause an explicit warned fallback, not guessed
-replacement fields.
+String lists are deduplicated case-insensitively. Entity grounding compares
+casefolded, whitespace-normalized supplied text. Invalid JSON, schema or counts
+stop splitting with a warning. Ungrounded entities or dropped required references
+trigger one corrective attempt. If only ungrounded entities remain and there is
+no action or history dependency, a single simple question with an explicit noun
+subject and no unresolved reference may use the original question with a warning;
+the rejected decomposition and keywords are discarded. Other failures request
+clarification rather than guessing replacement fields.
 On successful splitting, decomposed needs replace the main local query text;
 local reranking uses the corresponding language-shaped needs and keeps the
 maximum raw relevance score per chunk. Keyword-only chunks are scored against
@@ -98,17 +109,55 @@ The splitter uses `_ACTIVE_LLM_REWRITE_PROMPT` and its `_LLM_REWRITE_PROMPT`
 provider/model configuration in [Config_Models.py](src/Configuration/Config_Models.py).
 There is no separate splitter model selector. It is a non-streaming JSON call
 using shared `LLMCaller`, `TokenBudget`, and `FileUtils.try_parse_json`.
-The prompt receives `original_request`, `translated_request`, and
-`accepted_rewrite`, plus the effective retrieval language. Translation remains
-flow-controlled. Approved previous-turn referents come from the rewrite;
-within-request pronouns follow `enable_pronoun_substitution`.
+The prompt receives `original_request` and the effective retrieval language.
+The optional `translated_request` and `accepted_rewrite` fields are empty in
+the split-first orchestration. Translation remains flow-controlled and follows
+splitting. In that same call, the multilingual splitter classifies the complete
+original request using `requires_previous_context`, before its decomposed
+questions are rewritten. No extra translation or model call is needed, and
+the decision is reset each turn rather than cached across conversations.
+Self-contained requests skip
+history-aware rewriting for every question, including native-language retries,
+so a question such as "the described animals" cannot inherit an unrelated
+previous topic. Genuine follow-ups still resolve previous-turn referents, and
+action-only follow-ups can still inherit the previous validated subject.
+Within-request pronouns follow `enable_pronoun_substitution`.
 
-Splitter input, timing, decomposition, and final-answer instruction
-messages print independently of debug level/mode, using brown text without debug
-indentation. Progress messages have blue bullets; the validated decomposition
-has a green bullet. Decomposition failures and
+Subject-reference checks use the original-language spaCy pipeline. Demonstratives
+use `PronType=Dem`; pronominal adverbs also use the pipeline's `PROAV` tag.
+Interrogatives and explicit noun/partitive groups are distinguished using
+morphology and dependencies, rather than English/German word lists.
+For selector forms missing reliable tags, contextual English seeds ("Which one?"
+and "Which ones?") are translated locally through `SharedHelpers`' strict,
+language-aware Argos cache. A singleton caches the derived surface/lemma forms
+by language and spaCy pipeline, with no synonym expansion. No user text or
+turn-dependent resolution decision is stored in this vocabulary cache.
+Missing or failed seed translations produce a warning and leave grammatical
+checks active; failed translations are not cached as successful vocabulary.
+This hybrid still requires an appropriate spaCy model and translation packages
+for lexical fallback; it does not guarantee support for every language or
+correctness of every model parse.
+
+Splitter diagnostics at debug level 3000 contain only `Query:` lines and `Action:`,
+using brown text without debug indentation. Inputs, answer instructions,
+entities, keywords, and splitter timing are not dumped. Decomposition failures and
 keyword-cleanup warnings retain warning styling. Normal writer redaction and
 explicit quiet-context suppression still apply.
+
+CLI answers and API responses include the **Rendered user query** in the
+query-details block, with a document icon and a literal Markdown code block.
+This is the exact `{input}` passed to the answer prompt: the user request,
+answer/action instructions, resolved subject and any added evidence instruction.
+It excludes the surrounding prompt template and retrieved chunks. Search and
+action icons are plain Unicode, with no terminal escape sequences in API
+notices. The same rendered query is logged in bright brown when the session's
+debug-level-3000 guard is active. It is not shown when retrieval stops for
+clarification, an error, or no results.
+For API answers, the generated answer body is shown under an **Answer** heading
+in a Markdown blockquote; tables and other Markdown are rendered normally, while
+query details, source links, and confidence notices remain outside it. Its visual
+style depends on the client. RAGChat keeps the chat icon on the first terminal
+section and uses pale-brown separator lines for subsequent sections.
 
 Existing fusion, candidate caps, language selection, deduplication, thresholds
 and chunk-selection strategies are preserved; there are no per-query context quotas.
@@ -136,7 +185,7 @@ Escape literal JSON braces as `{{` / `}}`. `action_part=null` omits the
 operation template, not the answer instruction. These templates supplement the
 main answer prompt; the splitter prompt is sent in a separate LLM call.
 
-Standard debug level **30** reports input variants, validated output, local
+Standard debug level **3000** reports input variants, validated output, local
 queries/hit counts, query associations and the final answer instruction.
 No additional splitter turn-summary line is printed. Debug text is not
 answer/history content.
@@ -211,8 +260,8 @@ The answer-only LLM review supports exactly two subjective ratings:
   establish reasoning validity.
 
 The judge sees neither the question nor source evidence. It uses the dedicated
-`_ACTIVE_LLM_JUDGE` model (Qwen2.5 14B Instruct by default), independently of
-the generation model; it can still share the generator's blind spots.
+`_ACTIVE_LLM_JUDGE` model (Qwen2.5 7B Instruct by default), which must differ from
+the `_ACTIVE_LLM` generation model; it can still share the generator's blind spots.
 Accuracy, answer completeness, reasoning validity, and citation support are
 **not assessed**. The judge can return `null` for an unassessable rating;
 that value is displayed as **not assessed** and is not exported as a score.
@@ -229,7 +278,7 @@ failure, without inventing ratings.
 | `_CONFIDENCE_LOGGING.emit_pretty` | `True` | Emit selection-confidence diagnostics; does not hide the answer confidence block. |
 | `_CONFIDENCE_LOGGING.csv_enabled` | `True` | Write the flat per-turn CSV. |
 | `_ORCHESTRATION_FLOWS.<flow>.confidence_evaluation` | `"both"` | Flow default; session `confidence_evaluation` overrides it. |
-| `_ACTIVE_LLM_JUDGE` | `"qwen2_5_14b_instruct"` | Dedicated answer-text review model, selected in `Config_Models.py`. |
+| `_ACTIVE_LLM_JUDGE` | `"qwen2_5_7b_instruct"` | Dedicated answer-text review model, selected in `Config_Models.py`; must differ from `_ACTIVE_LLM`. |
 | `_QUALITY_CONFIDENCE.emit_in_answer_block` | `True` | Append explained retrieval diagnostics / answer-text review. |
 | `_QUALITY_CONFIDENCE.judge_temperature` | `0.0` | Sampling temperature for the judge call; `0.0` keeps ratings reproducible. |
 | `_PROMPT_QUALITY_DIMENSION_JUDGE` | JSON-score prompt | Formats the evaluated answer through `{answer}`; literal JSON braces must be doubled. |
@@ -262,6 +311,8 @@ or `avg` scores. These checks are not a replacement for evidence grounding.
 
 Confidence CSV files use the `CONFIDENCE_FLAT` filename suffix to keep the flat
 schema separate from older JSON-based files. Each row represents one query turn.
+RAGChat and RAGChatService report the CSV path at shutdown if this process
+successfully wrote the file; no confidence XLSX is generated.
 Nested settings use dotted column paths, language events use
 `language_detection.<index>.<field>`, and pipeline events use
 `step.<step name>.<occurrence>.<field>` (indices start at 1). Repeated steps are
@@ -346,13 +397,12 @@ where they represent different pipeline stages, even when their text is equal.
 | **Component** | **Options/Values** | **Purpose** |
 |---------------|-------------------|-------------|
 | **Prompt Templates** | `_PROMPT_CHAT`, `_PROMPT_CLASSIFY_MISTRAL` / `_PROMPT_CLASSIFY_LLAMA`, `_PROMPT_CHECK_CHAT_*` / `_PROMPT_CHECK_CLASSIFY_*`, `_PROMPT_TOPIC_DETECT`, `_PROMPT_QUERY_EXPAND` | Controls LLM behavior. CHAT generates answers; CLASSIFY extracts metadata; CHECK validates safety; TOPIC_DETECT analyzes query context; QUERY_EXPAND creates retrieval variants. |
-| **Chat Context** | `use_chat_context`: True, `turns`: 5-10, `max_history_turns`: 3 | Enables conversational memory. `turns` sets max stored turns before pruning; `max_history_turns` limits context sent to query rewriter. |
-| **Topic Summarization** | `TOPIC_SUMMARY_MODE`: "last" / "all" | Controls rolling topic summary sent to the rewriter LLM. "last" uses only the most recent assistant turn; "all" joins all turns (more context but noisier). |
-| **Query Rewriting** | `enabled`: True, `topic_confidence_threshold`: 0.5, `TRANSLATION_BACKEND`: argos/off | Rewrites the query to resolve pronoun/referent dependencies on previous turns. Below confidence threshold, falls back to standalone rewrite. Also normalises non-English queries to English before retrieval. |
+| **Chat Context** | `use_chat_context`: True, `turns`: 5-10, `max_history_turns`: 3 | Enables conversational memory. `turns` sets max stored turns before pruning; `max_history_turns` limits salient referent history. |
+| **Query Rewriting** | `mode`: "salient_fallback", `topic_confidence_threshold`: 0.5, `TRANSLATION_BACKEND`: argos/off | Selects referent resolution and optional latest-answer rewriting. Also normalises non-English queries to English before retrieval. |
 | **Meta-Descriptor Guard** | List of noun heads: "specifications", "details", "overview", … | Blocks under-specified queries whose root noun phrase is a generic descriptor without an entity anchor. Returns a clarification prompt instead of retrieving arbitrary chunks. |
 | **Multi-Query Expansion** | `enabled`: True, `num_variants`: 3, temperature: 0.5 | Generates N alternate phrasings of the query using the LLM, then merges all retrieval pools. Boosts recall by covering synonyms and domain-specific vocabulary the user didn't type. |
 | **Preferred Language** | NLTK language name (e.g. `"english"`, `"german"`) | Declares the user's preferred response language. Used to route translation and adapt prompts. |
-| **Chat History Storage** | `turns`: 5-10, `prune_batch`: 5 | Maximum stored turns before oldest batch is summarized and discarded. Controls conversational memory budget for long sessions. |
+| **Chat History Storage** | `turns`: 5-10, `prune_batch`: 5 | When the per-chat, file and language entry count exceeds `turns`, the oldest batch is joined into one entry before the next turn. No LLM summarization occurs. |
 | **Chunk Near-Dedup** | `enabled`: True, `threshold`: 0.85 (Jaccard) | Removes near-duplicate chunks from the retrieval pool after RRF fusion and before reranking. Keeps only the higher-ranked copy when chunks share ≥ threshold word-token fraction. |
 | **Answer Grounding** | `min_sentence_tokens`: 5, `min_fragment_len`: 12, `min_overlap_window`: 5 | Controls how strictly answer sentences must overlap with retrieved chunk text to be marked as grounded. Lower values accept shorter fragments; higher values require longer contiguous matches. |
 | **Answer Colors** | `highlight`, `answer_mark`, `answer_ansi` in `_MARKED_DOCS_COLORS` | Separate color controls for source-chunk highlighting, grounded-answer Markdown/HTML markup, and CLI ANSI terminal output. |
@@ -383,9 +433,9 @@ where they represent different pipeline stages, even when their text is equal.
 
 | **Component** | **Options/Values** | **Purpose** |
 |---------------|-------------------|-------------|
-| **Debug Levels** | `None`: 0, `Basic`: 10, `Service`: 20, `Query Rewrite`: 29, `Standard`: 30, `Prompt Check Input`: 31, `Chunk Content`: 32, `Grounding`: 33, `Algos`: 40, `Components`: 55, `Chat Prompt`: 60, `Extracted Content`: 70, `LLM Response`: 80, `Streaming`: 100 | Debug output is selected by comparison mode. Chunk Content (32) shows full retrieved text; Chat Prompt (60) shows LLM inputs; Streaming (100) shows raw token output. |
-| **Debug Level Format** | `30` or `ge 30` (≥30), `le 30` (≤30), `is 33` (==33), `none` (silent) | Select messages above, below, or exactly at a level. |
-| **Performance Logging** | `PERFORMANCE_LOGGING`: True/False | Logs start/stop timestamps of all major operations to logs/Performance/perf.log. Used for profiling and optimization. |
+| **Debug Levels** | `None`: 0, `Basic`: 1000, `Service`: 2000, `Retrieval Orchestration`: 2800, `Query Rewrite`: 2900, `Standard`: 3000, `Chat History Metadata`: 3010, `Prompt Check Input`: 3100, `Chunk Content`: 3200, `Grounding`: 3300, `Summary Details`: 3400, `Algos`: 4000, `Components`: 5500, `Chat Prompt`: 6000, `Extracted Content`: 7000, `LLM Response`: 8000, `Streaming`: 10000, `Markdown`: 15000 | Debug output is selected by comparison mode. Chat History Metadata (3010) shows scoped history text and metadata; Chunk Content (3200) shows full retrieved text; Chat Prompt (6000) shows LLM inputs; Streaming (10000) shows raw token output. |
+| **Debug Level Format** | `3000` or `le 3000` (≤3000), `ge 3000` (≥3000), `is 3300` (==3300), `none` (silent) | Select messages above, below, or exactly at a level. |
+| **Performance Logging** | `PERFORMANCE_LOGGING`: True/False | Logs operation timings to `logs/Performance/<AppName>_Performance_<timestamp>.log`. The results summary reports the path if a performance log was written. |
 
 ### ⚙️ System & Environment
 
@@ -399,7 +449,7 @@ where they represent different pipeline stages, even when their text is equal.
 
 | **Component** | **Options/Values** | **Purpose** |
 |---------------|-------------------|-------------|
-| **Terminal Line Size** | `TERMINAL_LINE_SIZE`: global `140`; RAGChat `{"debug": 200, "no_debug": 100}` | Output line width for PrettyWriter word-wrap. RAGChat auto-switches width by debug state. |
+| **Terminal Line Size** | `TERMINAL_LINE_SIZE`: global `160`; RAGChat `{"debug": 200, "no_debug": 100}` | Output line width for PrettyWriter word-wrap. RAGChat auto-switches width by debug state. |
 | **Answer Display Colors** | `ANSWER_DISPLAY`: background/foreground colors | Visual styling for LLM answers. Controls RGB values in Colors.py for highlighted answer text. |
 | **CSV Delimiter** | `CSV_DELIMITER`: ";" | Character separating fields in output CSVs. Semicolon avoids conflicts with commas in text content. |
 | **Leet Speak Normalization** | `_LEET_MAP`: character mapping | Decodes leet speak obfuscation (0→o, 1→i, 3→e, etc.) before banned-word detection. Catches attempts to evade filters. |
@@ -500,15 +550,15 @@ The per-module, individual-field inventory is in [ARCHITECTURE.md: Configuration
 | **Chat Prompt Template** | `Config_RAGChat_Prompts.py` | `_PROMPT_CHAT` | Shared answer generation prompt for CLI and service (fully replaceable per model) |
 | **Topic-Detection Prompt** | `Config_RAGChat_Prompts.py` | `_PROMPT_TOPIC_DETECT` | Conversation-context analysis |
 | **Multi-Query Expansion Prompt** | `Config_RAGChat_Rewrite.py` | `_PROMPT_QUERY_EXPAND` | Generate alternate retrieval phrasings |
-| **Query Split Limits and Sampling** | `Config_KeywordActionSplitter.py` | `_KEYWORD_ACTION_SPLITTER` | Max 8 needs, 3–8 distinct keywords; separate JSON-call parameters |
+| **Query Split Limits and Sampling** | `Config_KeywordActionSplitter.py` | `_KEYWORD_ACTION_SPLITTER` | Max 8 needs and 8 distinct keywords; 3 keywords suggested, not required; separate JSON-call parameters |
 | **Query Split Prompt** | `Config_KeywordActionSplitter.py` | `_PROMPT_KEYWORD_ACTION_SPLITTER` | Task-only decomposition from original, translated, and accepted-rewrite input |
 | **Split Answer Templates** | `Config_RAGChat_Prompts.py` | `_PROMPT_KEYWORD_ACTION_ANSWER`, `_PROMPT_KEYWORD_ACTION_OPERATION` | Answer/operation instructions over retrieved evidence; used only after successful splitting |
 | **Chat Context** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["use_chat_context"]`, `["turns"]`, `["max_history_turns"]` | Conversation memory settings per strategy |
-| **Topic Summary Mode** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["TOPIC_SUMMARY_MODE"]` | "last" (most recent turn) or "all" (full history) |
 | **LLM Parameters** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["temperature"]`, `["top_k"]`, `["top_p"]`, `["max_output_tokens"]` | Per-strategy generation sampling params |
-| **Query Rewrite Settings** | `Config_RAGChat_Rewrite.py` | `_QUERY_REWRITE["enabled"]`, `["topic_confidence_threshold"]`, `["TRANSLATION_BACKEND"]` | Enable/disable, confidence gate, and translation engine for query normalisation |
-| **Query Rewrite LLM Params** | `Config_RAGChat_Rewrite.py` | `_QUERY_REWRITE["LLM_PARAM"]` | temperature, top_k, top_p, num_predict, use_ollama_gpu |
-| **Meta-Descriptor Guard** | `Config_RAGChat_Rewrite.py` | `_QUERY_REWRITE["meta_descriptors"]` | Noun-head list that triggers clarification instead of retrieval |
+| **Query Rewrite Settings** | `Config_RAGChat_Rewrite.py` | `_QUERY_REWRITE["mode"]`, `["topic_confidence_threshold"]`, `["TRANSLATION_BACKEND"]` | Rewrite mode, confidence gate, and translation engine for query normalisation |
+| **Deterministic Referent Resolution** | `Config_RAGChat_Rewrite.py` | `_REFERENT_RESOLUTION` | Opt-in scored conversation reference resolution before splitting and translation |
+| **Query Rewrite LLM Params** | `Config_RAGChat_Rewrite.py` | `_QUERY_REWRITE["LLM_PARAM"]` | temperature, top_k, top_p, num_predict |
+| **Meta-Descriptor Guard** | `Config_RAGChat_Rewrite.py` | `_QUERY_REWRITE["meta_descriptors"]` | Noun-head list that triggers clarification when no subject is identified; an attached common noun can identify the subject |
 | **Multi-Query Expansion** | `Config_RAGChat_Rewrite.py` | `_MULTI_QUERY["enabled"]`, `["num_variants"]` | Toggle and variant count (default 3) for alternate-phrasings retrieval |
 | **Multi-Query LLM Params** | `Config_RAGChat_Rewrite.py` | `_MULTI_QUERY["LLM_PARAM"]` | temperature (higher=more diverse), top_k, top_p, num_predict |
 | **Chunk Near-Dedup** | `Config_RAGChat_Rewrite.py` | `_CHUNK_DEDUP["enabled"]`, `["threshold"]`, `["include_web_chunks"]` | Jaccard similarity threshold and web-chunk inclusion for near-duplicate removal |
@@ -522,6 +572,7 @@ The per-module, individual-field inventory is in [ARCHITECTURE.md: Configuration
 | **Component** | **Config File** | **Slot Name / Path** | **Notes** |
 |---------------|----------------|----------------------|-----------|
 | **Banned Word Detection Config** | `Config_Banned_Detection.py` | `_ACTIVE_DETECTION_CONFIG` | "STRICT_DETECT_CONFIG" (active profile) |
+| **Relevant Detection Results** | `Config_Banned_Detection.py` | `_BANNED_DETECT["SHOW_ONLY_TRIGGERING_RESULTS"]` | Default `True`: show only evidence supporting a complete depth or breadth trigger; set `False` to list all matches. Summary columns with no displayed score show `-/-`. |
 | **Detection Per App** | `Config_Banned_Detection.py` | `_BANNED_DETECT[profile][app]` | Per-app (RAGLoad, RAGChat, DocClassify) settings |
 | **Masking** | `Config_Banned_Detection.py` | `_BANNED_DETECT[profile][app]["MASKING"]["APPLY_MASKING"]` | Enable/disable redaction |
 | **Prompt Check Enabled** | `Config_Banned_Detection.py` | `_BANNED_DETECT[profile][app]["PROMPT_CHECK"]["Check"]` | LLM-based safety check toggle |
@@ -574,7 +625,7 @@ The per-module, individual-field inventory is in [ARCHITECTURE.md: Configuration
 | **Component** | **Config File** | **Slot Name / Path** | **Notes** |
 |---------------|----------------|----------------------|-----------|
 | **Debug Levels** | `Config_Global.py` | `_ALLOWED_DEBUG_LEVELS` | Dict mapping names to numeric levels |
-| **Active Debug Level** | `Config_Global.py` | `DEBUG_LEVEL` | Current debug verbosity (0-100) |
+| **Active Debug Level** | `Config_Global.py` | `DEBUG_LEVEL` | Current debug verbosity (0-15000) |
 | **URL Debug** | `Config_Global.py` | `URL_DEBUG` | Enable urllib HTTP debugging |
 | **HF Debug** | `Config_Global.py` | `HF_DEBUG` | Enable Hugging Face library debugging |
 | **Performance Logging** | `Config_Global.py` | `PERFORMANCE_LOGGING` | Enable perf event logging |
@@ -599,7 +650,7 @@ The per-module, individual-field inventory is in [ARCHITECTURE.md: Configuration
 | **Component** | **Config File** | **Slot Name / Path** | **Notes** |
 |---------------|----------------|----------------------|-----------|
 | **Terminal Line Size (RAGChat)** | `Config_RAGChat_Display.py` | `TERMINAL_LINE_SIZE` | Dict with "debug" (200) and "no_debug" (100) keys — auto-switches based on active debug level |
-| **Terminal Line Size (global)** | `Config_Global.py` | `TERMINAL_LINE_SIZE` | Flat integer baseline (140) used by RAGLoad, DocClassify, and fallback |
+| **Terminal Line Size (global)** | `Config_Global.py` | `TERMINAL_LINE_SIZE` | Flat integer baseline (160) used by RAGLoad, DocClassify, and fallback |
 | **Answer Background/Foreground** | `Config_Global.py` | `ANSWER_DISPLAY["bg"]`, `["fg"]` | Names of `Colors.py` constants for LLM answer background and foreground |
 | **Answer Grounding Colors** | `Config_RAGChat_Display.py` | `_MARKED_DOCS_COLORS["highlight"]`, `["answer_mark"]`, `["answer_ansi"]` | Chunk-highlight, grounded-span Markdown/HTML, and CLI ANSI colors |
 | **CSV Delimiter** | `Config_Global.py` | `CSV_DELIMITER` | Field separator for all output CSVs (default ";") |
@@ -644,7 +695,7 @@ configs and are part of the effective configuration surface.
 **Change the active LLM:**
 ```python
 # Config_Models.py
-_ACTIVE_LLM = "qwen2_5_7b_instruct"  # or "mistral", "llama"
+_ACTIVE_LLM = "qwen2_5_14b_instruct"  # or "qwen2_5_7b_instruct", "mistral", "llama"
 ```
 
 **Change embedder or cross-encoder:**
@@ -728,13 +779,13 @@ _BANNED_DETECT["STRICT_DETECT_CONFIG"]["RAGChat"]["MASKING"]["APPLY_MASKING"] = 
 **Adjust debug verbosity:**
 ```python
 # Config_Global.py
-DEBUG_LEVEL = 30  # Standard, <=30; use "ge 30" for >=30, "is 33" for exact level
+DEBUG_LEVEL = 3000  # Standard, <=3000; use "ge 3000" or "is 3300"
 ```
 
 **In-chat debug adjustment:**
 ```text
-debug_level=30    # Set the named Standard level
-debug_mode=ge     # Show levels >=30
+debug_level=3000  # Set the named Standard level
+debug_mode=ge     # Show levels >=3000
 debug_level=0     # Disable debugging
 ```
 
@@ -838,7 +889,7 @@ See `Config_Models.py` for model-specific values.
 | Key | Default used in this repository | Purpose |
 | --- | --- | --- |
 | `RETRIEVAL_STORES_KEEP` | `False` | `True` = preserve existing collection, BM25 index, and graph index on startup. `False` = wipe and recreate. Defined in `Config_Load_Retrievers.py`; applies to `RAGLoad.py` **only**. |
-| `COLLECTION` | `"Test"` | Base name of the active ChromaDB collection. Defined in `Config_Load_Retrievers.py` (or `--collection`). The active embedder is appended (`"Test"` -> `"Test_embedder_bge_m3"` with `_ACTIVE_EMBED = "bge_m3"`); names already ending with `_embedder_<impl>` of any `_EMBED` model (e.g. `"Test_embedder_snowflake"`) are used unchanged. The RAGChat collection picker (`collection!`) and the OpenWebUI model list (`GET /v1/models`) show only collections of the active embedder. |
+| `COLLECTION` | `"Test"` | Base name of the active ChromaDB collection. Defined in `Config_Load_Retrievers.py` (or `--collection`). Names are case-sensitive: RAGChat and RAGChatService abort during startup if the configured document collection is missing, before opening the CLI prompt or service listener. After startup, a missing collection produces a recoverable warning for the current turn, without terminating the CLI or service; select an existing collection and retry. Failed lookups never create document collections; RAGLoad retains collection creation. The active embedder is appended (`"Test"` -> `"Test_embedder_bge_m3"` with `_ACTIVE_EMBED = "bge_m3"`); names already ending with `_embedder_<impl>` of any `_EMBED` model (e.g. `"Test_embedder_snowflake"`) are used unchanged. The RAGChat collection picker (`collection!`) and the OpenWebUI model list (`GET /v1/models`) show only collections of the active embedder. |
 
 All collection-defining settings — HNSW neighbour counts, chunker selection,
 chunk sizes, and file-type routing — are grouped under the **COLLECTION SCHEMA**
@@ -924,6 +975,10 @@ PDF extraction displays page progress for text extraction, table detection,
 block assembly, page chunking, and OCR when those stages run. All stages show
 an increasing page counter, elapsed time, and processing rate, without bars or
 percentages (for example, `PDF text extraction: 357 page [00:10, 32.58page/s]`).
+Embedded-picture extraction has its own `PDF picture OCR` counter, with the
+current physical `page=N picture=M/K` shown while an image is processed. The
+page counter advances after a page is completed; a slow individual OCR call
+can leave it unchanged temporarily.
 Reload affected documents after adopting this change;
 existing chunks are not rewritten automatically. If unchanged files would be
 skipped, enable `PROCESS_IF_UNCHANGED` for reingestion.
@@ -934,11 +989,19 @@ The `_METADATA_EXTRACTION` slot in `Config_Load_Chunkers.py` controls extra meta
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `ENABLED` | `True` | Master switch. `False` restores legacy behaviour (no extra metadata, physical page numbers only). |
+| `ENABLED` | `True` | Master switch for extra document metadata. PDF page identity is captured separately. |
 | `DOC_INFO_FIELDS` | Author, DocTitle, Subject, Creator, Producer, DocCreated, DocModified, LastModifiedBy, Keywords | Maps each **canonical** chunk-metadata field to an ordered list of raw source-property **synonyms** searched across formats (case-insensitive; first non-empty wins). Different formats name the same concept differently — e.g. `DocCreated` resolves from PDF `creation_date` **or** Office `created`. Truly ambiguous names are pre-normalised in `DocumentMetadataExtractor` (e.g. openpyxl's `creator`, which means *author*, is emitted as `author`). Remove a key to skip that field. |
 | `GENERIC_FIELDS` | FileSizeBytes→`size`, FileModified→`modified` | Fallback fields for file types **without** a document-info reader. Sourced from the filesystem: `size` (bytes) and `modified` (mtime). Applied to images, plain text, csv, source code, legacy Office, etc. |
-PDF ingestion always stores the physical 1-based index in `PageNumber` and the printed label in `PageLabel` (empty when unknown), independently of metadata extraction. Prose, tables and LLM source headers use only the printed label (`Page iii`), or explicitly `PDF page 7` when no printed label is known. Physical page metadata is omitted from LLM context when a printed label is available. Grounding uses `PageNumber` directly, without page-number correction or compatibility handling. Existing collections must be re-ingested.
 | `SHOW_IN_ANSWER` | `True` | Append a **Document metadata** section (per source file: FilePath, harvested fields, and the page labels referenced) to the end of CLI (RAGChat) and HTTP (RAGChatService) answers. Set `False` to rely only on the LLM-generated Sources section. |
+
+PDF page identity is independent of extra metadata extraction. Page-located
+chunks retain the physical 1-based `PageNumber` for grounding and use
+`PageLabel` for a known printed label. Embedded-picture OCR chunks reuse a
+label available from prose or table blocks on the same physical page. Source
+headers display `Page iii` when the label is known, or `PDF page 7` when it is
+not; the physical page number is omitted from LLM context when a label exists.
+Re-ingest affected PDFs to update existing picture chunks; enable
+`PROCESS_IF_UNCHANGED` if unchanged files would otherwise be skipped.
 
 A `Pages` field (integer page/slide count) is also attached for PDFs and PPTX decks (`0`, and therefore skipped, for formats without pages such as images). At **load** time, `Config_RAGLoad.py` → `SHOW_EXTRACTED_METADATA` (default `True`) prints the harvested fields for each ingested file in magenta so you can verify extraction.
 
@@ -1066,58 +1129,63 @@ These settings control whether excluded files are skipped during processing. For
 ### 🐛 Debug Levels
 
 ```python
-DEBUG_LEVEL = 30      # Default used in this repository (Standard, <= 30).
-                      # Format: 30  (<=30)   ge 30  (>=30)   is 30  (==30)   none  (silent)
+DEBUG_LEVEL = 3000    # Default used in this repository (Standard, <= 3000).
+                      # Format: 3000, ge 3000, is 3000, or none (silent)
 ```
 
 `DEBUG_LEVEL` is a **single combined key** — the comparison mode is encoded in the
 string alongside the numeric level.  There is no separate `DEBUG_MODE` config key;
-mode is embedded as an optional prefix: `"ge 30"` means ≥ 30, `"le 30"` means ≤ 30,
-and `"is 30"` means == 30. Comparisons apply to the message's level.
+mode is embedded as an optional prefix: `"ge 3000"` means ≥ 3000, `"le 3000"` means ≤ 3000,
+and `"is 3000"` means == 3000. Comparisons apply to the message's level.
 
-Levels are spaced by 10 to allow future insertions without renumbering.
+Each former nonzero debug level is multiplied by 100, leaving room for future
+insertions. Update existing CLI, API and configuration values accordingly;
+old numeric values are not automatically converted.
 `ge` activates the selected level **and all levels above it**.
 `is` activates **only the exact level specified** — useful for isolating
 one subsystem without the noise from higher levels.
 `le` (the default) activates the selected level **and all levels below it** — useful for
 capping output to a maximum verbosity.
 
-Bare numeric or string `30` defaults to `le 30`, selecting levels 30 and below
+Bare numeric or string `3000` defaults to `le 3000`, selecting levels 3000 and below
 in configuration, chat commands, and API requests without an explicit mode.
-Use explicit `ge 30` to select levels 30 and above. Higher-level output can
+Use explicit `ge 3000` to select levels 3000 and above. Higher-level output can
 include full prompts, chunk text, and raw responses.
 Unconditional debug guards are not affected by the comparison mode.
 Network debug logging is refreshed when the chat debug setting changes. It is
-enabled when level 55 is selected or when `URL_DEBUG` is `True`.
+enabled when level 5500 is selected or when `URL_DEBUG` is `True`.
 
 | Level | Label | What it shows |
 | --- | --- | --- |
 | 0 | None | Silent — no diagnostic output |
-| 10 | Basic | High-level pass/fail outcomes across all subsystems |
-| 20 | Service | API request dump, service lifecycle events |
-| 28 | Retrieval Orchestration | Stage-by-stage retrieval orchestration flow |
-| 29 | Query Rewrite | Rewrite decisions and topic-detect results |
-| 30 | Standard | **Default.** Pipeline flow: session state, retrieval decisions, compliance outcomes |
-| 31 | Prompt Check Input | Text fed to the banned-phrase filter chain + system-message hint (skipped, not checked) |
-| 32 | Chunk Content | Full text and metadata of every chunk selected for the LLM context window (file, chunk_id, FileHash, all scores, retriever sources, raw `page_content`) |
-| 33 | Grounding | Answer-grounding / source-reference matching details |
-| 40 | Algos | Scorer internals, masker rules, accumulator, keyword extraction |
-| 55 | Components | Synonym detail, argostranslate, transformers, URL logging |
-| 60 | Chat Prompt | Full prompt text sent to the LLM |
-| 70 | Extracted Content | Raw document content from classification |
-| 80 | LLM Response | Raw LLM request/response details across supported providers |
-| 100 | Streaming | Per-chunk raw streaming output |
+| 1000 | Basic | High-level pass/fail outcomes across all subsystems |
+| 2000 | Service | API request dump, service lifecycle events |
+| 2800 | Retrieval Orchestration | Stage progress, flow settings, indexed query plans and dispatch details. Warnings and errors remain visible when this level is not selected. |
+| 2900 | Query Rewrite | Rewrite mode, referent decisions and fallback results, history controls, action-only subject inheritance, topic-detect results, original-query spaCy tokens, technical identifier detection (yes/no and literal matches), and context supplied to the rewriter (may contain conversation content) |
+| 3000 | Standard | **Default.** Pipeline flow: session state, retrieval decisions, compliance outcomes, and pending clarification data |
+| 3010 | Chat History Metadata | Scoped history turn text and metadata as JSON before resolver filtering, and full conversation annotations when stored or reused. Includes conversation content. |
+| 3100 | Prompt Check Input | Text fed to the banned-phrase filter chain + system-message hint (skipped, not checked) |
+| 3200 | Chunk Content | Full text and metadata of every chunk selected for the LLM context window (file, chunk_id, FileHash, all scores, retriever sources, raw `page_content`) |
+| 3300 | Grounding | Answer-grounding / source-reference matching details |
+| 3400 | Summary Details | Intermediate batch and aggregation summaries |
+| 4000 | Algos | Scorer internals, masker rules, accumulator, keyword extraction |
+| 5500 | Components | Synonym detail, argostranslate, transformers, URL logging |
+| 6000 | Chat Prompt | Full prompt text sent to the LLM |
+| 7000 | Extracted Content | Raw document content from classification |
+| 8000 | LLM Response | Raw LLM request/response details across supported providers |
+| 10000 | Streaming | Per-chunk raw streaming output |
+| 15000 | Markdown | markdown-it parser debug output |
 
 You can also use the string form when setting the debug level at the interactive prompt
 or via the API `debug_level` field:
 
 | String form | Equivalent | Meaning |
 | --- | --- | --- |
-| `"30"` | `debug_level=30, mode=le` | Standard (≤ 30), default mode |
-| `"ge 30"` or `">= 30"` | `debug_level=30, mode=ge` | Explicit greater-equal |
-| `"is 30"` or `"== 30"` | `debug_level=30, mode=is` | Exact level only |
-| `"le 30"` or `"<= 30"` | `debug_level=30, mode=le` | This level and all below (≤ 30) |
-| `"none"` | `debug_level=0, mode=is` | Alias for `is 0` — completely silent |
+| `"3000"` | `debug_level=3000, mode=le` | Standard (≤ 3000), default mode |
+| `"ge 3000"` or `">= 3000"` | `debug_level=3000, mode=ge` | Explicit greater-equal |
+| `"is 3000"` or `"== 3000"` | `debug_level=3000, mode=is` | Exact level only |
+| `"le 3000"` or `"<= 3000"` | `debug_level=3000, mode=le` | This level and all below (≤ 3000) |
+| `"none"` | `debug_level=0, mode=is` | Alias for `is 0` — no debug output; the selected flow explanation remains visible during retrieval |
 
 The `DebugHelper` class (`src/Helpers/DebugHelper.py`) provides a thin wrapper
 around these checks: `dbg.on(level)`, `dbg.only(level)`, `dbg.active(level)`, and
@@ -1127,12 +1195,12 @@ and `DebugHelper.check_session(session, level)` (reads `session.debug_level` and
 `session.debug_mode`). The combined string format is parsed in one place.
 
 `debug_level` and `debug_mode` are also **live-settable** at the `🛠️` chat prompt:
-`debug_level=30`, `debug_level!` (interactive named-preset picker), `debug_level?`
+`debug_level=3000`, `debug_level!` (interactive named-preset picker), `debug_level?`
 (show current), `debug_mode=ge` / `debug_mode=is` / `debug_mode=le`, `debug_mode!`.
 The effective values appear on the `▶ Debug:` line of the `show?` status block.
 RAGChat settings and queries share one session. Startup debug guards use that
-session's level and mode: the level-40 configuration dump is hidden with
-`le 30`, even if global configuration selects `ge 30`. Startup runs before the
+session's level and mode: the level-4000 configuration dump is hidden with
+`le 3000`, even if global configuration selects `ge 3000`. Startup runs before the
 interactive settings prompt; later changes cannot remove output already printed.
 At the RAGChat settings prompt, `show?` repeats the grouped current values shown
 at startup. `help?` uses the same Chat, Summarize, Retrieval and Orchestration
@@ -1147,7 +1215,7 @@ For individual configuration switches such as `TRY_FIX_JSON_LLM_REPLY` (automati
 
 | Key | Default used in this repository | Purpose |
 | --- | --- | --- |
-| `TERMINAL_LINE_SIZE` | `{"debug": 200, "no_debug": 100}` in `Config_RAGChat_Display.py`; global fallback `140` in `Config_Global.py` | Line width used when wrapping terminal output. RAGChat resolves the dict at runtime by debug level (the debug branch widens tables; the no-debug branch is narrower). Also settable live via `terminal_line_size=N`, `terminal_line_size!`, and `terminal_line_size?` in the chat prompt. |
+| `TERMINAL_LINE_SIZE` | `{"debug": 200, "no_debug": 100}` in `Config_RAGChat_Display.py`; global fallback `160` in `Config_Global.py` | Line width used when wrapping terminal output. RAGChat resolves the dict at runtime by debug level (the debug branch widens tables; the no-debug branch is narrower). Also settable live via `terminal_line_size=N`, `terminal_line_size!`, and `terminal_line_size?` in the chat prompt. |
 
 ### 🔤 Unicode Normalisation & Leet-Speak Detection
 
@@ -1166,8 +1234,7 @@ re-exported by `Config_Languages.py`; the remaining keys are in `Config_Global.p
 
 | Key | Default used in this repository | Purpose |
 | --- | --- | --- |
-| `_CACHE_PATH` | `.caches` (resolved as `<project>/.caches`) | Shared cache root for NLTK stopwords and Argos/spaCy script assets. Use a direct path (no `$...` indirection); path must stay within project root. |
-| `_CACHE_PATH_ABSOLUTE` | `<_ABSOLUTE_PATH>/.caches` | Derived absolute form of `_CACHE_PATH` (`os.path.join(_ABSOLUTE_PATH, _CACHE_PATH)`). Do not edit; change `_CACHE_PATH` instead. |
+| `_CACHE_PATH` | `.caches` (resolved as `<project>/.caches`) | Shared cache root for NLTK stopwords and Argos/spaCy script assets. Startup and consumers use the same resolver. Use a direct path (no `$...` indirection); the normalized path must stay within the project root. This check is lexical and does not prevent links from pointing outside it. |
 
 ### 📚 WordNet Synonym Expansion (Optional)
 
@@ -1371,9 +1438,9 @@ Descriptive per-model keys (shown in license consent and compliance output): `FR
 
 ```python
 _ACTIVE_LLM_CHK            = "llama_guard"          # impl for _LLM_CHK role. llama_guard, llama, mistral, qwen2_5_7b_instruct
-_ACTIVE_LLM                = "qwen2_5_7b_instruct"  # impl for _LLM role. qwen2_5_7b_instruct, mistral, llama
+_ACTIVE_LLM                = "qwen2_5_14b_instruct" # impl for _LLM role. qwen2_5_14b_instruct, qwen2_5_7b_instruct, mistral, llama
 _ACTIVE_LLM_REWRITE_PROMPT = "qwen2_5_7b_instruct"  # impl for _LLM_REWRITE_PROMPT role. qwen2_5_7b_instruct, mistral, llama
-_ACTIVE_LLM_JUDGE          = "qwen2_5_14b_instruct" # impl for _LLM_JUDGE role. qwen2_5_14b_instruct, qwen2_5_1_5b_instruct
+_ACTIVE_LLM_JUDGE          = "qwen2_5_7b_instruct"  # impl for _LLM_JUDGE role (must differ from _ACTIVE_LLM). qwen2_5_7b_instruct, qwen2_5_14b_instruct, qwen2_5_1_5b_instruct
 _ACTIVE_EMBED              = "bge_m3"               # impl for _EMBED role. bge_m3, snowflake
 _ACTIVE_CROSS              = "bge_reranker"         # impl for _CROSS role. bge_reranker, mmarco
 _ACTIVE_ENDPOINT           = "vllm"                 # active inference endpoint: ollama or vllm
@@ -1385,10 +1452,10 @@ The service entries `_MODELS["openwebui"]["_OPENWEBUI"]` and `_MODELS["ragchatse
 | --- | --- | --- | --- |
 | `_ACTIVE_EMBED` | `"bge_m3"` | `_MODELS["bge_m3"]["_EMBED"]` | `bge_m3`, `snowflake` |
 | `_ACTIVE_CROSS` | `"bge_reranker"` | `_MODELS["bge_reranker"]["_CROSS"]` | `bge_reranker`, `mmarco` |
-| `_ACTIVE_LLM` | `"qwen2_5_7b_instruct"` | `_MODELS["qwen2_5_7b_instruct"]["_LLM"]` | `qwen2_5_7b_instruct`, `mistral`, `llama` |
+| `_ACTIVE_LLM` | `"qwen2_5_14b_instruct"` | `_MODELS["qwen2_5_14b_instruct"]["_LLM"]` | `qwen2_5_14b_instruct`, `qwen2_5_7b_instruct`, `mistral`, `llama` |
 | `_ACTIVE_LLM_CHK` | `"llama_guard"` | `_MODELS["llama_guard"]["_LLM_CHK"]` | `llama_guard`, `llama`, `mistral`, `qwen2_5_7b_instruct` |
 | `_ACTIVE_LLM_REWRITE_PROMPT` | `"qwen2_5_7b_instruct"` | `_MODELS["qwen2_5_7b_instruct"]["_LLM_REWRITE_PROMPT"]` | `qwen2_5_7b_instruct`, `mistral`, `llama` |
-| `_ACTIVE_LLM_JUDGE` | `"qwen2_5_14b_instruct"` | `_MODELS["qwen2_5_14b_instruct"]["_LLM_JUDGE"]` | `qwen2_5_14b_instruct`, `qwen2_5_1_5b_instruct` (small judge) |
+| `_ACTIVE_LLM_JUDGE` | `"qwen2_5_7b_instruct"` | `_MODELS["qwen2_5_7b_instruct"]["_LLM_JUDGE"]` | `qwen2_5_7b_instruct`, `qwen2_5_14b_instruct`, `qwen2_5_1_5b_instruct` (small judge); must differ from `_ACTIVE_LLM` |
 | `_ACTIVE_ENDPOINT` | `"vllm"` | `_MODELS["ollama"]["_OLLAMA"]` or `_MODELS["vllm"]["_VLLM"]` | `ollama`, `vllm` |
 
 With `_ACTIVE_ENDPOINT = "vllm"`, embedding and cross-encoder inference runs
@@ -1494,7 +1561,7 @@ Re-ranks search results retrieved from ChromaDB to improve relevance ordering. T
 
 ### 🧠 Inference LLM (`_MODELS["mistral"]["_LLM"]`)
 
-Generates responses (RAGChat) or classification labels (DocClassify). Runs locally via Ollama or vLLM (depending on `_ACTIVE_ENDPOINT`). The impl key is selected by `_ACTIVE_LLM = "qwen2_5_7b_instruct"` (default used in this repository), `"mistral"`, or `"llama"`.
+Generates responses (RAGChat) or classification labels (DocClassify). Runs locally via Ollama or vLLM (depending on `_ACTIVE_ENDPOINT`). The impl key is selected by `_ACTIVE_LLM = "qwen2_5_14b_instruct"` (default used in this repository), `"qwen2_5_7b_instruct"`, `"mistral"`, or `"llama"`.
 
 ```python
 "mistral": {
@@ -1516,7 +1583,23 @@ To switch models, change the `_ACTIVE_LLM` selector variable in `Config_Models.p
 
 ### ✏️ Query Rewrite LLM (`_MODELS["llama"]["_LLM_REWRITE_PROMPT"]`)
 
-A dedicated LLM used to rewrite follow-up queries for coreference resolution in multi-turn chat. When chat context is enabled, ambiguous references (e.g. "are they mammals?") are rewritten into self-contained questions (e.g. "which of cats, hedgehogs, and dogs are mammals") before retrieval. Each conversation turn is tagged with the active file filter (or `[No file filter]`), so the rewriter can detect context switches — when the user changes to a different file, prior entities are not carried over. The impl key is selected by `_ACTIVE_LLM_REWRITE_PROMPT = "qwen2_5_7b_instruct"` (default used in this repository), `"mistral"`, or `"llama"`. Rewrite parameters (`temperature`, `top_k`, `top_p`, `num_predict`, `streaming`, `topic_confidence_threshold`, `TOPIC_SUMMARY_MODE`, `TRANSLATION_BACKEND`) are configured separately in `_QUERY_REWRITE` in `Config_RAGChat_Rewrite.py`.
+A dedicated LLM used to rewrite follow-up queries for coreference resolution in multi-turn chat. When chat context is enabled, ambiguous references (e.g. "are they mammals?") are rewritten into self-contained questions (e.g. "which of cats, hedgehogs, and dogs are mammals") before retrieval. Previous answers and subjects are reused only when the newest turn matches the current file filter, query language and web/page-fetch settings; after a file change, prior entities are not carried over. The impl key is selected by `_ACTIVE_LLM_REWRITE_PROMPT = "qwen2_5_7b_instruct"` (default used in this repository), `"mistral"`, or `"llama"`. Rewrite parameters (`temperature`, `top_k`, `top_p`, `num_predict`, `topic_confidence_threshold`, `TRANSLATION_BACKEND`) are configured separately in `_QUERY_REWRITE` in `Config_RAGChat_Rewrite.py`.
+
+The topic-detection JSON includes `reference_resolution` (`status`, `reference`,
+`candidates`) to distinguish missing referents from ambiguous alternatives.
+Candidate names must occur in the supplied context; clarification messages
+include the specific reason in both CLI and service output. Existing custom
+responses without this field retain the legacy grounding checks.
+`_PROMPT_SUBJECT_QUERY_RESOLUTION` in `Config_RAGChat_Prompts.py` handles
+modifier-only follow-ups using the previous validated subject and the same model
+and token settings; a model role can select another template through
+`PROMPT_SUBJECT_QUERY_RESOLUTION`. Rewrite responses with invalid fields (for
+example a non-numeric or out-of-range `confidence`, non-string
+`salient_referents`, an explicit `null` in any field except
+`contextual_rewrite`, or a blank `standalone_rewrite`) are rejected with a
+warning and the original query is kept. Omitted fields keep their defaults. Action-only follow-ups inherit a compatible previous subject
+without another rewrite call, but always perform fresh retrieval. `new:`, disabled
+history/resolution, or a context mismatch prevents inheritance.
 
 ```python
 "mistral": {
@@ -1524,6 +1607,7 @@ A dedicated LLM used to rewrite follow-up queries for coreference resolution in 
         "OLLAMA": {"MODEL": "mistral:7b"},
         "VLLM": {"MODEL": "mistral_7b"},
         "PROMPT_TOPIC_DETECT": "_PROMPT_TOPIC_DETECT",
+        "PROMPT_SUBJECT_QUERY_RESOLUTION": "_PROMPT_SUBJECT_QUERY_RESOLUTION",
         ...
     },
 },
@@ -1591,7 +1675,7 @@ If curl returns JSON, connectivity is working—use that hostname/IP as `<host>`
 | `BASE_URL` | `http://<host>:11434/api/generate` | Ollama endpoint. Replace `<host>` with actual hostname/IP (see above). |
 | `STREAMING_REQ` | `False` | Enable streamed responses from Ollama. |
 | `TRY_FALLBACK_URLS` | `True` | `True` — try up to 6 fallback candidates on failure. `False` — probe `BASE_URL` once and exit immediately on failure (use for fixed remote IPs). |
-| `USE_GPU` | `True` | Let Ollama use the GPU for inference. |
+| `OLLAMA_USES_GPU` | `True` | Central GPU switch for **all Ollama LLM generation calls**. `False` sends `num_gpu=0` (CPU-only) on every Ollama call; `True` omits `num_gpu` and lets the Ollama server decide. vLLM calls ignore this setting. This switch does not control local embedding or reranking devices; use `USE_CPU` and `EMBEDDER_BITS` for those workloads. |
 | `PROVIDER` | `"ollama"` | Provider identifier. |
 | `REQUEST_TIMEOUT` | `120.0` | Seconds per request (per-model `"OLLAMA"` slot may override). |
 | `MODEL_LICENSES_NOTE` | ``"Each model has its own license—see `ollama list`"`` | Informational note shown with provider license. |
@@ -1603,7 +1687,6 @@ If curl returns JSON, connectivity is working—use that hostname/IP as `<host>`
 | `BASE_URL` | `http://<host>:4000/v1/chat/completions` | OpenAI-compatible vLLM endpoint. Replace `<host>` with actual hostname/IP (see above). |
 | `STREAMING_REQ` | `False` | Enable streamed responses from vLLM. |
 | `TRY_FALLBACK_URLS` | `True` | `True` — try up to 6 fallback candidates on failure. `False` — probe `BASE_URL` once and exit immediately on failure (use for fixed remote IPs). |
-| `USE_GPU` | `True` | Informational runtime flag for provider metadata. |
 | `PROVIDER` | `"vllm"` | Provider identifier. |
 | `API_KEY` | `""` (set your LiteLLM/vLLM key) | Bearer key for the server; shared by LLM, embedder and cross-encoder calls. |
 | `REQUEST_TIMEOUT` | `600.0` | Seconds per request (per-model `"VLLM"` slot may override). |
@@ -1772,18 +1855,19 @@ Strategy parameters explained:
 | `regex_weight` | RRF weight for the regex verb/noun retriever. `0` disables regex retrieval entirely. |
 | ⚠️ `web_weight` | Default RRF weight applied to web search results when this strategy is loaded (e.g. `0.5`). Overridable per-session. Only takes effect when `web_search` is enabled. |
 | `use_chat_context` | Include previous conversation turns in the prompt. |
-| `turns` | Pruning threshold — maximum context entries kept per chat. Exceeding this triggers pruning. |
-| `prune_batch` | Pruning granularity — number of oldest entries summarized into one entry per pruning pass. |
-| `max_history_turns` | Max recent turns sent to the query rewriter. `0` = unlimited. |
-| `TOPIC_SUMMARY_MODE` | Which assistant turns are used to build the rolling topic summary fed to the query rewriter. `"last"` = only the most recent assistant turn (default, lower cost). `"all"` = all assistant turns in the history window (richer context). |
+| `turns` | Pruning threshold per chat, file filter and query language. Exceeding this triggers pruning before the next turn is stored. |
+| `prune_batch` | Pruning granularity — number of oldest entries joined into one entry per pruning pass. |
+| `max_history_turns` | Max recent turns considered for salient referent analysis. `0` = unlimited. |
 
 ### 🧭 Orchestration Flows (`Config_Orchestrator.py`)
 
 Flow profiles are loaded from `Config_Orchestrator.py` and selected by session knob `orchestrator_flow`.
 The top of `Config_Orchestrator.py` contains a beginner glossary (query versions,
 retrieval language, retrievers, *legs*, rerank/fallback/rescue, grounding,
-confidence) and every flow has a step-by-step "will translate / will rewrite /
-will retrieve" story. For a narrative walkthrough of the same material (with
+confidence) and each flow has a human-readable baseline explanation. The selected
+explanation is displayed at the start of retrieval regardless of debug level;
+session overrides and runtime gates may change what
+actually runs. For a narrative walkthrough of the same material (with
 experiment recipes), see [ORCHESTRATION_FLOWS.md](ORCHESTRATION_FLOWS.md).
 
 Selector slots:
@@ -1796,8 +1880,7 @@ Selector slots:
 | `_ORCHESTRATION_FLOW_ALIASES` | `BGE_ENC_XENC`→`NATIVE_ALL`, `THOROUGH_QUERY_REWRITE`→`ENGLISH_ALL_MULTILEG`, `ORIGINAL_LANGUAGE_VECTOR_ONLY`→`ORIGINAL_VECTOR` | Legacy flow names accepted everywhere (CLI, API, default/allow-list slots) and mapped to the current name. |
 | `_ORCHESTRATION_FLOWS` | 9 profiles | Profile dictionary that controls stage gates and query-source selection. |
 
-Flow catalog (every flow except `ORIGINAL_VECTOR` differs from the
-`ENGLISH_ALL` baseline in exactly one aspect, so they can be compared directly):
+Flow catalog (profiles can change several related controls):
 
 | Flow | Retrieval language | Retrievers | Differs from `ENGLISH_ALL` by |
 | --- | --- | --- | --- |
@@ -1809,7 +1892,7 @@ Flow catalog (every flow except `ORIGINAL_VECTOR` differs from the
 | `ENGLISH_ALL_NO_RERANK` | english | all four | no cross-encoder rerank (and therefore no fallback/rescue) |
 | `ENGLISH_VECTOR` | english | vector only | BM25/Graph/Regex off |
 | `ENGLISH_BM25` | english | BM25 only | Vector/Graph/Regex off |
-| `ORIGINAL_VECTOR` | english | vector only | vector searches the untranslated original question |
+| `ORIGINAL_VECTOR` | english | vector only | selects `ORIGINAL_QUERY`; split local retrieval uses normalized information questions instead |
 
 Running the English experiments multilingually: keep the flow and set
 `retrieval_language=native` (CLI: after selecting the flow, because selecting a
@@ -1821,7 +1904,7 @@ multilingual embedder and reranker (`_ACTIVE_EMBED` = `bge_m3` / `snowflake`,
 "MAKING A FLOW MULTILINGUAL" section of `Config_Orchestrator.py`.
 
 Validation: flow configuration is checked at startup. Unknown or misspelled
-keys, non-boolean on/off switches, invalid `force_retrieve_mode`, query
+keys, invalid explanations, non-boolean on/off switches, invalid `force_retrieve_mode`, query
 sources, `retrieval_language`, `confidence_evaluation`, alias targets and an
 unknown default flow raise `ConfigurationError`. A *missing* on/off key is
 treated as enabled (`True`).
@@ -1830,6 +1913,7 @@ Side-by-side flow slot check (configuration slot vs runtime field):
 
 | Flow profile slot (`_ORCHESTRATION_FLOWS.<flow>.<slot>`) | Runtime field (`_OrchestrationFlowProfile`) | Effect |
 | --- | --- | --- |
+| `explanation` | `explanation` | Optional nonempty baseline description shown when retrieval starts regardless of debug level; it does not control execution. |
 | `force_retrieve_mode` | `retrieve_mode_override` | Optional per-flow override of strategy/session `retrieve_mode`. A local mode (`VECTOR`, `BM25`, `VECTOR_BM25`, ...) also switches off the local retrievers it does not name for that turn (never switches one on); `ALL`/`WEB`/empty do not narrow. |
 | `main_query_source` | `primary_query_source` | Selects primary query leg (`REWRITTEN_QUERY` / `TRANSLATED_QUERY` / `ORIGINAL_QUERY`). |
 | `secondary_query_source` | `guardrail_query_source` | Selects secondary query leg when enabled. |
@@ -1840,10 +1924,10 @@ Side-by-side flow slot check (configuration slot vs runtime field):
 | `use_original_language_vector` | `enable_original_language_vector_leg` | Enables original-language vector retrieval leg. |
 | `shape_indexed_queries` | `enable_indexed_query_shaping` | Enables language-aware indexed query shaping for BM25/Graph/Regex. |
 | `translate_indexed_queries` | `enable_indexed_query_translation` | Enables indexed-stage query translation (for example EN→DE) during shaping. |
-| `expand_indexed_queries_with_wordnet` | `enable_indexed_query_wordnet_expansion` | Appends WordNet synonyms to indexed-stage queries before optional translation. |
+| `expand_indexed_queries_with_synonyms` | `enable_indexed_query_wordnet_expansion` | Appends English WordNet synonyms to indexed-stage queries before optional translation. |
 | `use_vector_alternates` | `enable_vector_alternate_queries` | Enables MultiQuery alternate vector fan-out usage. |
 | `use_query_rewrite` | `enable_query_rewrite` | Enables query rewrite stage for the turn. |
-| `use_keyword_action_splitter` | `enable_keyword_action_splitter` | Separate decomposition after gates; session `keyword_action_splitter` / API `enable_keyword_action_splitter` overrides it. Successful splitting replaces local main-query text and MultiQuery, not guardrail/web query selectors. |
+| `use_keyword_action_splitter` | `enable_keyword_action_splitter` | Decomposition before retrieval gates; session `keyword_action_splitter` / API `enable_keyword_action_splitter` overrides it. Successful splitting uses the resolved subject for local retrieval and suppresses MultiQuery. |
 | `use_pronoun_substitution` | `enable_pronoun_substitution` | Enables pronoun/coreference substitution in rewrite stage. |
 | `run_vector` | `enable_vector_retriever` | Gates vector retriever stage. |
 | `run_bm25` | `enable_bm25_retriever` | Gates BM25 retriever stage. |
@@ -1912,12 +1996,12 @@ by chunk identity and ordered by their best weighted reciprocal rank (original
 weight `1.0`, alternative weight `0.9`); repeated paraphrase hits do not accumulate
 extra votes. Existing cross-retriever fusion and reranking follow.
 
-Debug level **30** prints `QueryPlan` steps for language detection, rewrite,
+Debug level **3000** prints `QueryPlan` steps for language detection, rewrite,
 alternative generation, document-language discovery (including the configured
 limit), prepared query forms, per-retriever results, and variant merging.
 Translation failures remain visible even without debug output.
 Warnings are deduplicated per turn, document language, and query category
-(primary, guardrail, alternative). Debug level 30 retains each failed query's
+(primary, guardrail, alternative). Debug level 3000 retains each failed query's
 details; a later turn reports failures again. Retrieval uses the separate
 `SharedHelpers.translate_query_text` API and cache. Compliance wordlists retain
 the existing `translate_text` fallback and warning semantics.
@@ -1925,10 +2009,82 @@ Incomplete-coverage notices are also included in CLI/API answer notices.
 Strict-policy failures return a retrieval-error message, not a no-results or
 content-compliance refusal.
 
+### Deterministic referent resolution (`_REFERENT_RESOLUTION`)
+
+Configure the feature in `Config_RAGChat_Rewrite.py`, for example:
+
+```python
+_REFERENT_RESOLUTION = {
+    "confidence_threshold": 0.75,
+    "ambiguity_margin": 0.05,
+    "weights": {
+        "topic_continuity": 0.30,
+        "recency": 0.25,
+        "grammar": 0.15,
+        "semantic_compatibility": 0.20,
+        "frequency": 0.10,
+    },
+}
+```
+
+Choose `_QUERY_REWRITE["mode"]` as `salient`, `salient_fallback` (default),
+`last_answer`, or `off`. The weighted score must **exceed** the
+threshold, and its lead over the next compatible candidate must be at least
+the ambiguity margin. All numeric values must be finite and in `[0, 1]`; the
+five weights must sum to 1. Scores are heuristic, not probabilities.
+English definite noun phrases headed by proper names are treated as named
+subjects, not references requiring an earlier turn. A phrase beginning with
+`the` is also treated as a standalone topic when no compatible earlier
+description preserves its content-word and numeric modifiers. Demonstratives and
+pronouns still require an antecedent.
+The former `_QUERY_REWRITE.enabled` and `_REFERENT_RESOLUTION.enabled` flags
+are no longer read; migrate their settings to `mode`.
+In `salient_fallback`, unresolved references may be rewritten using only the
+newest compatible answer; failed, ungrounded, incomplete, or unverifiable
+rewrites lead to clarification. Multiple unresolved references fail closed.
+History and pronoun controls
+still apply. For scoring details, trace output, privacy considerations and
+language limitations, see [Optional deterministic referent resolution](ARCHITECTURE.md#optional-deterministic-referent-resolution).
+
+Completed chat turns now store per-turn conversation annotations without a
+separate switch. The former `_QUERY_REWRITE["conversation_metadata"]` setting
+is no longer read; annotations and guarded clarification are active by default.
+In salient modes the resolver reuses validated subject and source mentions;
+the fallback additionally receives a compact record of the latest compatible
+question, entities, references, recognized ellipses, prior resolutions and
+action, plus bounded resolver candidates. The fallback rejects an earlier
+action's verbs if the current request did not ask for them; this heuristic
+does not guarantee intent preservation. Close competing candidates still require clarification even if
+the LLM proposes a rewrite. A choice consisting of one listed candidate can
+resume the pending question on the next turn. Pending choices are scoped to
+the conversation, chat, file, language and web/page-fetch settings.
+Legacy turns without compatible source flags and aggregated turns are skipped.
+Version-1 and version-2 annotations remain readable; turns without annotations
+are re-parsed. Invalid or stale annotations are reported and the
+original eligible turn is re-parsed. Metadata and debug traces can contain
+conversation content; protect them like chat history.
+
+Under **Chat settings → Query Rewrite**, use `query_rewrite!` to choose
+**Salient referents only**, **Salient referents + latest-answer fallback**,
+**No query rewrite**, or **Latest-answer rewrite only**. Direct values are
+`query_rewrite=salient`, `salient_fallback`, `off`, or `last_answer`.
+`query_rewrite=true` enables the configured mode (or `salient_fallback` when
+the configured mode is `off`);
+`query_rewrite=false` disables both paths. The flow's rewrite switch applies
+unless overridden for the session.
+
+Under **Chat settings → Referent Resolution**, set
+`referent_confidence_threshold=0.75` and `referent_ambiguity_margin=0.05`.
+Each also supports `!` to edit, `?` to show the effective value, and `-` to
+clear the override and inherit configuration again. Overrides persist between
+turns, do not change global configuration, and accept finite numbers from 0 to 1.
+History, query rewrite, and pronoun-substitution controls still govern whether
+history is available to the resolver.
+
 ### 🔀 Multi-Query Expansion (`_MULTI_QUERY` in `Config_RAGChat_Rewrite.py`)
 
 Controls the optional alternate-query recall-broadening pass that runs during retrieval.
-It is the legacy path when keyword/action splitting is disabled or fails;
+It is the legacy path when keyword/action splitting is disabled;
 successful splitting does not also generate paraphrases.
 
 ```python
@@ -1940,7 +2096,6 @@ _MULTI_QUERY: dict[str, Any] = {
         "top_k": 40,
         "top_p": 0.95,
         "num_predict": 256,
-        "use_ollama_gpu": True,
         "streaming": False,
     },
 }
@@ -1954,7 +2109,6 @@ _MULTI_QUERY: dict[str, Any] = {
 | `LLM_PARAM.top_k` | `40` | Top-k sampling limit for the expansion call. |
 | `LLM_PARAM.top_p` | `0.95` | Nucleus sampling threshold for the expansion call. |
 | `LLM_PARAM.num_predict` | `256` | Max output tokens for the expansion call (the response is a compact JSON array). |
-| `LLM_PARAM.use_ollama_gpu` | `True` | Route the expansion LLM call through the GPU. |
 | `LLM_PARAM.streaming` | `False` | Must be `False` — the JSON response must be parsed in full. |
 
 The prompt template for the expansion call is `PROMPT_QUERY_EXPAND`, configured in `Config_Models.py` under both `mistral._LLM_REWRITE_PROMPT` and `llama._LLM_REWRITE_PROMPT`:
@@ -1968,7 +2122,7 @@ It instructs the LLM to return a JSON array of `num_variants` strings. Empty,
 invalid, or failed responses emit a warning and retain the original query;
 partial valid results retain the available distinct alternatives.
 
-Alternate-query hits are folded into the main RRF candidate pool before the merge step.  Duplicate chunks (same `doc_id`) are discarded; only the first occurrence (highest-ranked from any query variant) is kept.  The generated variants are logged at debug level 29.
+Alternate-query hits are folded into the main RRF candidate pool before the merge step.  Duplicate chunks (same `doc_id`) are discarded; only the first occurrence (highest-ranked from any query variant) is kept.  The generated variants are logged at debug level 2900.
 
 See [Multi-query expansion in ARCHITECTURE.md](ARCHITECTURE.md#selection-flow-all-strategies) for the full pipeline description.
 
@@ -2040,6 +2194,11 @@ See [ARCHITECTURE.md § Query Rewrite](ARCHITECTURE.md#query-rewrite-coreference
 ### �️ Visual Markers (`mark_text`)
 
 When `mark_text` is enabled in a chat session, RAG-LCC produces in-memory highlighted copies of every local source document that contributed chunks to the answer, and offers them to the user at the CLI prompt or (in service mode) as clickable links in the OpenWebUI reply.
+
+Highlighted documents appear under **Marked sources** with `(highlighted)` links.
+When no highlighted documents were produced, the service instead offers original
+documents under **Sources** with `(source)` links and the same expiry notice.
+These original source links do not indicate verified answer support.
 
 #### Per-session toggle
 
@@ -2119,6 +2278,11 @@ scan). A failed or timed-out worker falls back to in-process marking for that fi
 
 #### Summary context chunk IDs and passage marking
 
+Summary creation displays counters for chunk and batch preparation, batch
+summaries, reduction passes and the final merge, rather than graphical progress
+bars. The summary batch counter starts at zero before the first model call.
+Batch preparation counts input parts, including split chunks, only once.
+
 Summary inputs and model outputs share a structured JSON format:
 
 ```json
@@ -2150,11 +2314,13 @@ marking accepts either a contiguous overlap with at least two substantive words,
 or a conservative token-overlap paraphrase. Numbers and explicit negation must
 agree. This is lexical support, not semantic entailment or factual verification.
 CLI and PDF summary marks use the same passage matcher, including translated
-proxies. Normal question-answer marking keeps its existing matching policy.
+proxies. If no supporting passage is found, the masked summary is still shown
+with an unverified warning and zero grounding confidence, without source
+highlights. Normal question-answer marking keeps its existing matching policy.
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `_GROUNDING_MARKING.summary_support_only` | `True` | Mark only verified support passages in summaries; `False` also marks input chunks in yellow. |
+| `_GROUNDING_MARKING.summary_support_only` | `True` | Mark verified support passages and related PDF images whose OCR shares coordinated terms with nearby summary text, including simple plurals and reordered terms. Related image outlines use the retrieval color and do not verify the claim. Negation and conjunction terms are translated with Argos and cached by language; unknown or inactive languages, unconfigured or unavailable language pairs, and failed translations are skipped with a warning. `False` also marks input chunks in the retrieval color. |
 | `_GROUNDING_MARKING.passage_tokens` | `48` | Maximum whitespace-separated words per summary support passage; long sentences use half-overlapping windows. |
 | `_GROUNDING_MARKING.relaxed_min_shared_tokens` | `4` | Minimum distinct shared tokens of at least three characters for paraphrase marking. |
 | `_GROUNDING_MARKING.relaxed_min_answer_coverage` | `0.60` | Minimum share of answer tokens covered by one source passage. |
@@ -2193,7 +2359,7 @@ including capability-URL leakage and port-forwarding exposure.
 Set `SERVE_RAGCHAT_GROUNDED_DOCS="1"` in `Config_Internet_Env.py` (or enable it in
 `Setup.py`) to serve RAGChat's highlighted HTML sources and verified grounded
 HTML answers for normal chat turns through a loopback-only listener on
-`127.0.0.1`, using port `11436` by default. `summarize:` keeps its grounded
+`127.0.0.1`, using port `11436` by default. `summarize:` keeps its
 summary in the terminal without a grounded-answer HTTP preview; marked source
 documents remain available through their normal file links.
 Clicking a link opens the browser; generating an answer never launches it.
@@ -2229,7 +2395,14 @@ picker regardless of the listener setting, so VS Code/OS associations can handle
 them as before. When the user selects a document from the numbered picker,
 **only that file** is written to a short-lived temp directory; other documents
 remain in RAM. If the user skips the prompt entirely, no file is written at all.
-Temp files are deleted when the process exits.
+Temp files are deleted on normal process exit. At RAGChat startup, matching
+`rag_marked_*` directories under `tmp/ragchat` are removed with the guarded
+deletion helper. The sweep cannot distinguish active sessions from leftovers;
+stop other RAGChat sessions before starting another instance.
+Paths supplied to the project must use explicit home directories rather than
+leading `~` shorthand. Guarded deletion rejects that shorthand before use.
+The guard checks path containment lexically and does not resolve symbolic links
+or junctions; such links can point outside the project root.
 
 Terminals that support OSC 8 hyperlinks (Windows Terminal, VS Code, iTerm2, Kitty, WezTerm, …) display clickable links instead of a picker; all files are written up-front in that case so the links are ready to click.
 
@@ -2307,6 +2480,10 @@ by an indexed filename or full path. In CLI session settings, use
 `summary_length=long`, `summary_temperature=0.3`, or `chunk_overlap=5`;
 OpenWebUI accepts API fields of the same names in Advanced Parameters.
 See [document selection and examples](HANDS_ON_TOUR.md#summarize-an-indexed-document).
+If a structured summary is invalid, its error retains the parsing or schema
+failure. Incomplete output due to the output-token limit is one possible cause,
+not a confirmed diagnosis. Try `summary_length=short`; if the problem persists,
+check the backend response's `finish_reason` and JSON schema.
 
 Summary calls use `summary_temperature` (or `SUMMARY_TEMPERATURE`), not the
 ordinary chat `temperature`. Session `top_p`, `top_k`, and extra API passthrough
@@ -2514,7 +2691,7 @@ For a hands-on example, see [Change classification prompts in HANDS_ON_TOUR.md](
 | `_QUERY_LOG` | `<project>/logs/RAGChatService/queries.log` | Audit log path for web-search attempts (separate from RAGChat logs) |
 | `_INTENT_FILTER_LOG` | `<project>/logs/RAGChatService/intent_filter.log` | Intent classifier decision log |
 | `OPENWEBUI_THREAD_POOL_WORKERS` | `2` | Maximum workers in the ThreadPoolExecutor |
-| `SHOW_CLI_LIKE_ALGO_RESULTS` | `True` | Append filter chain results to LLM answers in Markdown format |
+| `SHOW_CLI_LIKE_ALGO_RESULTS` | `True` for service; `False` for RAGChat | Include filter-chain summaries in service responses. RAGChat displays available query and answer summaries after sources; confidence follows last. Service answers appear as text in a code box; source metadata and links follow outside it. |
 | `_SERVE_DOCS.cors_origins` | `[]` | Allowed browser origins for the `/marked` endpoint |
 | `_SERVE_DOCS.ttl_seconds` | `1800` | TTL for highlighted documents in cache (30 min) |
 | `_SERVE_DOCS.max_total_mb` | `200` | Maximum total size of cached documents in MB |
@@ -2581,6 +2758,13 @@ Detection is configured per application inside `_BANNED_DETECT[_ACTIVE_DETECTION
 - **MASKING** — whether to redact matched spans before processing (`APPLY_MASKING`).
 - **PROMPT_CHECK** — whether to run an LLM-based compliance check on the prompt (`Check`), and with which LLM parameters.
 - **PIPELINE_CHECK** — the retrieval/content pipeline with per-algorithm thresholds.
+
+The global `_BANNED_DETECT["SHOW_ONLY_TRIGGERING_RESULTS"]` setting controls only
+which result rows are displayed. By default, depth-trigger output shows the
+strongest threshold-passing result per algorithm, while breadth-trigger output
+shows the positive-score results for phrases meeting the breadth requirement.
+Detection decisions and per-app thresholds are unchanged. Set the option to
+`False` to display all matched rows.
 
 Example: RAGLoad disables prompt checking (`"Check": False`) but enables masking and pipeline checks. RAGChat enables all three.
 
@@ -2702,10 +2886,10 @@ RAGLoad, RAGChat and RAGChatService. Keys in `Config_Load_Chunkers.py`,
 `Config_Internet_Env.py` are not available as CLI arguments — edit those files directly.
 
 ```bash
-python ./src/Apps/RAGLoad.py --doc-dir MyDocs --debug-level 30
-python ./src/Apps/RAGChat.py --debug-level 30
-python ./src/Apps/RAGChatService.py --debug-level 30
-python ./src/Apps/DocClassify.py --doc-dir MyDocs --debug-level 30
+python ./src/Apps/RAGLoad.py --doc-dir MyDocs --debug-level 3000
+python ./src/Apps/RAGChat.py --debug-level 3000
+python ./src/Apps/RAGChatService.py --debug-level 3000
+python ./src/Apps/DocClassify.py --doc-dir MyDocs --debug-level 3000
 ```
 
 Run with `--help` to see all overridable parameters.

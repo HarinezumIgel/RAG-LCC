@@ -14,6 +14,9 @@ this file's own drive, so the suite is identical on Windows and POSIX.
 """
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -26,7 +29,7 @@ from Commons.DriveRootGuard import (
     is_drive_root,
     resolve_guard_path,
 )
-from Commons.Exceptions import DriveRootExecutionError
+from Commons.Exceptions import ConfigurationError, DriveRootExecutionError
 
 # Platform-appropriate drive/filesystem root ('C:\' / 'D:\' … or '/').
 _DRIVE, _ = os.path.splitdrive(os.path.abspath(__file__))
@@ -109,6 +112,15 @@ class TestIsDriveRoot:
         resolved = resolve_guard_path("c::/", base_dir=str(tmp_path))
         assert is_drive_root(resolved) is True
 
+    @pytest.mark.parametrize("value", ["~", "~/child", "~other/child", "  ~/child"])
+    def test_resolve_guard_path_refuses_home_shorthand(self, tmp_path, value):
+        with pytest.raises(ValueError, match="Home shorthand"):
+            resolve_guard_path(value, base_dir=str(tmp_path))
+
+    def test_resolve_guard_path_refuses_home_shorthand_base(self):
+        with pytest.raises(ValueError, match="Home shorthand"):
+            resolve_guard_path("child", base_dir="~/project")
+
     def test_traversal_that_collapses_to_root_is_blocked(self):
         assert is_drive_root("..", base_dir=_FS_ROOT) is True
         assert is_drive_root("../../..", base_dir=_FS_ROOT) is True
@@ -132,6 +144,227 @@ class TestPathSlotHeuristics:
 
     def test_bare_dotdot_stays_non_path_for_non_path_slot(self):
         assert is_path_like_slot("MODEL", "..") is False
+
+
+def test_startup_path_columns_align_and_preserve_presence(
+    tmp_path, monkeypatch, capsys
+):
+    import re
+    import wcwidth
+    from Commons.StartupCommons import StartupCommons
+
+    directory = tmp_path / "表"
+    directory.mkdir()
+    slots = [
+        ("DOC_DIR", str(directory)),
+        ("LONG_LOG_FILE", str(directory / "output.log")),
+        ("MISSING_DIR", str(tmp_path / "missing")),
+        ("MISSING_LOG_FILE", str(tmp_path / "missing" / "output.log")),
+    ]
+    monkeypatch.setattr(StartupCommons, "_collect_path_slots", lambda _cfg: slots)
+    monkeypatch.setattr(StartupCommons, "_resolve_project_root", lambda _cfg: tmp_path)
+    StartupCommons._validate_config_path_slots(StubConfig(str(tmp_path)))
+
+    lines = [
+        re.sub(r"\033\[[0-9;]*m", "", line)
+        for line in capsys.readouterr().out.splitlines()
+        if any(name in line for name, _ in slots)
+    ]
+    assert len(lines) == len(slots)
+    positions = [
+        tuple(
+            wcwidth.wcswidth(line[: line.index(marker)])
+            for marker in (" -> ", "present", ": ")
+        )
+        for line in lines
+    ]
+    assert len(set(positions)) == 1
+    assert lines[0].endswith(": YES")
+    assert "present (containing dir)" in lines[1] and lines[1].endswith(": YES")
+    assert lines[2].endswith(": NO")
+    assert "present (containing dir)" in lines[3] and lines[3].endswith(": NO")
+
+
+def test_startup_path_guard_still_rejects_filesystem_root(tmp_path, monkeypatch):
+    from Commons.Exceptions import ConfigurationError
+    from Commons.StartupCommons import StartupCommons
+
+    monkeypatch.setattr(
+        StartupCommons, "_collect_path_slots", lambda _cfg: [("DOC_DIR", _FS_ROOT)]
+    )
+    monkeypatch.setattr(StartupCommons, "_resolve_project_root", lambda _cfg: tmp_path)
+    with pytest.raises(ConfigurationError, match="DOC_DIR"):
+        StartupCommons._validate_config_path_slots(StubConfig(str(tmp_path)))
+
+
+def test_startup_rejects_home_shorthand_in_config_path(tmp_path, monkeypatch):
+    from Commons.StartupCommons import StartupCommons
+
+    monkeypatch.setattr(
+        StartupCommons, "_collect_path_slots", lambda _cfg: [("DOC_DIR", "~/docs")]
+    )
+    monkeypatch.setattr(StartupCommons, "_resolve_project_root", lambda _cfg: tmp_path)
+    with pytest.raises(ConfigurationError, match="Home shorthand") as caught:
+        StartupCommons._validate_config_path_slots(StubConfig(str(tmp_path)))
+    assert "DOC_DIR" in str(caught.value)
+    assert "~/docs" in str(caught.value)
+    assert "explicit path" in str(caught.value)
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
+def test_stopwords_startup_path_uses_project_cache_and_rejects_home_shorthand(tmp_path):
+    from Commons.StartupCommons import StartupCommons
+
+    class CacheConfig:
+        def __init__(self, cache_path):
+            self.cache_path = cache_path
+
+        def get_str(self, key, default="", *, silent=False):
+            return {
+                "_ABSOLUTE_PATH": str(tmp_path),
+                "_CACHE_PATH": self.cache_path,
+            }.get(key, default)
+
+    expected = tmp_path / ".caches" / "nltk" / "corpora" / "stopwords"
+    assert (
+        StartupCommons._resolve_expected_stopwords_dir(CacheConfig(".caches"))
+        == expected
+    )
+    with pytest.raises(ConfigurationError, match="Home shorthand") as caught:
+        StartupCommons._resolve_expected_stopwords_dir(CacheConfig("~/cache"))
+    assert "_CACHE_PATH" in str(caught.value)
+    assert "~/cache" in str(caught.value)
+    assert "Config_Global.py" in str(caught.value)
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
+@pytest.mark.parametrize("cache_path", ["../outside", "absolute"])
+def test_stopwords_startup_rejects_cache_outside_project(tmp_path, cache_path):
+    from Commons.StartupCommons import StartupCommons
+
+    project = tmp_path / "project"
+    project.mkdir()
+    if cache_path == "absolute":
+        cache_path = str(tmp_path / "outside")
+
+    class CacheConfig:
+        def get_str(self, key, default="", *, silent=False):
+            return {"_ABSOLUTE_PATH": str(project), "_CACHE_PATH": cache_path}.get(
+                key, default
+            )
+
+    with pytest.raises(ConfigurationError, match="_CACHE_PATH.*project root"):
+        StartupCommons._resolve_expected_stopwords_dir(CacheConfig())
+    with pytest.raises(ConfigurationError, match="_CACHE_PATH.*project root"):
+        StartupCommons._ensure_nltk_stopwords_installed(CacheConfig())
+
+
+def test_stopwords_startup_uses_configured_default_cache(tmp_path, monkeypatch):
+    from Commons.StartupCommons import StartupCommons
+    from Configuration import Config_Global
+
+    monkeypatch.setattr(Config_Global, "_CACHE_PATH", "custom-cache")
+
+    class CacheConfig:
+        def get_str(self, key, default="", *, silent=False):
+            return {"_ABSOLUTE_PATH": str(tmp_path), "_CACHE_PATH": ""}.get(
+                key, default
+            )
+
+    assert StartupCommons._resolve_expected_stopwords_dir(CacheConfig()) == (
+        tmp_path / "custom-cache" / "nltk" / "corpora" / "stopwords"
+    )
+
+
+def test_stopwords_startup_keeps_lexical_symlink_path(tmp_path):
+    from Commons.StartupCommons import StartupCommons
+
+    project = tmp_path / "project"
+    outside = tmp_path / "outside"
+    project.mkdir()
+    outside.mkdir()
+    link = project / "cache-link"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Creating symlinks is unavailable: {exc}")
+
+    class CacheConfig:
+        def get_str(self, key, default="", *, silent=False):
+            return {"_ABSOLUTE_PATH": str(project), "_CACHE_PATH": "cache-link"}.get(
+                key, default
+            )
+
+    assert StartupCommons._resolve_expected_stopwords_dir(CacheConfig()) == (
+        link / "nltk" / "corpora" / "stopwords"
+    )
+
+
+def test_startup_project_root_rejection_is_actionable():
+    from Commons.StartupCommons import StartupCommons
+
+    with pytest.raises(ConfigurationError) as caught:
+        StartupCommons._resolve_project_root(StubConfig("~/project"))
+    assert "_ABSOLUTE_PATH" in str(caught.value)
+    assert "~/project" in str(caught.value) and "explicit path" in str(caught.value)
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
+def test_stopwords_project_root_rejection_is_actionable():
+    from Commons.StartupCommons import StartupCommons
+
+    class ConfigStub:
+        def get_str(self, key, default="", *, silent=False):
+            return {"_ABSOLUTE_PATH": "~/project", "_CACHE_PATH": ".caches"}.get(
+                key, default
+            )
+
+    with pytest.raises(ConfigurationError) as caught:
+        StartupCommons._resolve_expected_stopwords_dir(ConfigStub())
+    assert "_ABSOLUTE_PATH" in str(caught.value)
+    assert "~/project" in str(caught.value) and "explicit path" in str(caught.value)
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
+def test_startup_reports_invalid_config_path_to_user(tmp_path, monkeypatch, capsys):
+    from Commons.StartupCommons import StartupCommons
+
+    monkeypatch.setattr(
+        StartupCommons, "_collect_path_slots", lambda _cfg: [("DOC_DIR", "~/docs")]
+    )
+    monkeypatch.setattr(StartupCommons, "_resolve_project_root", lambda _cfg: tmp_path)
+    monkeypatch.setattr(StartupCommons, "_die", _raise_system_exit)
+    with pytest.raises(ConfigurationError) as caught:
+        StartupCommons._validate_config_path_slots(StubConfig(str(tmp_path)))
+    with pytest.raises(SystemExit):
+        StartupCommons._handle_top_level_exception(caught.value)
+    output = capsys.readouterr().out
+    assert "DOC_DIR" in output and "~/docs" in output and "explicit path" in output
+
+
+def test_nltk_path_normalization_rejects_home_shorthand(tmp_path):
+    from Scripts.NLTK_Stopwords_WordNet import _normalize_abs_path
+
+    assert _normalize_abs_path(tmp_path / "corpora") == tmp_path / "corpora"
+    with pytest.raises(ValueError, match="Home shorthand"):
+        _normalize_abs_path("~/corpora")
+
+
+@pytest.mark.parametrize(
+    "script", ["check_path_guard.py", "check_path_guard_driveroot.py"]
+)
+def test_guard_script_rejects_home_shorthand_override(script, tmp_path):
+    script_path = Path(__file__).resolve().parents[1] / "src" / "Scripts" / script
+    result = subprocess.run(
+        [sys.executable, str(script_path), "~/project"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "Home shorthand" in result.stderr
+    assert not (tmp_path / "~").exists()
 
 
 # ---------------------------------------------------------------------------

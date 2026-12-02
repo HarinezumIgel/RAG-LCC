@@ -3,6 +3,7 @@
 from typing import Any, Callable
 
 from AI.TokenBudget import TokenBudget
+from Chat.Query.QueryRewriteMode import resolve_rewrite_mode
 from Config.Config import Config
 from Globals.Session import Session
 from Gui.Colors import CYAN, GREEN, RESET, YELLOW
@@ -89,9 +90,22 @@ class QuerySettingsPresenter:
     def session_values(self, session: Session | None = None) -> dict[str, Any]:
         """Return the explicit allowlist of user-configurable session settings."""
         s = session or self.session
+        referent_config = self.cfg.get_dict("_REFERENT_RESOLUTION", {})
+        referent_threshold = getattr(s, "referent_confidence_threshold", None)
+        referent_margin = getattr(s, "referent_ambiguity_margin", None)
 
         # Build values dict based on known attributes
         values: dict[str, Any] = {
+            "referent_confidence_threshold": (
+                referent_threshold
+                if referent_threshold is not None
+                else referent_config.get("confidence_threshold")
+            ),
+            "referent_ambiguity_margin": (
+                referent_margin
+                if referent_margin is not None
+                else referent_config.get("ambiguity_margin")
+            ),
             "summary_length": (
                 s.summary_length
                 if s.summary_length is not None
@@ -173,7 +187,6 @@ class QuerySettingsPresenter:
             "history_keep": getattr(s, "turns", None),
             "history_prune": getattr(s, "prune_batch", None),
             "rewrite_context": getattr(s, "max_history_turns", None),
-            "topic_summary": getattr(s, "topic_summary_mode", None),
             "debug_level": getattr(s, "debug_level", None),
             "mark_text": getattr(s, "mark_text", False),
             "extra_ollama_options": getattr(s, "extraOllamaOptions", None),
@@ -248,6 +261,7 @@ class QuerySettingsPresenter:
         for alias, canonical in self._FRIENDLY_TOKEN_MAP.items():
             if canonical in values:
                 values[alias] = values[canonical]
+        values["query_rewrite"] = resolve_rewrite_mode(self.cfg, s)
         return values
 
     def _resolve_terminal_line_size(self, session: Session | None = None) -> int:
@@ -319,6 +333,12 @@ class QuerySettingsPresenter:
             print(f"[debug_mode] {mode!r}")
 
         handlers: dict[str, Callable[[], None]] = {
+            "referent_confidence_threshold": lambda: print(
+                f"[referent_confidence_threshold] {self.session_values()['referent_confidence_threshold']}"
+            ),
+            "referent_ambiguity_margin": lambda: print(
+                f"[referent_ambiguity_margin] {self.session_values()['referent_ambiguity_margin']}"
+            ),
             "confidence_evaluation": lambda: print(
                 "[confidence_evaluation] "
                 + QualityDimensionEvaluator.resolve_mode(self.cfg, s)
@@ -373,7 +393,6 @@ class QuerySettingsPresenter:
             "rewrite_context": lambda: print(
                 f"[rewrite_context] {s.max_history_turns}"
             ),
-            "topic_summary": lambda: print(f"[topic_summary] {s.topic_summary_mode}"),
             "terminal_line_size": lambda: print(
                 f"[terminal_line_size] {self._resolve_terminal_line_size()}"
             ),

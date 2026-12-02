@@ -1,18 +1,39 @@
 from typing import Any
 
+_REFERENT_RESOLUTION: dict[str, Any] = {
+    # A candidate must score strictly above this threshold to be selected.
+    # Scores are normalized heuristics, not probabilities.
+    "confidence_threshold": 0.75,
+    # The winner must lead the next compatible candidate by at least this much.
+    # Otherwise resolution abstains and the selected rewrite mode decides what follows.
+    "ambiguity_margin": 0.05,
+    # Feature weights must be finite values in [0, 1] and sum to 1.
+    "weights": {
+        # Latest user or validated subject mentions, matching descriptions/ordinals,
+        # or query-word overlap.
+        "topic_continuity": 0.30,
+        # How recent the candidate's best mention is within the available history.
+        "recency": 0.25,
+        # The strongest grammatical prominence among the candidate's mentions.
+        "grammar": 0.15,
+        # Grammatical number and description/ordinal compatibility, not world knowledge.
+        "semantic_compatibility": 0.20,
+        # Mention count relative to the most frequently mentioned candidate.
+        "frequency": 0.10,
+    },
+}
+
 _QUERY_REWRITE: dict[str, Any] = {
-    "enabled": True,
+    # salient, salient_fallback, last_answer, or off
+    "mode": "salient_fallback",
     "topic_confidence_threshold": 0.5,  # Minimum LLM confidence (0.0-1.0) to use the contextual
     # rewrite (depends_on_previous_turn=True path). Below this
     # threshold standalone_rewrite is used instead.
-    "TOPIC_SUMMARY_MODE": "last",  # Controls rolling_topic_summary passed to the topic-detect LLM.
-    # "last" = ASSISTANT block from the most recent history turn only.
-    # "all"  = ASSISTANT blocks from all turns in the history window.
     # Retrieval gate: noun heads that signal an attribute/property query without
-    # a concrete entity anchor.  If the rewritten query's root NP head matches one
-    # of these and contains no named entity or proper noun, retrieval is blocked
-    # and a clarification message is returned instead.  The list is intentionally
-    # small and domain-agnostic — do not add specific attribute names here.
+    # a subject anchor. If a noun-phrase head matches one of these and no
+    # subject is identified, retrieval is blocked and clarification is requested.
+    # The list is intentionally small and domain-agnostic — do not add specific
+    # attribute names here.
     "meta_descriptors": [
         "specifications",
         "specification",
@@ -55,8 +76,6 @@ _QUERY_REWRITE: dict[str, Any] = {
         "top_k": 10,
         "top_p": 0.9,
         "num_predict": 256,
-        "use_ollama_gpu": True,
-        "streaming": False,
     },
 }
 
@@ -94,7 +113,6 @@ _MULTI_QUERY: dict[str, Any] = {
         "top_k": 40,
         "top_p": 0.95,
         "num_predict": 256,
-        "use_ollama_gpu": True,
         "streaming": False,
     },
 }

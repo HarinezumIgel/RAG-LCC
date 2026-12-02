@@ -18,7 +18,7 @@ class Masker(SingletonMixin):
     - Masks are simple replacement strings only (no callables).
     - Rules are applied in ascending priority order, then by name.
     - If no config is provided, no rules are loaded (empty spec list).
-    - Every debug pretty call is guarded by `if DebugHelper.check(self.cfg, 40):`.
+    - Every debug pretty call is guarded by `if DebugHelper.check(self.cfg, 4000):`.
     - Per-call match summaries use the same level-40 guard.
     """
 
@@ -50,7 +50,7 @@ class Masker(SingletonMixin):
             )
             self.specs = self._normalize_and_compile(regex_definitions)
 
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "D", "Masker", f"Compiled {len(self.specs)} mask patterns"
             )
@@ -64,7 +64,7 @@ class Masker(SingletonMixin):
         if self.apply_masking is False or not text:
             return text
 
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "D", "Masker", f"Masking text with {len(self.specs)} rules"
             )
@@ -76,16 +76,16 @@ class Masker(SingletonMixin):
             try:
                 out = pattern.sub(mask, out)
             except Exception as e:
-                if DebugHelper.check(self.cfg, 40):
+                if DebugHelper.check(self.cfg, 4000):
                     self.pretty.write(
                         "D", "Masker", f"Error applying spec '{name}': {e}"
                     )
                 out = before
             if out != before:
                 matches += 1
-                if DebugHelper.check(self.cfg, 40):
+                if DebugHelper.check(self.cfg, 4000):
                     self.pretty.write("I", "Masker", f"Applied '{name}' using {mask}")
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "I",
                 "Masker",
@@ -107,7 +107,7 @@ class Masker(SingletonMixin):
         for name, cfg in raw.items():
             # Skip disabled specs
             if not cfg.get("enabled", True):
-                if DebugHelper.check(self.cfg, 40):
+                if DebugHelper.check(self.cfg, 4000):
                     self.pretty.write(
                         "D", "Masker", f"Spec '{name}' disabled; skipping"
                     )
@@ -115,7 +115,7 @@ class Masker(SingletonMixin):
 
             # Validate required fields
             if "pattern" not in cfg or "mask" not in cfg:
-                if DebugHelper.check(self.cfg, 40):
+                if DebugHelper.check(self.cfg, 4000):
                     self.pretty.write(
                         "D",
                         "Masker",
@@ -129,7 +129,7 @@ class Masker(SingletonMixin):
 
             # Mask must be a string for simple replacement
             if not mask:
-                if DebugHelper.check(self.cfg, 40):
+                if DebugHelper.check(self.cfg, 4000):
                     self.pretty.write(
                         "D", "Masker", f"Spec '{name}' mask must be a string; skipping"
                     )
@@ -147,7 +147,7 @@ class Masker(SingletonMixin):
             else:
                 compiled = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
             specs.append((compiled, mask, name))
-            if DebugHelper.check(self.cfg, 40):
+            if DebugHelper.check(self.cfg, 4000):
                 self.pretty.write(
                     "D", "Masker", f"Loaded spec '{name}' (priority={priority})"
                 )

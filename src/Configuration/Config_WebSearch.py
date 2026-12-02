@@ -26,7 +26,7 @@ from typing import Any
 # │                                             effect when WEB_SEARCH_MODE is  │
 # │                                             not "1".                        │
 # │  web_search (session)    per-request        Caller opt-in. Ignored when     │
-# │                                             WEB_SEARCH_MODE is "0".          │
+# │                                             WEB_SEARCH_MODE is "0".         │
 # │                                                                             │
 # │  WEB_SEARCH_MODE values:                                                    │
 # │                                                                             │

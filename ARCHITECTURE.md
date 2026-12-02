@@ -144,7 +144,20 @@ src/
 │
 ├── Chat/                          RAGChat conversation layer
 │   ├── RAGChatImpl.py             Retrieval facade, store lifecycle, and summary access
-│   ├── QueryNormalizer.py         Detection, translation, rewrite, gates, and query expansion
+│   ├── Query/                     Query normalization, rewriting, splitting, and settings metadata
+│   │   ├── ChatHistoryMetadata.py Versioned per-turn annotations for reference resolution
+│   │   ├── QueryNormalizer.py     Query language detection, translation, and rewrite orchestration
+│   │   ├── QueryRewriteMode.py    Shared rewrite-mode definitions and resolution
+│   │   ├── QueryValidation.py     Final-query compliance and retrieval eligibility checks
+│   │   ├── QueryExpansion.py      Alternate retrieval query generation
+│   │   ├── ReferentResolver.py    Deterministic reference candidates, scoring, and trace
+│   │   ├── ReferentResolutionFlow.py Scoped history, guarded fallback, and resolution diagnostics
+│   │   ├── PromptRewrite.py       Query rewriting / coreference resolution (LLM-based)
+│   │   ├── RewritePrompt.py       Rewrite prompt construction and reference validation
+│   │   ├── QueryCommandMetadata.py Command definitions, aliases, and grouped display metadata
+│   │   ├── PendingClarification.py Pending reference choices and response matching
+│   │   ├── KeywordActionSplitter.py Validated local needs, keywords, and answer/operation tasks
+│   │   └── SubjectQuery.py        Subject and reference analysis
 │   ├── LocalRetrieverExecutor.py  Vector and indexed retrieval dispatch and guardrails
 │   ├── RetrievalReranker.py       Ordinary and split-query scoring and language selection
 │   ├── RetrievalContextBuilder.py  Candidate merging, chunk selection, and context assembly
@@ -153,16 +166,13 @@ src/
 │   ├── Chatter.py                 Session shell and turn management
 │   ├── CommandProcessor.py        In-chat command dispatch (strategy!, mode!, debug!, …)
 │   ├── ChatContext.py             Multi-turn context storage and pruning
-│   ├── PromptRewrite.py           Query rewriting / coreference resolution (LLM-based)
 │   ├── QueryParts.py              CLI command coordinator and concrete settings picker
-│   ├── QueryCommandMetadata.py    Command definitions, aliases, and grouped display metadata
 │   ├── QuerySettingsPresenter.py  Settings help and current-value presentation
 │   ├── SessionSettingsApplier.py  Session changes, flow defaults, and context-window warnings
 │   ├── QueryPartsProtocol.py     Typed shared-state contract for CLI settings responsibilities
 │   ├── RetrievalGate.py           Blocks under-specified queries; returns ❔ clarification
 │   ├── ConfidenceEvaluator.py     Final answer confidence (C_final, HIGH/MEDIUM/LOW band)
 │   ├── ContextSummarizer.py       Context-budgeted map/reduce document summarization
-│   ├── KeywordActionSplitter.py   Validated local needs, keywords, and answer/operation tasks
 │   └── MarkedDocsViewer.py        CLI picker for highlighted source documents
 │
 ├── Orchestrator/                  Retrieval pipeline control
@@ -238,6 +248,12 @@ src/
 │   ├── PerfLogger.py              Performance event logging (start/stop timestamps)
 │   ├── PipelineSettingsSummarizer.py  Human-readable pipeline-state summary for the startup banner
 │   └── SourcePathLinkifier.py     Converts file paths to OSC-8 terminal hyperlinks
+│
+├── OCR/                            Shared Tesseract wrapper and format-specific picture OCR extractors
+│   ├── OCR.py                     Shared Tesseract OCR wrapper
+│   ├── PictureOCRExtractor.py     Abstract picture-evidence extractor and result type
+│   ├── PdfPictureOCRExtractor.py  OCR text and bounds for embedded PDF pictures
+│   └── MarkdownPictureOCRExtractor.py  OCR local images referenced by Markdown
 │
 ├── Globals/                       Shared runtime state
 │   ├── Globals.py                 Global singletons (compliance log, perf log handles)
@@ -325,30 +341,307 @@ The following diagrams illustrate the intended data flow for experimentation; ac
 
 `RAGChatService` follows the same pipeline as `RAGChat`. The difference is the entry point: `RAGChat` uses an interactive terminal GUI, while `RAGChatService` accepts requests through an OpenAI-compatible HTTP listener and dispatches them to worker threads.
 
-After query rewrite, a **RetrievalGate** step checks whether the rewritten query is specific enough to retrieve meaningfully. If not (e.g. *"what are the specifications?"* or *"does it have spines?"* with no prior entity anchor), the gate short-circuits retrieval and returns a `❔` clarification message to the user instead of calling the LLM. Detection uses spaCy `Person=3` morphology — no hand-maintained word lists.
+After query rewrite, a **RetrievalGate** step checks whether the rewritten query is specific enough to retrieve meaningfully. If not (e.g. *"what are the specifications?"* or *"does it have spines?"* with no prior entity anchor), the gate short-circuits retrieval, logs the reason in the CLI, and returns a `❔` clarification message with the reason and a `new:` topic-reset hint to the user instead of calling the LLM. Detection uses spaCy `Person=3` morphology — no hand-maintained word lists.
+
+Rewrite failures distinguish missing referents, ambiguous alternatives, model
+failures, and ungrounded rewrites. When ambiguity is reported, the clarification
+names the reference and candidate names verified against the supplied context.
+A singular reference reported as resolved to multiple candidates is blocked;
+an explicit plural group may resolve to several members. Detection remains
+model-dependent, not a guarantee. A language retry must not override an identified
+missing or ambiguous reference.
+
+Conversation history stores the assistant's answer without its Markdown
+`Sources` section; citations remain in the answer shown to the user. Reads of
+previously stored turns also omit that section before passing history to
+rewriting or answer generation. The original user text and resolved-subject
+metadata are preserved; source filenames must not become group referents.
+
+#### Query rewrite, split, and subject-resolution path
+
+The examples below follow this illustrative conversation:
+
+> **User:** Tell me about hedgehogs  
+> **Assistant:** Provides information about hedgehogs.  
+> **User:** What do *they* eat?  
+> **Assistant:** Earthworms, beetles, slugs, caterpillars, millipedes,
+> earwigs, and spiders. Snails if nothing else is available.
+
+The diet answer illustrates the final response, not the history available
+when resolving *they*. Actual resolution and answers depend on eligible
+history, validation, and retrieved evidence.
+
+| Stage | What happens | Fallback / consequence | Hedgehog example |
+| --- | --- | --- | --- |
+| Select rewrite mode | The orchestrator selects `salient`, `salient_fallback`, `last_answer`, or `off`. `salient` modes inspect the original-language query and compatible conversation history before splitting or translation. | `off` disables resolution and rewriting. History, `new:`, and pronoun-substitution controls gate context use in every mode. | “What do they eat?” enters salient resolution first in the default `salient_fallback` mode. |
+| Limit the history window | `max_history_turns` limits the history inspected by salient resolution (and by the legacy rolling-history rewrite, which orchestrated turns do not reach); `1` means the newest turn, while `0` adds no rewrite-specific limit (the chat-context retention limit still applies). | `last_answer` and `salient_fallback` fetch the newest compatible answer directly, regardless of this window. In `salient_fallback`, extra history annotations remain window-limited. | With `max_history_turns=1`, the window contains “Tell me about hedgehogs” and the assistant's information about hedgehogs. |
+| Resolve salient referents | In `salient` modes, the deterministic resolver extracts references and noun-phrase candidates from eligible user/assistant history, scores candidates, and expands the query only when the confidence threshold and ambiguity margin are met. Multiple references are replaced together or not at all. | Missing or ambiguous candidates leave the query unexpanded and mark it underspecified; the ordinary retrieval gates still apply. | “What do they eat?” becomes “What do hedgehogs eat?” if *they* resolves confidently to hedgehogs. |
+| Try the salient fallback | Only `salient_fallback` may ask the rewrite LLM to resolve an underspecified query, using the newest compatible answer. The candidate must remove unresolved references and preserve selected referents and original query content. | No eligible answer or a failed validation rejects the candidate and leads to clarification. `salient` does not call this fallback. `last_answer` uses the one-turn LLM route instead of deterministic resolution. | If salient resolution abstains, the LLM uses the preceding information about hedgehogs to propose “What do hedgehogs eat?”; the proposal must pass validation. |
+| Split the request | When keyword/action splitting is enabled, the splitter separates local evidence-retrieval questions from the answer operation. It receives the expanded query when salient resolution ran, otherwise the original query. The answer instruction remains a context-only instruction. | A decomposition that invents entities or drops unresolved references is retried once. Only after a second such failure may a narrow, explicit standalone question be retained, and only when it has no action or history dependency; other failures are clarified rather than guessed. | The resolved question produces one retrieval need: “What do hedgehogs eat?” There is no additional formatting operation; the answer instruction asks for a context-only answer. |
+| Resolve each split subject | Self-contained retrieval questions skip history-dependent rewriting. A question that needs a prior referent is rewritten against the previous answer; subjectless or modifier-only fragments can reuse the previous subject. A standalone action-only request may also inherit the previous subject when the history and rewrite controls allow it. | If the needed subject/answer is unavailable, the rewrite remains unresolved, or a split would lose a selected referent, retrieval is blocked and the user is asked to clarify or name the subject. | “What do hedgehogs eat?” already names its subject, so it needs no further history-dependent rewrite. |
+| Normalize and retrieve | Accepted queries are translated as required by the retrieval-language mode. Split retrieval questions are normalized independently; they do not get generated alternate queries. | A retry to correct the rewrite's output language is skipped if the reference is already marked missing or ambiguous. Retrieval is blocked while the query remains marked underspecified, even if translation changes its wording. | Retrieve diet evidence for “What do hedgehogs eat?” and generate the illustrative earthworms-to-snails answer above from supported context. |
+
+#### Optional deterministic referent resolution
+
+In `salient` and `salient_fallback` modes, the orchestrator analyzes the
+original-language user query and scoped conversation history before splitting
+and translation. Each resolver instance reads and validates its settings from
+the shared `Config` loader. The resolver extracts spaCy noun-phrase candidates from user
+and assistant messages and, when compatible, the validated subject stored for
+an earlier action turn. Stored subjects use the English fallback and are only
+included with compatible web/page-fetch settings. For non-English queries, each
+noun token in the stored retrieval subject must also appear verbatim, ignoring
+case, in compatible user or assistant history within the active history window.
+This conservative check avoids blindly parsing translated subjects as the user's
+language, but may omit valid subjects with different inflections or translations.
+These additional sources are labeled `user_subject` in
+the trace. The resolver scores candidates and substitutes a reference only when
+its score exceeds the threshold and its lead meets the ambiguity margin.
+Otherwise it leaves the query unchanged. Multiple
+references are applied together or not at all. The original and expanded
+queries and the complete decision are kept in turn state. Ordinary compliance
+and retrieval gates still run on the resulting query.
+
+The component also accepts caller-supplied retrieved chunks, but the chat
+pipeline does not perform an extra retrieval or reuse previous chunks. History
+obeys the existing conversation, file and language filters and respects
+`new:`, disabled history, and rewrite/pronoun controls. Entries without
+separately identifiable user and assistant text, including aggregated history,
+are skipped and listed in the trace. API-supplied earlier messages are not a
+replacement for RAG-LCC's own conversation history.
+
+In the default `salient_fallback` mode, an unresolved decision can be sent to
+the rewrite LLM with the newest compatible answer and validated history
+annotations when available. No compatible answer,
+a failed or ungrounded rewrite, a remaining reference, loss of a selected
+referent or original query content, or multiple unresolved references leads
+to clarification. `salient` never calls the fallback. `last_answer` uses the
+one-turn LLM rewrite instead of the deterministic resolver; `off` disables
+both. History, `new:`, and pronoun controls apply to all modes. Grounding is
+not a guarantee that an LLM chose the semantically correct referent.
+A resolved query is passed to the existing
+splitter when enabled, and a decomposition that loses a selected referent is
+rejected. LLM-generated alternate queries are suppressed for turns with
+detected references. Existing indexed shaping and translation may still
+produce query variants; `retrieval_queries_used` retains completed local
+dispatches, not proposed forms. The rest of the pipeline, including splitting,
+translation, retrieval and answer generation, is not guaranteed deterministic.
+The existing retrieval gates still apply in all modes.
+
+#### Conversation metadata
+
+Completed turns store a versioned JSON annotation alongside the unchanged
+history text. It contains user and assistant noun-phrase mentions, a subject
+query and its candidate mentions, reference spans and decisions, recognized
+selection/fragment/inherited-subject ellipses, an action when available, and
+previous resolution records. Candidate mentions are grammatical heuristics,
+not an exhaustive semantic entity list. Selected referents are preserved
+separately even when parsing the rewritten question groups them incorrectly.
+An accepted fallback without a specific mapped referent is marked as such;
+it does not invent a reference-to-entity mapping. Compatible candidates that
+the accepted rewrite actually introduces are retained as subject candidates.
+The annotation also retains the resumed question and explicit choice for
+clarification replies. Version-1
+and version-2 annotations remain readable. The current action is recorded only
+after the request has been split; resolution never depends on a split that has
+not happened yet.
+
+The salient resolver reuses annotations only when their source digest, parser
+identity, turn, source query and mention offsets match the stored text. Missing
+annotations on compatible legacy turns are re-extracted; invalid, stale or oversized
+annotations are reported and the raw turn remains available. Turns with missing
+or incompatible web/page-fetch flags are excluded from resolution.
+Aggregated turns are skipped and appear in `skipped_history_turns`; the
+annotations do not resurrect entities from pruned turns. The fallback can use
+the newest compatible answer plus the latest available annotation, including
+the prior user query and action as context, not as instructions to carry over.
+It also receives a bounded list of compatible resolver candidates with their
+source roles and heuristic scores. A fallback that introduces verbs from the
+previous action without an explicit request for them is rejected; this is a
+conservative linguistic check, not a guarantee of preserved intent. Its
+candidate and validation status remain visible in the structured trace. Each
+decision also records its close compatible candidates as
+`ambiguity_candidates`. A validated inherited subject carries its previously
+stored candidate mentions forward rather than reparsing them as a new subject.
+At Query Rewrite debug level 2900, brown diagnostics summarize resolution
+decisions, history controls, fallback results, action-only subject inheritance,
+annotation reuse, and pending-clarification outcomes.
+Standard level 3000 shows pending clarification data when saved or loaded;
+Chat History Metadata level 3010 shows each scoped history turn's text and
+metadata as JSON before resolver-specific filtering, plus full annotations
+when stored or reused. It also reports an empty or disabled history. These
+diagnostics can contain conversation content.
+
+When multiple compatible candidates have scores within the ambiguity margin,
+an LLM proposal is recorded but not accepted, even when the top score is
+below the selection threshold. If exactly one reference is ambiguous and a
+compatible previous turn exists, the clarification lists the candidates and
+stores the pending question on that turn. A next-turn reply matching exactly
+one choice (optionally prefixed with “the”) resumes the original question.
+Other replies consume the pending choice and are treated as new requests.
+Topic resets, disabled history/rewrite, changed scope and expired history do
+not reuse a pending question. The pending record is not a synthetic history
+turn and is subject to the existing conversation lifetime and retention rules.
+The metadata, pending question and diagnostics may contain
+conversation text; apply the same privacy controls as for chat history.
+
+The scores are heuristics, **not calibrated probabilities**. Topic continuity
+uses the latest user's or validated subject's candidate mentions and content-word overlap; recency is
+relative to the retrieved history window; grammar uses dependency prominence;
+compatibility checks noun number and matching heads for definite descriptions;
+frequency counts mentions. This is not a general semantic ontology: unknown
+number, singular *they*, implicit fragments, model errors, and references that
+require world knowledge can result in clarification or an incorrect selection.
+English definite descriptions beginning with `the` are treated as standalone
+topics if no compatible earlier description preserves their content-word and numeric
+modifiers. Demonstratives remain context-dependent. English definite
+descriptions and former/latter use conservative rules; the
+latter require an identifiable two-item ordered sentence. Other languages
+depend on the installed spaCy model and do not have equivalent
+description/ordinal rules. The confidence threshold and weights need
+evaluation on representative conversations before operational use.
+
+At Query Rewrite debug level 2900, a compact summary shows the decisions, the
+top three compatible candidate scores, and candidate counts. The rewrite flow
+shows the seed, rewritten and final query, or the original query and reason when
+normalization is blocked before those values exist. The session and
+confidence step log retain the complete structured trace, including settings,
+all candidates, feature scores, mention provenance, input sources and reference
+spans. For example, with user
+history “Tell me about hedgehogs.” and assistant history “Hedgehogs eat worms.”,
+the following is an abbreviated trace (the real trace includes all mentions):
+
+```json
+{
+  "original_query": "Are they mammals?",
+  "expanded_query": "Are hedgehogs mammals?",
+  "confidence_threshold": 0.75,
+  "ambiguity_margin": 0.05,
+  "mode": "salient_fallback",
+  "fallback": {"status": "not_needed", "reason": ""},
+  "decisions": [{
+    "pronoun": "they",
+    "selected_referent": "hedgehogs",
+    "confidence": 1.0,
+    "reason": "accepted",
+    "candidate_scores": [
+      {"candidate": "hedgehogs", "score": 1.0},
+      {"candidate": "worms", "score": 0.56}
+    ]
+  }]
+}
+```
+
+These traces contain conversation text; handle logs accordingly.
+Query Rewrite debug also reports whether each applicable legacy rewrite-grounding
+check accepted or rejected its candidate, or why that check was not evaluated.
+When the latest-answer fallback is attempted, debug output identifies the attempt,
+its outcome and reason, and any model proposal rejected before grounding.
+It also shows the final normalized retrieval question(s) and extracted action
+before retrieval gates, for either resolution path.
+
+The Chat settings **Query Rewrite** picker selects the mode; the **Referent
+Resolution** group provides session-only confidence-threshold and
+ambiguity-margin overrides. Clearing an override
+restores the configured value. The resolver reads configuration itself and
+snapshots the session's numeric overrides for each resolution; trace settings
+therefore reflect the values actually used.
+
+Subject rewriting and retrieval-language enforcement are separate stages.
+English-retrieval flows translate a non-English rewrite directly using the
+configured translator, without a second LLM rewrite. If translation is disabled,
+the existing cross-lingual warning remains. Native-retrieval flows never
+translate; the normalizer contains one strict target-language retry for
+language drift, unless the subject is inherited or a missing/ambiguous reference
+was identified. Orchestrated turns always set the active rewrite mode, so this
+legacy retry is currently not reached by CLI or service turns.
 
 #### Keyword/action query splitting
 
-[`KeywordActionSplitter`](src/Chat/KeywordActionSplitter.py) adds a separate,
-non-streaming JSON LLM call **after query normalization, approved history-aware
-rewriting, and retrieval gates**. It is enabled by default through
+[`KeywordActionSplitter`](src/Chat/Query/KeywordActionSplitter.py) adds a separate,
+non-streaming JSON LLM call before query normalization and retrieval gates.
+If both decomposition attempts contain ungrounded entities, a single simple
+standalone question with an explicit noun subject can fall back to the original
+question, with a warning. The rejected output and its keywords are discarded;
+actions, unresolved references, and complex questions do not use this fallback.
+In salient modes, deterministic resolution and the optional latest-answer
+fallback run before splitting, and normalization preserves that decision.
+In `last_answer` mode, only eligible contextual information questions consult
+the latest compatible answer; self-contained split questions and inherited
+subjects skip further history rewriting. The action and answer
+instruction are kept unchanged for answer generation. It is enabled by default through
 [`Config_KeywordActionSplitter.py`](src/Configuration/Config_KeywordActionSplitter.py)
 and the flow's `use_keyword_action_splitter` switch. Both CLI and service use
 the existing `_ACTIVE_LLM_REWRITE_PROMPT` model role, caller, JSON parser, and
 token-budget helpers; no additional model selector or singleton is introduced.
 
-The supplied input is the original request, its translation, and the accepted
-rewrite. The splitter uses approved previous-turn referents rather than
-independently interpreting history; within-request pronouns follow
-`enable_pronoun_substitution`, and retrieval output follows the effective
-retrieval language. Translation and rewrite remain separate upstream stages.
+A validated action-only follow-up (for example, "Now as a mermaid diagram" or
+"Und mit Beispielen?") inherits the newest compatible resolved subject and
+retrieves fresh evidence; previous chunks are never reused. Empty/stopword-only
+fragments also inherit that subject. Modifier fragments such as "And on Linux?"
+use the focused `_PROMPT_SUBJECT_QUERY_RESOLUTION` prompt to merge the modifier
+with the previous subject. Standalone noun topics such as "compliance filters"
+remain standalone. History must match the conversation, file, language and
+web/page-fetch context. Missing history, disabled resolution, or `new:` prevents
+inheritance and produces a clarification instead.
+
+Subject analysis and history mention extraction share a narrow identifier
+heuristic: at least three letter-led, hyphen-separated alphanumeric segments
+with a digit somewhere in the name (for example `manual-dut2-pro`). It preserves
+the complete literal and offsets without changing spaCy tokens or POS tags.
+Ordinary digitless hyphenated words and filename/path fragments do not match.
+This is not general entity recognition, and existing cached annotations are
+not invalidated by this change.
+
+Bare selection follow-ups such as "which eat plants" resolve against the latest
+compatible answer's explicit group, preserving the requested attribute rather
+than guessing which members satisfy it. Ordinary questions such as "What do
+hedgehogs eat?" remain standalone. Plural references such as "do they eat meat"
+must name the group's individual members, not a generic subject like "animals".
+Validated, context-grounded reference candidates expand these references if the
+model's rewrite still uses a generic subject. Rewriting must not filter group
+members by the requested attribute.
+The splitter preserves unresolved "which" and plural group pronouns. If it
+invents entity names or drops those references, it gets one corrective
+decomposition attempt with the same checks. A second invalid result still stops
+retrieval.
+
+When normalization changes the query or extracts a different action, the answer
+notice shows the original request, resolved retrieval query, and action part.
+The same notice is included in CLI and service responses, including streamed
+responses and clarification messages. Unchanged query/action pairs add no
+change notice.
+Notice rows use compact Markdown line breaks without blank lines between query,
+expansion and action entries. CLI rendering uses bright turquoise for queries,
+pale white for executed expansions and bright cyan for actions, with icons on
+the expansion and action headings. API text contains no terminal color codes.
+
+The notice also includes distinct translated/final retrieval forms and every
+distinct expanded or alternate query completed by active local retrieval
+stages, including per-language indexed shaping and keyword legs. Query forms
+are recorded independently of debug verbosity and reset each turn; unchanged
+forms and duplicates across retrievers are not repeated. A completed search with
+zero hits still counts as executed. Planned, failed, disabled or skipped queries
+do not contribute executed query forms; the answer notice labels its expansion
+list as executed.
+
+The input is the referent-expanded request when salient resolution ran, otherwise
+the original request. Entity grounding compares casefolded, whitespace-normalized
+input, so formatting differences such as doubled spaces do not invent entities.
+The splitter preserves unresolved references
+rather than independently interpreting history. Questions remain in the input
+language until normalization; keywords use the effective retrieval language.
+Each resolved question is checked by compliance and retrieval gates before
+any searches begin. All information needs are retained for retrieval.
+At debug level 3000, its diagnostic output contains only queries and the action;
+failures remain visible as warnings.
 
 Its validated `KeywordActionSplit` contains:
 
 | Field | Purpose |
 | --- | --- |
-| `retrieval_queries` | Self-contained information needs; at most 8 by default. |
-| `key_words` | 3–8 distinct retrieval terms/domain synonyms; no guessed answer values. |
+| `retrieval_queries` | Information needs, made self-contained by the subsequent rewrite; at most 8 by default. |
+| `key_words` | Distinct retrieval terms/domain synonyms; 3 suggested, at most 8 by default; no guessed answer values. |
 | `entities` | Explicit names/concepts grounded in the supplied request variants. |
 | `action_part` | Operation on evidence, such as a list, table, comparison, or classification; `null` for plain retrieval. |
 | `answer_instruction` | Complete task beginning `Using only the retrieved context,`; covers all requested answers and operations. |
@@ -357,7 +650,7 @@ There is no `intent` field in this schema. Existing intent/compliance gates
 remain unchanged. String lists are case-insensitively deduplicated; exact
 generic action keywords are removed with a warning, and the remaining list
 must still meet its configured limits. Invalid decomposition emits an explicit
-warning and restores the legacy retrieval/MultiQuery path.
+warning and stops retrieval with a clarification request.
 
 The successful split path is:
 
@@ -381,10 +674,12 @@ The successful split path is:
    [`Config_RAGChat_Prompts.py`](src/Configuration/Config_RAGChat_Prompts.py)
    control this wrapper; the existing main answer prompt is retained.
 
-Splitting replaces the main **local** query selected by `main_query_source`;
-the guardrail still uses `secondary_query_source`. It does not replace the
-stored session query, web search/prefilter query, or web `rerank_query_source`
-path. Conversation history retains the existing user-query/answer behavior;
+Splitting uses the resolved subject for the main local query and its safety-net
+legs. Web search receives the current resolved query; web reranking retains its
+configured query-source selection. Conversation history retains the original
+user query and assistant answer, omitting generated verification notices and
+Markdown Sources sections. The displayed answer is unchanged, and existing
+stored turns are cleaned on read without modifying them;
 decomposition/debug output is not stored as a conversation turn.
 
 This is bounded retrieval plus evidence transformation, **not an agent loop**.
@@ -465,7 +760,7 @@ This flow resolution defines the per-turn pipeline path and is also the control 
 Each profile in `_ORCHESTRATION_FLOWS` controls stage switches such as:
 
 - query processing (`use_query_rewrite`, `use_pronoun_substitution`, `use_keyword_action_splitter`, `use_vector_alternates`)
-- guardrail and language legs (`use_secondary_query`, `use_original_language_vector`, `shape_indexed_queries`, `translate_indexed_queries`, `expand_indexed_queries_with_wordnet`)
+- guardrail and language legs (`use_secondary_query`, `use_original_language_vector`, `shape_indexed_queries`, `translate_indexed_queries`, `expand_indexed_queries_with_synonyms`)
 - retriever gates (`run_vector`, `run_bm25`, `run_graph`, `run_regex`)
 - post-retrieval/answer stages (`run_rerank`, `run_grounding`)
 - rerank fallback controls (`run_low_score_fallback`, `run_low_recall_rescue`)
@@ -806,7 +1101,6 @@ for app-specific differences.
 | `EMBEDDER_BITS` | Embedding precision. |
 | `_ABSOLUTE_PATH` | Project root. |
 | `_CACHE_PATH` | Cache root. |
-| `_CACHE_PATH_ABSOLUTE` | Resolved absolute cache path. |
 | `DOC_DIR` | Input document directory. |
 | `_EXCLUSIONS_DIR` | Exclusion CSV directory. |
 | `USE_EXCLUSIONS` | Enable exclusion handling. |
@@ -898,7 +1192,6 @@ expose either listener remotely. See
 | `_KEYWORD_ACTION_SPLITTER.LLM_PARAM.top_k` | Splitter top-k sampling. |
 | `_KEYWORD_ACTION_SPLITTER.LLM_PARAM.top_p` | Splitter nucleus sampling. |
 | `_KEYWORD_ACTION_SPLITTER.LLM_PARAM.num_predict` | Splitter output-token limit. |
-| `_KEYWORD_ACTION_SPLITTER.LLM_PARAM.use_ollama_gpu` | Ollama GPU use for splitting. |
 | `_PROMPT_KEYWORD_ACTION_SPLITTER` | Decomposition prompt. |
 
 #### Config_Languages.py
@@ -1028,6 +1321,7 @@ not the facade.
 | `_MODELS[impl][role].PROMPT_CHAT` | Answer or guard prompt lookup key. |
 | `_MODELS[impl][role].PROMPT_CLASSIFY` | Classification prompt lookup key. |
 | `_MODELS[impl][role].PROMPT_TOPIC_DETECT` | Rewrite topic prompt lookup key. |
+| `_MODELS[impl][role].PROMPT_SUBJECT_QUERY_RESOLUTION` | Rewrite subject-resolution prompt lookup key; defaults to `_PROMPT_SUBJECT_QUERY_RESOLUTION`. |
 | `_MODELS[impl][role].PROMPT_QUERY_EXPAND` | Rewrite expansion prompt lookup key. |
 | `_MODELS[impl][role].HF_API_KEY` | Model-specific Hugging Face token. |
 | `_MODELS[impl][role].FRIENDLY_NAME` | Human-readable model name. |
@@ -1054,7 +1348,7 @@ not the facade.
 | `_MODELS[provider][role].REQUEST_TIMEOUT` | Provider request timeout. |
 | `_MODELS[provider][role].STREAMING_REQ` | Provider streaming default. |
 | `_MODELS[provider][role].TRY_FALLBACK_URLS` | Probe fallback endpoint URLs. |
-| `_MODELS[provider][role].USE_GPU` | Provider GPU setting. |
+| `_MODELS["ollama"]["_OLLAMA"].OLLAMA_USES_GPU` | Central Ollama LLM generation switch (`False` adds `num_gpu=0` to every Ollama call; `True` omits `num_gpu` and leaves placement to Ollama). vLLM ignores this field; embedding/reranking device selection remains controlled by `USE_CPU`/`EMBEDDER_BITS`. |
 
 Model role and endpoint fields are detailed in the [model reference](CONFIGURATION_REFERENCE.md#-2-config_modelspy--model-definitions).
 
@@ -1078,7 +1372,7 @@ Model role and endpoint fields are detailed in the [model reference](CONFIGURATI
 | `_ORCHESTRATION_FLOWS[flow].use_original_language_vector` | Enable original-language vector leg. |
 | `_ORCHESTRATION_FLOWS[flow].shape_indexed_queries` | Shape queries for indexed retrievers. |
 | `_ORCHESTRATION_FLOWS[flow].translate_indexed_queries` | Translate indexed queries per language bucket. |
-| `_ORCHESTRATION_FLOWS[flow].expand_indexed_queries_with_wordnet` | Expand indexed queries with WordNet. |
+| `_ORCHESTRATION_FLOWS[flow].expand_indexed_queries_with_synonyms` | Expand indexed queries with WordNet synonyms. |
 | `_ORCHESTRATION_FLOWS[flow].use_vector_alternates` | Use alternate queries for vector retrieval. |
 | `_ORCHESTRATION_FLOWS[flow].use_query_rewrite` | Enable query rewriting. |
 | `_ORCHESTRATION_FLOWS[flow].use_keyword_action_splitter` | Splitter default for a flow. |
@@ -1135,23 +1429,25 @@ See [flow settings](CONFIGURATION_REFERENCE.md#-orchestration-flows-config_orche
 | `_PROMPT_KEYWORD_ACTION_ANSWER` | Split-answer instruction template. |
 | `_PROMPT_KEYWORD_ACTION_OPERATION` | Split-operation instruction template. |
 | `_PROMPT_TOPIC_DETECT` | Topic and rewrite prompt. |
+| `_PROMPT_SUBJECT_QUERY_RESOLUTION` | Previous-subject rewrite prompt for modifier follow-ups. |
+| `_PROMPT_TOPIC_DETECT_SPLIT_QUESTION` | Rewrite note for an extracted split question. |
+| `_PROMPT_TOPIC_DETECT_STRICT_LANGUAGE` / `_PROMPT_TOPIC_DETECT_STRICT_ENGLISH` | Strict output-language rewrite notes. |
+| `_PROMPT_TOPIC_DETECT_REFERENCE_CHECK` | Appended reference-resolution check. |
+| `_PROMPT_TOPIC_DETECT_GROUP_REFERENCE` | Appended group-reference note (`{reference}`). |
 
 #### Config_RAGChat_Rewrite.py
 
 | Field / lookup key | Purpose |
 | --- | --- |
-| `_QUERY_REWRITE.enabled` | Enable query rewriting. |
+| `_QUERY_REWRITE.mode` | Select the query rewrite mode, or `off`. |
 | `_QUERY_REWRITE.topic_confidence_threshold` | Topic confidence gate. |
-| `_QUERY_REWRITE.TOPIC_SUMMARY_MODE` | Topic summary mode. |
 | `_QUERY_REWRITE.meta_descriptors` | Clarification guard terms. |
 | `_QUERY_REWRITE.TRANSLATION_BACKEND` | Query translation backend. |
-| `_QUERY_REWRITE.LLM_PARAM` | Rewrite model sampling, token and streaming options. |
+| `_QUERY_REWRITE.LLM_PARAM` | Rewrite model sampling and token options. |
 | `_QUERY_REWRITE.LLM_PARAM.temperature` | Rewrite sampling temperature. |
 | `_QUERY_REWRITE.LLM_PARAM.top_k` | Rewrite top-k sampling. |
 | `_QUERY_REWRITE.LLM_PARAM.top_p` | Rewrite nucleus sampling. |
 | `_QUERY_REWRITE.LLM_PARAM.num_predict` | Rewrite output-token limit. |
-| `_QUERY_REWRITE.LLM_PARAM.use_ollama_gpu` | Ollama GPU use for rewriting. |
-| `_QUERY_REWRITE.LLM_PARAM.streaming` | Rewrite streaming. |
 | `_PROMPT_QUERY_EXPAND` | Multi-query expansion prompt. |
 | `_MULTI_QUERY.enabled` | Enable multi-query expansion. |
 | `_MULTI_QUERY.num_variants` | Alternate-query count. |
@@ -1160,7 +1456,6 @@ See [flow settings](CONFIGURATION_REFERENCE.md#-orchestration-flows-config_orche
 | `_MULTI_QUERY.LLM_PARAM.top_k` | Expansion top-k sampling. |
 | `_MULTI_QUERY.LLM_PARAM.top_p` | Expansion nucleus sampling. |
 | `_MULTI_QUERY.LLM_PARAM.num_predict` | Expansion output-token limit. |
-| `_MULTI_QUERY.LLM_PARAM.use_ollama_gpu` | Ollama GPU use for expansion. |
 | `_MULTI_QUERY.LLM_PARAM.streaming` | Expansion streaming. |
 | `_CHUNK_DEDUP.enabled` | Enable near-duplicate removal. |
 | `_CHUNK_DEDUP.threshold` | Near-duplicate similarity threshold. |
@@ -1189,9 +1484,8 @@ See [flow settings](CONFIGURATION_REFERENCE.md#-orchestration-flows-config_orche
 | `_STRATEGIES[strategy].filelim` | Per-file chunk cap. |
 | `_STRATEGIES[strategy].use_chat_context` | Include chat history. |
 | `_STRATEGIES[strategy].turns` | Stored turns before pruning. |
-| `_STRATEGIES[strategy].prune_batch` | Turns summarized per prune. |
+| `_STRATEGIES[strategy].prune_batch` | Entries joined per prune. |
 | `_STRATEGIES[strategy].max_history_turns` | Recent turns sent to rewriter. |
-| `_STRATEGIES[strategy].TOPIC_SUMMARY_MODE` | Topic summary history mode. |
 
 #### Config_RAGChatService.py
 
@@ -1854,28 +2148,34 @@ Model load (local_files_only=True)
                 │
                 ├─ 0. Remote vLLM short-circuit
                 │     _EMBED/_CROSS with _ACTIVE_ENDPOINT == "vllm"?
-                │     YES → return {"execution": "remote"} (no local weights;
-                │           licence verification still enforced by Compliance)
+                │     YES → return {"execution": "remote", "model_id": ...}
+                │           (no local weights; licence verification remains
+                │           enforced by Compliance)
                 │
                 ├─ 1. Metadata short-circuit
-                │     Existing download_meta.json has matching
-                │     config_hash + valid local_path?
-                │     YES → return immediately (no cache scan, no download)
+                │     Revision matches (or is unset), config_hash matches,
+                │     and local snapshot exists with content?
+                │     YES → reuse metadata and return (no cache scan/download)
                 │
                 ├─ 2. HF cache scan (_find_cached_snapshot)
                 │     Walk _HF_HUB_CACHE / models--<id> / snapshots /
-                │     Found? → write metadata, return (no download)
+                │     Found?
+                │       ├─ accepted_by present → reuse consent identity
+                │       └─ consent metadata missing → prompt for cached-model consent
+                │              Decline → raise UserNoDownLoadAccept
+                │     Persist metadata and return (no download)
                 │
-                ├─ 3. Internet check
-                │     HF_HUB_OFFLINE == "1"?
-                │     YES → raise InternetConnectionDisabledError
-                │           (message includes model name, revision,
-                │            and cache path searched)
-                │
-                └─ 4. User consent prompt
-                      Display model name, revision, source, license.
-                      User types "y" → snapshot_download()
-                      User types anything else → raise HFDownloaderError
+                └─ 3. Cache miss (including stale metadata)
+                      ├─ HF_HUB_OFFLINE == "1"?
+                      │    YES → raise InternetConnectionDisabledError
+                      │          (model, revision, and searched cache path)
+                      └─ Online
+                            Stale metadata? ask before replacing local copy
+                              Decline → raise UserNoDownLoadAccept
+                            Ask for download consent (also after replacement approval)
+                              Decline → raise UserNoDownLoadAccept
+                              Accept → snapshot_download(), resolve revision,
+                                       and persist metadata
 ```
 
 #### Revision resolution
@@ -2040,7 +2340,7 @@ Overridable settings include:
 | --- | --- | --- |
 | `max_output_tokens` | `▶ Output` | Warning emitted when override exceeds computed budget |
 | `context_size` | `▶ Output` | Warning emitted when override exceeds computed budget |
-| `terminal_line_size` | `▶ Output` | Controls wrapping width for all terminal output; takes effect immediately on the next printed line. `TERMINAL_LINE_SIZE` in `Config_RAGChat_Display.py` (and for `Config_RAGChatService.py` via split-module lookup in `Config.py`) is a `{"debug": 200, "no_debug": 100}` dict; the active branch is resolved at use time from the live `session.debug_level` value, so toggling debug level mid-session changes the width immediately. Other apps read a flat `140` from `Config_Global.py`. |
+| `terminal_line_size` | `▶ Output` | Controls wrapping width for all terminal output; takes effect immediately on the next printed line. `TERMINAL_LINE_SIZE` in `Config_RAGChat_Display.py` (and for `Config_RAGChatService.py` via split-module lookup in `Config.py`) is a `{"debug": 200, "no_debug": 100}` dict; the active branch is resolved at use time from the live `session.debug_level` value, so toggling debug level mid-session changes the width immediately. Other apps read a flat `160` from `Config_Global.py`. |
 | `fetch_k`, `context_chunks`, `threshold` | `▶ Retriever tuning` | |
 | `temperature`, `top_p`, `top_k` | `▶ LLM` | |
 | `strategy` | `▶ Retrieval strategy` | |
@@ -2099,6 +2399,29 @@ Each highlighter returns `bytes` — the annotated document as an in-memory byte
 4. Stores `(source_path, highlighted_bytes)` tuples on `session.marked_documents`.
 5. Stores raw chunk texts on `session.chunk_texts_for_grounding` for the CLI answer-grounding step.
 
+### 🖼️ Picture OCR
+
+The shared `OCR` class wraps Tesseract for page fallback, standalone images and
+format-specific picture extraction. `PictureOCRExtractor` is the extension
+point for formats that need to locate pictures. `PdfPictureOCRExtractor` crops
+raster pictures to the visible page bounds and skips those entirely outside the
+page. Image-rendering and OCR failures are reported through `PrettyWriter` as
+orange `Image extraction` warnings. PDF extraction progress uses a blue
+`Progress` label. `MarkdownPictureOCRExtractor` reads local raster
+images referenced by Markdown, and resolves them only within the configured
+`_ABSOLUTE_PATH` project root; remote and out-of-project references are skipped. Out-of-project
+references produce an orange warning and level-3000 debug output.
+The deployed `TestDocsRefPics` directory holds Markdown image fixtures alongside
+`TestDocs`, not inside it: they are available for referenced-image OCR without
+being independently indexed by recursive `DOC_DIR` scanning.
+
+Picture OCR is indexed separately from document text. When answer grounding
+selects OCR text as support, the PDF marker outlines the whole picture, while
+Markdown marking highlights the reference line, links to a marked image copy,
+and produces that copy as a separate marked asset. Source documents and image
+files are never modified. OCR only identifies text; it does not infer visual
+content that Tesseract did not recognize.
+
 ### � PDF text matching, page confinement & performance
 
 `PdfVisualMarker` locates each snippet's text on the page with a three-tier
@@ -2128,7 +2451,7 @@ the cost, so confining work to the selected source pages is the primary speed-up
 
 `Chatter._open_marked_documents()` → `MarkedDocsViewer.open_marked_documents()`:
 
-- **OSC 8 terminals** (Windows Terminal, VS Code, iTerm2, Kitty, WezTerm, …): all files are written to a unique `tempfile.mkdtemp(prefix="rag_marked_")` directory under `<project_root>/tmp/ragchat/` so that the URIs in the hyperlinks are immediately valid. A registered `atexit` handler removes only that process's directory after validating it is a direct child of the RAGChat temp store, not the store root, and passes `FileUtils.is_safe_delete_path`. RAGChatService's marked-document and grounded-answer HTTP payloads remain in-memory and do not use this filesystem store.
+- **OSC 8 terminals** (Windows Terminal, VS Code, iTerm2, Kitty, WezTerm, …): all files are written to a unique `tempfile.mkdtemp(prefix="rag_marked_")` directory under `<project_root>/tmp/ragchat/` so that the URIs in the hyperlinks are immediately valid. A registered `atexit` handler removes only that process's directory after validating it is a direct child of the RAGChat temp store, not the store root, using `FileUtils.delete_file_or_dir`. RAGChat startup sweeps matching directories via the same helper, without distinguishing active sessions; stop other RAGChat instances before starting another. RAGChatService's marked-document and grounded-answer HTTP payloads remain in-memory and do not use this filesystem store.
 - **Picker terminals**: files are written **lazily** — only the one the user selects is written to disk.  If the user presses Enter to skip, no temp directory is ever created and no `atexit` handler is registered.
 - `.txt` sources are saved as `.txt.md` so the OS default viewer opens them as Markdown.
 
@@ -2268,7 +2591,7 @@ subclasses only need to implement `_parse_pages()` (and optionally
 | **SlidingWindowChunker** | Packs sentences until `MAX_CHUNK_SIZE` words, re-includes last `OVERLAP_SENTENCES` in next chunk | `RecursiveCharacterTextSplitter` fallback |
 | **HeadingChunker** | Parses Markdown headings (`#`-`######`) or DOCX heading styles; prepends breadcrumb trail (`H1 > H2 > H3`) | `RecursiveCharacterTextSplitter` fallback; breadcrumb prefix preserved |
 | **SlideChunker** | Re-reads `.pptx` via python-pptx; one chunk per slide (`Slide N: <title>\n\n<body>`) | `RecursiveCharacterTextSplitter` fallback; slide prefix preserved |
-| **PdfPageChunker** | Re-reads PDF via pypdf; one chunk per page (`Page <printed label>\n\n<body>`, or `PDF page N` when unknown); stores physical `PageNumber` and printed `PageLabel` | `RecursiveCharacterTextSplitter` fallback; page prefix preserved |
+| **PdfPageChunker** | Re-reads PDF via pypdf; one chunk per page (`Page <printed label>\n\n<body>`, or `PDF page N` when unknown); stores physical `PageNumber` and printed `PageLabel`. Embedded-picture OCR is stored as additional page- and bounds-located chunks. | `RecursiveCharacterTextSplitter` fallback; page prefix preserved |
 
 #### Legacy format handling
 
@@ -2324,6 +2647,10 @@ metadata extraction. `PageNumber` is the physical 1-based PDF index;
 Table extraction attaches both fields to ordered prose/table blocks, so every
 configured prose chunker preserves the same page identity. Page-based prose and
 table prefixes use the same formatter as the LLM source header.
+Embedded-picture OCR chunks reuse a printed label from a prose or table block on
+the same physical page when available. They retain the physical `PageNumber`
+and image bounds for grounding; without an available label they use the
+physical-page fallback.
 
 When a printed label is known, context uses only `Page 6`, not
 `Page 6 (PDF page 12)`, and omits physical `PageNumber` from the metadata shown
@@ -2651,58 +2978,70 @@ increasing `turn_index` and keyed by `conversation_id` + `chat_name`.
 ### Retrieval
 
 When `use_chat_context` is enabled, `_fetch_context_docs` pulls up to
-`turns` entries for the current chat, sorts them by `turn_index`, and
-merges them into the prompt alongside retrieved chunks.
+`turns` entries for the current chat, file filter and query language, and
+sorts them by `turn_index` for query rewriting.
 
 ### Pruning
 
-When the stored turn count exceeds `turns`, `_prune_chat_context` runs:
+Before a new turn is stored, `_prune_chat_context` checks whether the stored
+entry count for the current chat, file filter and query language exceeds `turns`:
 
-1. Fetch `turns + 1` entries for the conversation.
+1. Fetch entries for the current language and sort them by `turn_index`.
 2. Take the oldest `prune_batch` entries.
-3. Summarize them into a single new entry via the configured summary model.
-4. Delete only those `prune_batch` IDs from the collection.
+3. Join them into one entry tagged with that language. The default pruning
+   function concatenates the text; it does not call an LLM.
+4. Delete only the selected entry IDs from the collection.
 
-The result is incremental compression: each pruning pass removes exactly
-`prune_batch` entries and inserts one summary, preserving all remaining
-turns untouched.
+Each pruning pass replaces the selected entries with one aggregate, preserving
+the other entries. The aggregate counts as one entry in the rewrite window.
 
 ### Configuration knobs
 
 | Key | Purpose | Default |
 | --- | --- | --- |
-| `turns` | Pruning threshold — max context entries kept per chat. Exceeding this triggers a pruning pass. | `5`-`10` (strategy-dependent) |
-| `prune_batch` | Pruning granularity — how many oldest entries are compressed into one summary per pass. | `5` |
-| `max_history_turns` | Max recent turns sent to the query rewriter. Prevents stale context from earlier topics polluting rewrites. `0` = unlimited. | `3` |
-| `use_chat_context` | Enable/disable chat context injection into the prompt. | `False` |
+| `turns` | Pruning threshold per chat, file filter and language. Exceeding this triggers a pruning pass before the next turn is added. | `5`-`10` (strategy-dependent) |
+| `prune_batch` | Pruning granularity — how many oldest entries are joined into one aggregate per pass. | `5` |
+| `max_history_turns` | Max recent turns considered for salient referent analysis; `0` = unlimited. | `3` |
+| `use_chat_context` | Enable/disable use of chat context. | `True` |
 
 ### Query Rewrite (Coreference Resolution)
 
-`PromptRewrite` (`src/Chat/PromptRewrite.py`) resolves ambiguous references
-in follow-up queries when chat context is enabled. Before retrieval, the
-user's query and recent conversation history are sent to a dedicated LLM
-that rewrites the query as a self-contained question (e.g. "are they
-mammals?" → "which of cats, hedgehogs, and dogs are mammals"). If rewriting
-is disabled, no history exists, or the LLM call fails, the query supplied to
-the rewriter is used unchanged.
+`Orchestrator` selects a rewrite mode and builds the retrieval plan before
+retrieval. `salient` and `salient_fallback` resolve references deterministically
+in the user's language before splitting or translation; only
+`salient_fallback` may use the newest compatible answer for a validated LLM
+fallback. `last_answer` uses the latest-answer rewrite during normalization;
+`off` skips rewriting. If splitting is enabled, each validated retrieval
+question is normalized and gated separately. See the current flow below.
 
-![Query Rewrite Flow — Coreference Resolution Before Retrieval](Documentation/FlowCharts/rag_query_rewrite_correct_flow.png)
+![Query Rewrite, Referent Resolution, and Splitting Before Retrieval](Documentation/FlowCharts/rag_query_rewrite_correct_flow.png)
 
 [Mermaid source](Documentation/FlowCharts/rag_query_rewrite_correct_flow.md)
 
 #### Worked examples
 
-**Initial query (`new:` clears history; rewrite skipped):**
+**Initial turn:**
 
-> *"new: For each source document name the animals it contains."*
+> **User:** Tell me about hedgehogs  
+> **Assistant:** Provides information about hedgehogs.
 
-![Query Rewrite — Query 1](Documentation/Pics/Prompt_Rewrite_Query1.jpg)
+**Follow-up turn:**
 
-**Follow-up query (1 history turn, rewrite triggered):**
+> **User:** What do *they* eat?
 
-> *"Are these animals mammals?"* → rewritten to *"Are cats, hedgehogs, lions, apes, and fish mammals?"*
+If resolution succeeds, *they* refers to **hedgehogs**, producing the
+self-contained retrieval query **“What do hedgehogs eat?”**. Salient resolution
+uses the eligible history window; its latest-answer fallback uses only the
+preceding assistant answer about hedgehogs. An unresolved reference leads to
+clarification rather than a guessed subject.
 
-![Query Rewrite — Query 2](Documentation/Pics/Prompt_Rewrite_Query2.jpg)
+**Illustrative answer after retrieving diet evidence:**
+
+> **Assistant:** Earthworms, beetles, slugs, caterpillars, millipedes,
+> earwigs, and spiders. Snails if nothing else is available.
+
+This answer is the output of the follow-up turn, not the history used to
+resolve *they*. The actual answer depends on the retrieved evidence.
 
 #### What the rewriter sees
 
@@ -2729,40 +3068,44 @@ command) that keeps conversation threads isolated.  The `file_name` tag is
 the active `file=` filter at the time the turn was recorded; it is `""`
 (shown as `[No file filter]`) when no file filter is set.
 
-#### Rewrite flow
+#### Current query rewrite and split flow
 
 ```text
-                      use_chat_context=true
-                              |
-         fetch history (ChatContext.fetch_context_docs)
-              no history? --> log + return original
-                              |
-              slice to max_history_turns most recent
-                              |
-      extract previous USER utterance (most recent turn)
-                              |
-    build rolling_topic_summary (referents-first fallback)
-                              |
-    tag current query with [File filter active] or [No file filter]
-                              |
-     format _PROMPT_TOPIC_DETECT template
-                              |
-       call dedicated rewrite LLM (_ACTIVE_LLM_REWRITE_PROMPT)
-         with _QUERY_REWRITE LLM params
-              LLM error? --> log + return original
-                              |
-       parse JSON decision payload
-     (depends, confidence, contextual, standalone, referents)
-                              |
-  grounding check for hallucinated standalone insertions
-      fallback? --> sanitized original query
-                    |
-  depends && confidence >= topic_confidence_threshold && contextual?
-        yes --> choose contextual_rewrite
-        no --> choose standalone_rewrite / fallback
-                              |
-              return rewritten query
+User request
+  |
+  +-- Prepare turn; `new:` clears history and prevents reuse
+  |
+  +-- Select rewrite mode
+  |     |
+  |     +-- salient / salient_fallback
+  |     |     +-- Load scoped compatible history when allowed
+  |     |     +-- Resolve references deterministically in the input language
+  |     |     +-- salient_fallback only: validate a latest-answer LLM fallback
+  |     |
+  |     +-- last_answer: use the latest-answer LLM route during normalization
+  |     +-- off: skip rewriting
+  |
+  +-- Split enabled?
+  |     |
+  |     +-- Yes: split request; validate needs and preserve resolved references
+  |     |     +-- Normalize and gate each retrieval question; no MultiQuery
+  |     |     +-- Action-only: reuse an eligible prior subject or clarify
+  |     |
+  |     +-- No: normalize the whole query
+  |           +-- MultiQuery only when enabled and no resolver decision exists
+  |
+  +-- Retrieval gates for every query
+        +-- blocked: clarify / refuse
+        +-- pass: run enabled retrieval stages
 ```
+
+For English retrieval, normalization translates the input before a legacy LLM
+rewrite and translates rewritten output directly when needed. Native retrieval
+skips translation; the strict language retry is conditional and currently not
+reached by orchestrated turns. A deterministic
+resolver trace prevents a later LLM rewrite from replacing its decision. The
+[detailed Mermaid flow](Documentation/FlowCharts/rag_query_rewrite_correct_flow.md)
+shows fallback validation and decomposition failure paths.
 
 #### Prompt rules
 
@@ -2780,13 +3123,11 @@ separate from the main chat LLM parameters.
 
 | Key | Purpose | Default |
 | --- | --- | --- |
-| `_QUERY_REWRITE.enabled` | Master switch for query rewriting. | `True` |
+| `_QUERY_REWRITE.mode` | `salient`, `salient_fallback`, `last_answer`, or `off`. | `salient_fallback` |
 | `_QUERY_REWRITE.LLM_PARAM.temperature` | Sampling temperature for the rewrite LLM. | `0.05` |
 | `_QUERY_REWRITE.LLM_PARAM.top_k` | Top-k sampling for the rewrite LLM. | `10` |
 | `_QUERY_REWRITE.LLM_PARAM.top_p` | Nucleus sampling for the rewrite LLM. | `0.9` |
 | `_QUERY_REWRITE.LLM_PARAM.num_predict` | Max output tokens for the rewrite LLM. | `256` |
-| `_QUERY_REWRITE.LLM_PARAM.use_ollama_gpu` | Use GPU for the rewrite call. | `True` |
-| `_QUERY_REWRITE.LLM_PARAM.streaming` | Stream the rewrite response. | `False` |
 
 > **`context_size_override`** — when a per-request context-size override is active
 > (`session.context_size_override`), the rewrite sub-call honors it in the same
@@ -2824,7 +3165,7 @@ query was or was not rewritten:
 | LLM call error | LLM call failed -- using original query: *error* |
 | Empty LLM response | Empty rewrite response -- using original query |
 | LLM returned query unchanged | LLM returned query unchanged -- no rewrite needed |
-| Query was rewritten | Shows old -> new query plus an orange hint about `max_history_turns` / `use_chat_context` |
+| Query was rewritten | Shows old -> new query plus an orange hint about `rewrite_context` / `use_chat_context` |
 
 ## ⛔ Exclusion + Incremental Hash Check (Skip Unchanged Files)
 
@@ -2942,7 +3283,7 @@ Three-tier logging:
 2. **Operational** - Standard Python logging module
 3. **Debug** - Conditional `DEBUG_LEVEL` output via `DebugHelper` (see [Debug Levels in CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md#-debug-levels) for the full level table and string format)
 
-RAG-LCC does not log raw user queries or LLM responses **unless** `DEBUG_LEVEL` is set to show the network traffic (100).
+RAG-LCC does not log raw user queries or LLM responses **unless** `DEBUG_LEVEL` is set to show the network traffic (10000).
 
 ## 🔄 Session Management
 

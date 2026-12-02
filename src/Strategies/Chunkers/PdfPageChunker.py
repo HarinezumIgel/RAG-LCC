@@ -6,6 +6,7 @@ from tqdm import tqdm
 
 from Config.Config import Config
 from Gui.Colors import ORANGE
+from Gui.PrettyWriter import PrettyWriter
 from Helpers.FileUtils import FileUtils
 from Helpers.Helpers import Helpers
 from Helpers.PerfLogger import PerfLogger
@@ -153,8 +154,8 @@ class PdfPageChunker(PageBasedChunker):
         for i, page in enumerate(
             tqdm(
                 reader.pages,
-                desc="PDF page extraction",
-                unit="page",
+                desc=PrettyWriter.progress_description("PDF page extraction"),
+                unit="page(s)",
                 dynamic_ncols=True,
                 bar_format="{desc}: {n_fmt} {unit} [{elapsed}, {rate_fmt}]",
             ),

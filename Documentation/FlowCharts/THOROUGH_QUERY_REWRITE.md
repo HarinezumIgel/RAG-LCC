@@ -4,7 +4,9 @@ Formerly named `THOROUGH_QUERY_REWRITE` (the old name is still accepted as an al
 The chart shows the configured profile before session overrides; runtime gates,
 backend availability and retrieval results can skip individual stages. See
 [`Config_Orchestrator.py`](../../src/Configuration/Config_Orchestrator.py) and
-[`Orchestrator.py`](../../src/Orchestrator/Orchestrator.py).
+[`Orchestrator.py`](../../src/Orchestrator/Orchestrator.py). The shared rewrite
+and split stages are detailed in
+[`rag_query_rewrite_correct_flow.md`](rag_query_rewrite_correct_flow.md).
 
 ```mermaid
 %%{init: {'theme':'base','themeVariables':{'background':'#f5efe3','mainBkg':'#f5efe3','primaryColor':'#ffffff','secondaryColor':'#ffffff','tertiaryColor':'#ffffff','primaryTextColor':'#111111','lineColor':'#333333'}}}%%
@@ -12,59 +14,73 @@ flowchart TD
     A["Orchestrator.run"] --> B["Resolve flow profile"]
     B --> Cfg["ENGLISH_ALL_MULTILEG profile<br/>force_retrieve_mode=none<br/>use_secondary_query=on<br/>use_original_language_vector=on<br/>shape_indexed_queries=on<br/>translate_indexed_queries=on<br/>use_vector_alternates=on<br/>use_query_rewrite=on<br/>use_pronoun_substitution=on<br/>run_vector=on<br/>run_bm25=on<br/>run_graph=on<br/>run_regex=on<br/>run_rerank=on<br/>run_low_score_fallback=on<br/>run_low_recall_rescue=on<br/>run_grounding=on"]
 
-    Cfg --> C["Apply flow controls to session flags"]
+    Cfg --> C["Apply flow controls to session flags<br/>keyword/action splitting defaults on"]
     C --> D["Prepare session context"]
 
-    D --> E["Normalize user query<br/>- detect language<br/>- translate to English seed query<br/>- rewrite query<br/>- strict English retry if needed<br/>- post-rewrite translation<br/>- generate alternate queries"]
+    D --> E["Select rewrite mode<br/>salient modes resolve references before splitting;<br/>last_answer defers to normalization; off skips rewriting"]
 
-    E --> F{"Retrieval gates pass?<br/>RetrievalGate plus intent filter"}
-    F -- no --> Abort["Abort retrieval<br/>return empty context and 0 chunks"]
-    F -- yes --> G["Resolve effective retrieve_mode<br/>no override in flow profile"]
+    E --> EARLY{"Unresolved salient reference<br/>with splitter enabled?"}
+    EARLY -- yes --> Abort
+    EARLY -- no --> F{"Keyword/action splitting enabled?"}
+    F -- yes --> F1["Split request; validate retrieval needs<br/>resolve action-only subject only from eligible history"]
+    F1 --> VALID{"Decomposition and resolved references valid?<br/>eligible original-question fallback only"}
+    VALID -- no --> Abort["Abort retrieval<br/>clarify or return empty context"]
+    VALID -- yes --> F1a["Normalize each validated question<br/>translate to English when needed;<br/>preserve deterministic decisions;<br/>last_answer resolves only eligible contextual needs;<br/>no MultiQuery alternates"]
+    F -- no --> F2["Normalize whole query<br/>translate to English when needed;<br/>preserve deterministic decisions;<br/>otherwise eligible last_answer rewrite"]
+    F2 --> F2a{"MultiQuery enabled and<br/>no deterministic reference decision?"}
+    F2a -- yes --> F2b["Generate eligible alternate queries"]
+    F2a -- no --> F2c["Use normalized query only"]
 
-    G --> H["Resolve flow query sources<br/>primary REWRITTEN_QUERY<br/>secondary TRANSLATED_QUERY"]
-    H --> I{"Secondary query differs from primary?"}
-    I -- yes --> I1["Guardrail leg enabled"]
-    I -- no --> I2["Guardrail leg disabled"]
+    F1a --> G{"Retrieval gates pass?<br/>every retrieval question"}
+    F2b --> G
+    F2c --> G
+    G -- no --> Abort
+    G -- yes --> H["Resolve effective retrieve_mode<br/>no override in flow profile"]
 
-    I1 --> J["Resolve original-language leg eligibility<br/>non-English original query and different text"]
-    I2 --> J
+    H --> I["Resolve flow query sources<br/>primary resolved retrieval query<br/>secondary translated query when eligible"]
+    I --> J{"Secondary query differs from primary?"}
+    J -- yes --> J1["Guardrail leg enabled"]
+    J -- no --> J2["Guardrail leg disabled"]
 
-    J --> K["Resolve stage execution gates<br/>local and web by retrieve_mode plus web_search plus flow knobs"]
+    J1 --> K["Resolve original-language leg eligibility<br/>non-English original query and different text"]
+    J2 --> K
 
-    K --> L{"Run local stage?"}
-    K --> M{"Run web stage?"}
+    K --> L["Resolve stage execution gates<br/>local and web by retrieve_mode plus web_search plus flow knobs"]
 
-    L -- yes --> L6["Indexed stage planning<br/>per-language iterations<br/>query shaping enabled"]
-    L6 --> L1["Vector retriever<br/>rewritten query plus optional guardrail fusion"]
-    L1 --> L2["Vector alternates fanout"]
-    L2 --> L3{"Original-language vector leg active?"}
-    L3 -- yes --> L4["Run native-language vector leg<br/>and merge with Vector docs"]
-    L3 -- no --> L5["Skip native vector leg"]
+    L --> M{"Run local stage?"}
+    L --> N{"Run web stage?"}
 
-    L4 --> L7["Run indexed retrievers<br/>BM25 plus Graph plus Regex"]
-    L5 --> L7
-    L7 --> L8{"Original-language indexed leg active?"}
-    L8 -- yes --> L9["Run native-language BM25 Graph Regex<br/>and merge"]
-    L8 -- no --> L10["Use primary indexed results"]
+    M -- yes --> M6["Indexed stage planning<br/>per-language iterations<br/>query shaping enabled"]
+    M6 --> M1["Vector retriever<br/>resolved query plus optional guardrail fusion"]
+    M1 --> M2["Vector alternates fanout when eligible"]
+    M2 --> M3{"Original-language vector leg active?"}
+    M3 -- yes --> M4["Run native-language vector leg<br/>and merge with Vector docs"]
+    M3 -- no --> M5["Skip native vector leg"]
 
-    L9 --> LocalOut["Local docs ready"]
-    L10 --> LocalOut
-    L -- no --> LocalSkip["Local stage skipped"]
+    M4 --> M7["Run indexed retrievers<br/>BM25 plus Graph plus Regex"]
+    M5 --> M7
+    M7 --> M8{"Original-language indexed leg active?"}
+    M8 -- yes --> M9["Run native-language BM25 Graph Regex<br/>and merge"]
+    M8 -- no --> M10["Use primary indexed results"]
+
+    M9 --> LocalOut["Local docs ready"]
+    M10 --> LocalOut
+    M -- no --> LocalSkip["Local stage skipped"]
     LocalSkip --> LocalOut
 
-    M -- yes --> W1["Run web retriever stage"]
+    N -- yes --> W1["Run web retriever stage"]
     W1 --> W2{"WEB_SEARCH_MODE allows web retrieval?"}
     W2 -- yes --> W3["Fetch web results<br/>optional BM25 cosine pre-filter"]
     W2 -- no --> W4["No web results"]
     W3 --> WebOut["Web docs ready"]
     W4 --> WebOut
-    M -- no --> WebSkip["Web stage skipped"]
+    N -- no --> WebSkip["Web stage skipped"]
     WebSkip --> WebOut
 
-    LocalOut --> N["Merge candidate pools"]
-    WebOut --> N
+    LocalOut --> Pool["Merge candidate pools"]
+    WebOut --> Pool
 
-    N --> N1["Chunk near-duplicate removal"]
+    Pool --> N1["Chunk near-duplicate removal"]
     N1 --> N2{"Rerank enabled?"}
     N2 -- yes --> N3["Cross-encoder rerank"]
     N2 -- no --> N4["Skip rerank"]
@@ -91,3 +107,8 @@ flowchart TD
 
     classDef default fill:#ffffff,stroke:#333333,color:#111111
 ```
+
+The shared plan can return clarification before splitting when salient reference
+resolution fails. Self-contained split questions do not consult conversation
+history. The rolling-history rewrite and strict native-language retry are not
+reachable in the current orchestrated flow; their implementation remains deferred.

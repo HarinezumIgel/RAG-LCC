@@ -161,7 +161,7 @@ class RetrievalContextBuilder(RagRetrievalContext):
         )
         if language_scoped_docs is not None:
             capped_docs = language_scoped_docs
-            if DebugHelper.check_session(mySession, 10):
+            if DebugHelper.check_session(mySession, 1000):
                 self._print_merged_debug(capped_docs)
         elif len(local_active) > 1:
             capped_docs = BM25Retriever.reciprocal_rank_fusion(
@@ -176,7 +176,7 @@ class RetrievalContextBuilder(RagRetrievalContext):
                 "Merge",
                 f"Reciprocal Rank Fusion (RRF) produced {len(capped_docs)} local chunks",
             )
-            if DebugHelper.check_session(mySession, 10):
+            if DebugHelper.check_session(mySession, 1000):
                 self._print_merged_debug(capped_docs)
         elif local_active:
             capped_docs = local_active[0][: mySession.retriever_k]
@@ -220,7 +220,7 @@ class RetrievalContextBuilder(RagRetrievalContext):
                 capped_docs = deduped_local + web_docs_only
 
             dropped = before_dedup - len(capped_docs)
-            if dropped > 0 and DebugHelper.check_session(mySession, 30):
+            if dropped > 0 and DebugHelper.check_session(mySession, 3000):
                 self.pretty.write(
                     "I",
                     "ChunkDedup",
@@ -271,7 +271,7 @@ class RetrievalContextBuilder(RagRetrievalContext):
 
         chosen: list[Any] = cast(list[Any], ChunkSelectionService(mySession).select_chunks(capped_docs))  # type: ignore[reportUnknownMemberType]
 
-        if split_enabled and DebugHelper.check_session(mySession, 30):
+        if split_enabled and DebugHelper.check_session(mySession, 3000):
             helper = OrchestratorHelper()
             split = mySession.keyword_action_split
             if split is not None:
@@ -288,7 +288,7 @@ class RetrievalContextBuilder(RagRetrievalContext):
                         "KeywordActionSplitter",
                         f"Final context query_id={query_id}: {count} associated chunks for {query!r} (association is not proof of answer support)",
                     )
-        if DebugHelper.check_session(mySession, 30):
+        if DebugHelper.check_session(mySession, 3000):
             self.pretty.write(
                 "D",
                 "ChunkSelect",

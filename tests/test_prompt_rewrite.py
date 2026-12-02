@@ -4,7 +4,7 @@
 # pyright: reportUnknownArgumentType=false, reportMissingTypeArgument=false
 # pyright: reportAttributeAccessIssue=false, reportUnusedImport=false
 """
-Tests for Chat.PromptRewrite:
+Tests for Chat.Query.PromptRewrite:
 
   - rewrite() returns original query when disabled
   - rewrite() returns original query when no history
@@ -12,12 +12,13 @@ Tests for Chat.PromptRewrite:
   - rewrite() returns original query on empty LLM response
   - rewrite() returns original query on LLM exception
   - rewrite() logs purple output on success
-  - rewrite() logs debug prompt at debug_level >= 60
-  - ollama_options built correctly (incl. num_gpu when GPU disabled)
+  - rewrite() logs debug prompt at debug_level >= 6000
+  - backend options built correctly (incl. num_gpu when GPU disabled)
 
 All LLM calls are stubbed — no real Ollama required.
 """
 
+import json
 import os
 import sys
 from typing import Any
@@ -27,14 +28,43 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 # ---------------------------------------------------------------------------
-# We cannot import Chat.PromptRewrite directly because its transitive import
+# We cannot import Chat.Query.PromptRewrite directly because its transitive import
 # chain (ChatContext → ModelsCache → sentence_transformers/torch) is
 # incompatible with the test environment.  Instead we load only the module
 # source, extract the rewrite() method, and bind it to a lightweight stand-in.
 # ---------------------------------------------------------------------------
 
-from Gui.Colors import BRIGHT_MAGENTA, ORANGE  # lightweight — always importable
+from Gui.Colors import BROWN, BRIGHT_BROWN  # lightweight — always importable
 from Helpers.DebugHelper import DebugHelper as _DebugHelper
+from AI.LLMOptions import build_sampling_options
+from Configuration.Config_RAGChat_Prompts import (
+    _PROMPT_SUBJECT_QUERY_RESOLUTION,
+    _PROMPT_TOPIC_DETECT_GROUP_REFERENCE,
+    _PROMPT_TOPIC_DETECT_REFERENCE_CHECK,
+    _PROMPT_TOPIC_DETECT_SPLIT_QUESTION,
+    _PROMPT_TOPIC_DETECT_STRICT_ENGLISH,
+    _PROMPT_TOPIC_DETECT_STRICT_LANGUAGE,
+)
+from Chat.Query.QueryRewriteMode import (
+    clear_rewrite_failure,
+    mark_rewrite_failure,
+    rewrite_enabled,
+)
+from Chat.Query.RewriteGrounding import (
+    CONTENT_POS,
+    contains_word,
+    lemma_terms,
+    surface_forms,
+    unsupported_terms,
+    word_pattern,
+)
+from Chat.Query.RewritePrompt import RewriteFields, parse_rewrite_fields
+from Chat.Query.SubjectQuery import (
+    SubjectQueryVocabulary,
+    is_contextual_plural_pronoun,
+    is_elliptical_selection_pronoun,
+    is_unbound_third_person_reference,
+)
 
 # ---------------------------------------------------------------------------
 # Stubs
@@ -93,6 +123,8 @@ class SpacyToken:
         self.is_punct = is_punct
         self.morph = morph or SpacyMorph()
         self.ent_type_ = ent_type_
+        self.i = 0
+        self.idx = 0
 
 
 class SpacyDoc:
@@ -197,14 +229,40 @@ class StubNlp:
         import re as _re
 
         tokens: list[SpacyToken] = []
-        for word in _re.findall(r"\w+|[^\w\s]", text):
+        for match in _re.finditer(r"\w+|[^\w\s]", text):
+            word = match.group()
             lw = word.lower()
             if not word.isalnum() and len(word) == 1:
                 tokens.append(SpacyToken(word, "PUNCT", lemma_=lw, is_punct=True))
             elif lw in self._PRON_3RD:
                 tokens.append(
                     SpacyToken(
-                        word, "PRON", lemma_=lw, morph=SpacyMorph({"Person": ["3"]})
+                        word,
+                        "PRON",
+                        lemma_=lw,
+                        morph=SpacyMorph(
+                            {
+                                "Person": ["3"],
+                                "Number": [
+                                    (
+                                        "Plur"
+                                        if lw
+                                        in {
+                                            "they",
+                                            "them",
+                                            "their",
+                                            "theirs",
+                                            "themselves",
+                                            "those",
+                                            "these",
+                                        }
+                                        else "Sing"
+                                    )
+                                ],
+                                "Poss": ["Yes"] if lw in {"their", "theirs"} else [],
+                                "Reflex": ["Yes"] if lw == "themselves" else [],
+                            }
+                        ),
                     )
                 )
             elif lw in self._PRON_1ST_2ND:
@@ -217,21 +275,26 @@ class StubNlp:
                 tokens.append(SpacyToken(word, "AUX", lemma_=lw, is_stop=True))
             else:
                 tokens.append(SpacyToken(word, "NOUN", lemma_=lw))
+            tokens[-1].i = len(tokens) - 1
+            tokens[-1].idx = match.start()
         return SpacyDoc(tokens)
 
 
 class StubConfig:
     def __init__(self, overrides: dict[str, Any] | None = None):
         self._data: dict[str, Any] = {
-            "_QUERY_REWRITE.enabled": True,
+            "_QUERY_REWRITE.mode": "salient_fallback",
             "_QUERY_REWRITE.LLM_PARAM.temperature": 0.05,
             "_QUERY_REWRITE.LLM_PARAM.top_k": 10,
             "_QUERY_REWRITE.LLM_PARAM.top_p": 0.9,
             "_QUERY_REWRITE.LLM_PARAM.num_predict": 256,
-            "_QUERY_REWRITE.LLM_PARAM.use_ollama_gpu": True,
-            "_QUERY_REWRITE.LLM_PARAM.streaming": False,
             "_QUERY_REWRITE.topic_confidence_threshold": 0.5,
-            "_QUERY_REWRITE.TOPIC_SUMMARY_MODE": "last",
+            "_PROMPT_SUBJECT_QUERY_RESOLUTION": _PROMPT_SUBJECT_QUERY_RESOLUTION,
+            "_PROMPT_TOPIC_DETECT_SPLIT_QUESTION": _PROMPT_TOPIC_DETECT_SPLIT_QUESTION,
+            "_PROMPT_TOPIC_DETECT_STRICT_LANGUAGE": _PROMPT_TOPIC_DETECT_STRICT_LANGUAGE,
+            "_PROMPT_TOPIC_DETECT_STRICT_ENGLISH": _PROMPT_TOPIC_DETECT_STRICT_ENGLISH,
+            "_PROMPT_TOPIC_DETECT_REFERENCE_CHECK": _PROMPT_TOPIC_DETECT_REFERENCE_CHECK,
+            "_PROMPT_TOPIC_DETECT_GROUP_REFERENCE": _PROMPT_TOPIC_DETECT_GROUP_REFERENCE,
         }
         if overrides:
             self._data.update(overrides)
@@ -268,6 +331,9 @@ class StubHelpers:
             "MODEL": "mistral:7b",
             "PROMPT_TOPIC_DETECT": "_PROMPT_TOPIC_DETECT",
         }
+
+    def get_active_endpoint_args(self, model_role=None):
+        return {"OLLAMA_USES_GPU": True}
 
 
 class StubTokenBudget:
@@ -361,7 +427,6 @@ class StubSession:
         self.collection_name: str | None = collection_name
         self.use_chat_context: bool | None = True
         self.max_history_turns: int | None = max_history_turns
-        self.topic_summary_mode: str | None = "last"
         self.last_topic_referents: list[str] | None = None
         self.file_name: str | None = file_name
         self.file_path: str | None = file_path
@@ -369,6 +434,8 @@ class StubSession:
         self.enable_query_rewrite: bool | None = None
         self.enable_pronoun_substitution: bool | None = None
         self.rewrite_was_underspecified: bool = False
+        self.rewrite_underspecified_reason: str = ""
+        self.rewrite_failure_kind: str = ""
         self.clarification_response: str | None = None
         self.context_size_override: int | None = context_size_override
 
@@ -381,8 +448,10 @@ import importlib.util
 import types
 
 _spec = importlib.util.spec_from_file_location(
-    "Chat.PromptRewrite",
-    os.path.join(os.path.dirname(__file__), "..", "src", "Chat", "PromptRewrite.py"),
+    "Chat.Query.PromptRewrite",
+    os.path.join(
+        os.path.dirname(__file__), "..", "src", "Chat", "Query", "PromptRewrite.py"
+    ),
     submodule_search_locations=[],
 )
 
@@ -390,15 +459,21 @@ _spec = importlib.util.spec_from_file_location(
 def _load_rewriter_methods() -> dict[str, Any]:
     """Extract PromptRewrite methods and compile them in an isolated namespace."""
     src_path = os.path.join(
-        os.path.dirname(__file__), "..", "src", "Chat", "PromptRewrite.py"
+        os.path.dirname(__file__), "..", "src", "Chat", "Query", "PromptRewrite.py"
     )
     with open(src_path, "r", encoding="utf-8") as f:
         source = f.read()
+    helper_path = os.path.join(os.path.dirname(src_path), "RewritePrompt.py")
+    with open(helper_path, "r", encoding="utf-8") as f:
+        helper_source = f.read()
+    context_path = os.path.join(os.path.dirname(src_path), "..", "ChatContext.py")
+    with open(context_path, "r", encoding="utf-8") as f:
+        context_source = f.read()
 
     # Compile only the methods we need in the lightweight shell.
     import textwrap, re, json, time
 
-    from Gui.Colors import VIOLET
+    from typing import cast
 
     # Module-level constants from PromptRewrite that rewrite() references as globals
     _FIRST_SECOND_PERSON: frozenset[str] = frozenset(
@@ -420,37 +495,73 @@ def _load_rewriter_methods() -> dict[str, Any]:
             "yourselves",
         }
     )
-    _CONTENT_POS: frozenset[str] = frozenset({"NOUN", "PROPN", "VERB", "ADJ", "ADV"})
     ns: dict[str, Any] = {
-        "BRIGHT_MAGENTA": BRIGHT_MAGENTA,
-        "ORANGE": ORANGE,
-        "VIOLET": VIOLET,
+        "BROWN": BROWN,
+        "BRIGHT_BROWN": BRIGHT_BROWN,
         "Session": StubSession,
         "Any": Any,
+        "cast": cast,
         "SharedHelpers": StubSharedHelpers,
         "re": re,
         "json": json,
         "time": time,
         "_FIRST_SECOND_PERSON": _FIRST_SECOND_PERSON,
-        "_CONTENT_POS": _CONTENT_POS,
+        "CONTENT_POS": CONTENT_POS,
+        "build_sampling_options": build_sampling_options,
+        "contains_word": contains_word,
+        "word_pattern": word_pattern,
+        "lemma_terms": lemma_terms,
+        "surface_forms": surface_forms,
+        "unsupported_terms": unsupported_terms,
+        "RewriteFields": RewriteFields,
+        "parse_rewrite_fields": parse_rewrite_fields,
+        "clear_rewrite_failure": clear_rewrite_failure,
+        "mark_rewrite_failure": mark_rewrite_failure,
+        "rewrite_enabled": rewrite_enabled,
+        "is_unbound_third_person_reference": is_unbound_third_person_reference,
         "DebugHelper": _DebugHelper,
+        "SubjectQueryVocabulary": SubjectQueryVocabulary,
+        "is_elliptical_selection_pronoun": is_elliptical_selection_pronoun,
+        "is_contextual_plural_pronoun": is_contextual_plural_pronoun,
     }
     method_names: list[str] = [
         "_log_no_history_skip",
-        "_collect_history_docs",
         "_extract_previous_user_utterance",
         "_build_rolling_topic_summary",
         "_strip_context_tag",
         "_build_topic_detect_prompt",
-        "_build_rewrite_ollama_options",
+        "_build_rewrite_options",
         "_nlp_for_session",
+        "_reference_failure",
+        "_reject_rewrite",
+        "_resolve_history_context",
+        "_parse_rewrite_response",
         "rewrite",
     ]
+    history_helper = re.search(
+        r"(def fetch_rewrite_history\(.*?)(?=\n\nclass )",
+        context_source,
+        re.DOTALL,
+    )
+    assert history_helper, "Could not find fetch_rewrite_history() in ChatContext.py"
+    exec(
+        compile(
+            "from __future__ import annotations\n" + history_helper.group(1),
+            context_path,
+            "exec",
+        ),
+        ns,
+    )
     loaded: dict[str, Any] = {}
     for method_name in method_names:
+        method_source = (
+            helper_source
+            if method_name in {"_build_topic_detect_prompt", "_reference_failure"}
+            else source
+        )
         match = re.search(
             rf"(    def {re.escape(method_name)}\(.*?)(?=\n    @|\n    def |\nclass |\Z)",
-            source,
+            method_source,
             re.DOTALL,
         )
         assert match, f"Could not find {method_name}() in PromptRewrite.py"
@@ -464,13 +575,15 @@ _REWRITER_METHODS = _load_rewriter_methods()
 _STATIC_METHODS: set[str] = {
     "_extract_previous_user_utterance",
     "_strip_context_tag",
+    "_reference_failure",
 }
 
 
 class _RewriterShell:
     """Lightweight stand-in for PromptRewrite with rewrite() bound."""
 
-    pass
+    _nlp: Any
+    pretty: StubPrettyWriter
 
 
 for _method_name, _method in _REWRITER_METHODS.items():
@@ -495,7 +608,7 @@ def _make_rewriter(
     history_docs: list[StubDoc] | None = None,
     llm_response: str = "",
     llm_exception: Exception | None = None,
-    use_gpu: bool = True,
+    ollama_uses_gpu: bool = True,
 ):
     pw = _RewriterShell()
 
@@ -516,18 +629,16 @@ def _make_rewriter(
     template, name = prompt_cfg
     pw.prompt_template = template
     pw.prompt_name = name
-    pw.enabled = pw.cfg.get_bool("_QUERY_REWRITE.enabled")
+    pw.subject_prompt_template = _PROMPT_SUBJECT_QUERY_RESOLUTION
+    pw.subject_prompt_name = "_PROMPT_SUBJECT_QUERY_RESOLUTION"
+    pw.enabled = pw.cfg.get_str("_QUERY_REWRITE.mode") != "off"
     pw.temperature = pw.cfg.get_float("_QUERY_REWRITE.LLM_PARAM.temperature")
     pw.top_k = pw.cfg.get_int("_QUERY_REWRITE.LLM_PARAM.top_k")
     pw.top_p = pw.cfg.get_float("_QUERY_REWRITE.LLM_PARAM.top_p")
     pw.num_predict = pw.cfg.get_int("_QUERY_REWRITE.LLM_PARAM.num_predict")
-    pw.use_gpu = use_gpu
-    pw.streaming = pw.cfg.get_bool("_QUERY_REWRITE.LLM_PARAM.streaming")
+    pw.ollama_uses_gpu = ollama_uses_gpu
     pw.topic_confidence_threshold = pw.cfg.get_float(
         "_QUERY_REWRITE.topic_confidence_threshold"
-    )
-    pw.topic_summary_mode = (
-        pw.cfg.get_str("_QUERY_REWRITE.TOPIC_SUMMARY_MODE") or "last"
     )
     pw._nlp = StubNlp()
 
@@ -552,19 +663,528 @@ def _json_resp(
     contextual: str | None = "contextual rewrite",
     standalone: str = "standalone rewrite",
     referents: list | None = None,
+    resolution: dict[str, Any] | None = None,
 ) -> str:
     import json
 
-    return json.dumps(
-        {
-            "depends_on_previous_turn": depends,
-            "confidence": confidence,
-            "reasoning": reasoning,
-            "contextual_rewrite": contextual,
-            "standalone_rewrite": standalone,
-            "salient_referents": referents or [],
-        }
+    data = {
+        "depends_on_previous_turn": depends,
+        "confidence": confidence,
+        "reasoning": reasoning,
+        "contextual_rewrite": contextual,
+        "standalone_rewrite": standalone,
+        "salient_referents": referents or [],
+    }
+    if resolution is not None:
+        data["reference_resolution"] = resolution
+    return json.dumps(data)
+
+
+def test_rewriter_uses_entities_from_previous_answer():
+    answer = "hedgehogs, fish, camels, apes"
+    resolved = "are hedgehogs, fish, camels and apes mammals"
+    rw = _make_rewriter(
+        llm_response=_json_resp(contextual=resolved, standalone=resolved),
     )
+    session = StubSession(query="are they mammals")
+
+    assert rw.rewrite(session, previous_answer=answer) == resolved
+    assert answer in rw.llmCaller.last_kwargs["prompt"]
+    assert session.rewrite_was_underspecified is False
+
+
+def test_elliptical_selection_accepts_only_history_grounded_members():
+    import spacy
+
+    rw = _make_rewriter(
+        llm_response=_json_resp(
+            depends=False,
+            contextual=None,
+            standalone="Which of cats, lions, apes, hedgehogs, fish and elephants eat plants?",
+        )
+    )
+    rw._nlp = spacy.load("en_core_web_sm")
+    session = StubSession(query="which eat plants")
+    result = rw.rewrite(
+        session, previous_answer="cats, lions, apes, hedgehogs, fish, elephants"
+    )
+
+    assert (
+        result
+        == "Which of cats, lions, apes, hedgehogs, fish and elephants eat plants?"
+    )
+    assert not session.rewrite_was_underspecified
+
+
+def test_elliptical_selection_expands_validated_group_instead_of_generic_subject():
+    import spacy
+
+    rw = _make_rewriter(
+        llm_response=_json_resp(
+            contextual="Which of the found animals eat plants?",
+            standalone="Which animals eat plants?",
+            resolution={
+                "status": "resolved",
+                "reference": "which",
+                "candidates": ["cats", "fish", "elephants"],
+            },
+        )
+    )
+    rw._nlp = spacy.load("en_core_web_sm")
+    session = StubSession(query="which eat plants")
+    result = rw.rewrite(session, previous_answer="cats, fish, elephants")
+
+    assert result == "which of cats, fish and elephants eat plants"
+    assert not session.rewrite_was_underspecified
+    assert (
+        'group reference in this question is "which"'
+        in rw.llmCaller.last_kwargs["prompt"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "query", "generic", "reference", "members", "expected", "blocked"),
+    [
+        (
+            "de_core_news_sm",
+            "Welche fressen Pflanzen?",
+            "Welche Tiere fressen Pflanzen?",
+            "Welche",
+            ["Katzen", "Elefanten"],
+            "Katzen, Elefanten fressen Pflanzen?",
+            False,
+        ),
+        (
+            "fr_core_news_sm",
+            "Lesquels mangent des plantes ?",
+            "Quels animaux mangent des plantes ?",
+            "Lesquels",
+            ["chats", "lapins"],
+            "chats, lapins mangent des plantes ?",
+            False,
+        ),
+        (
+            "fr_core_news_sm",
+            "Lequel mange des plantes ?",
+            "Quels animaux mangent des plantes ?",
+            "Lequel",
+            ["chats", "lapins"],
+            "Lequel mange des plantes ?",
+            True,
+        ),
+    ],
+)
+def test_native_selection_expansion_does_not_insert_english_connector(
+    monkeypatch, model, query, generic, reference, members, expected, blocked
+):
+    import spacy
+    from types import SimpleNamespace
+
+    translated = {"Which one?": "Lequel ?", "Which ones?": "Lesquels ?"}
+    shared = SimpleNamespace(
+        translate_query_text=lambda seed, *_args: translated[seed],
+        pretty=StubPrettyWriter(),
+    )
+    monkeypatch.setattr("Compliance.SharedHelpers.SharedHelpers", lambda: shared)
+
+    rw = _make_rewriter(
+        llm_response=_json_resp(
+            contextual=generic,
+            standalone=generic,
+            resolution={
+                "status": "resolved",
+                "reference": reference,
+                "candidates": members,
+            },
+        )
+    )
+    pytest.importorskip(model)
+    rw._nlp = spacy.load(model)
+    session = StubSession(query=query)
+    assert rw.rewrite(session, previous_answer=", ".join(members)) == expected
+    assert session.rewrite_was_underspecified is blocked
+
+
+@pytest.mark.parametrize(
+    "query,expected",
+    [
+        (
+            "do they eat meat",
+            "do cats, hedgehogs, lions, apes, elephants and fish eat meat",
+        ),
+        (
+            "Do they not eat meat in winter?",
+            "Do cats, hedgehogs, lions, apes, elephants and fish not eat meat in winter?",
+        ),
+        (
+            "Can I feed them?",
+            "Can I feed cats, hedgehogs, lions, apes, elephants and fish?",
+        ),
+    ],
+)
+def test_plural_group_expands_every_validated_member(query, expected):
+    import spacy
+
+    reference = "them" if "them" in query else "they"
+    rw = _make_rewriter(
+        llm_response=_json_resp(
+            contextual="Do animals eat meat?",
+            standalone="Do cats and lions eat meat?",
+            resolution={
+                "status": "resolved",
+                "reference": reference,
+                "candidates": [
+                    "cats",
+                    "hedgehogs",
+                    "lions",
+                    "apes",
+                    "elephants",
+                    "fish",
+                ],
+            },
+        )
+    )
+    rw._nlp = spacy.load("en_core_web_sm")
+    session = StubSession(query=query)
+
+    assert (
+        rw.rewrite(
+            session, previous_answer="cats, hedgehogs, lions, apes, elephants, fish"
+        )
+        == expected
+    )
+    assert not session.rewrite_was_underspecified
+    assert f'question is "{reference}"' in rw.llmCaller.last_kwargs["prompt"]
+
+
+@pytest.mark.parametrize(
+    "status,candidates,kind",
+    [
+        ("missing", [], "missing_referent"),
+        ("ambiguous", ["cats", "fish"], "ambiguous_reference"),
+        ("resolved", ["cats", "dragons"], "failed_rewrite"),
+    ],
+)
+def test_plural_group_expansion_does_not_override_reference_failures(
+    status, candidates, kind
+):
+    rw = _make_rewriter(
+        llm_response=_json_resp(
+            contextual="Do animals eat meat?",
+            standalone="Do animals eat meat?",
+            resolution={
+                "status": status,
+                "reference": "they",
+                "candidates": candidates,
+            },
+        )
+    )
+    session = StubSession(query="Do they eat meat?")
+    session.last_topic_referents = ["previous subject"]
+
+    assert rw.rewrite(session, previous_answer="cats, fish") == session.query
+    assert session.rewrite_was_underspecified
+    assert session.rewrite_failure_kind == kind
+    assert session.last_topic_referents == ["previous subject"]
+
+
+def test_subject_rewriter_does_not_read_raw_history():
+    rw = _make_rewriter(
+        history_docs=[
+            StubDoc("USER: create a mermaid diagram\nASSISTANT: secret action")
+        ],
+        llm_response=_json_resp(
+            contextual="how compliance filters affect fallback penalty",
+            standalone="how compliance filters affect fallback penalty",
+        ),
+    )
+    session = StubSession(query="how it affect fallback penalty")
+    result = rw.rewrite(session, previous_topic="compliance filters")
+    assert result == "how compliance filters affect fallback penalty"
+    prompt = rw.llmCaller.last_kwargs["prompt"]
+    assert "compliance filters" in prompt
+    assert "mermaid" not in prompt
+    assert "secret action" not in prompt
+
+
+@pytest.mark.parametrize("context_key", ["previous_topic", "previous_answer"])
+def test_subject_rewriter_rejects_ungrounded_invention(context_key):
+    rw = _make_rewriter(
+        llm_response=_json_resp(
+            contextual="how compliance filters affect imaginary dragon penalty",
+            standalone="how compliance filters affect imaginary dragon penalty",
+        ),
+    )
+    session = StubSession(query="how it affect fallback penalty")
+    session.last_topic_referents = ["previous subject"]
+    assert rw.rewrite(session, **{context_key: "compliance filters"}) == session.query
+    assert session.rewrite_was_underspecified
+    assert session.last_topic_referents == ["previous subject"]
+    assert (
+        'proposed rewrite: "how compliance filters affect imaginary dragon penalty"'
+        in (session.rewrite_underspecified_reason)
+    )
+
+
+@pytest.mark.parametrize(
+    "rewrite,expected",
+    [
+        ("how compliance filters affect fallback penalty", "accepted"),
+        ("how compliance filters affect imaginary dragon penalty", "rejected"),
+    ],
+)
+@pytest.mark.parametrize(
+    "level,mode,visible",
+    [
+        (0, "is", False),
+        (2800, "is", False),
+        (2900, "is", True),
+        (3000, "le", True),
+        (3000, "ge", False),
+    ],
+)
+def test_subject_rewrite_grounding_debug(
+    rewrite,
+    expected,
+    level,
+    mode,
+    visible,
+):
+    rw = _make_rewriter(llm_response=_json_resp(contextual=rewrite, standalone=rewrite))
+    session = StubSession(query="how it affect fallback penalty", debug_level=level)
+    session.debug_mode = mode
+    rw.rewrite(session, previous_topic="compliance filters")
+
+    messages = [
+        args[2]
+        for args, _ in _pretty_calls(rw)
+        if args[0] == "D"
+        and args[1] == "QueryRewrite"
+        and "Rewrite grounding (subject)" in str(args[2])
+    ]
+    assert bool(messages) is visible
+    if visible:
+        assert f"(subject): {expected}" in str(messages[0])
+        assert rewrite in str(messages[0])
+        if expected == "rejected":
+            assert "dragon" in str(messages[0])
+
+
+@pytest.mark.parametrize(
+    "standalone,expected",
+    [
+        ("What are the RAM specifications of hedgehogs?", "rejected"),
+        ("What are the RAM specifications of servers?", "accepted"),
+        ("What are the RAM specifications?", "did not resolve the reference"),
+    ],
+)
+def test_standalone_rewrite_grounding_debug(standalone, expected):
+    rw = _make_rewriter(
+        history_docs=[StubDoc("USER: what server\nASSISTANT: servers are fast")],
+        llm_response=_json_resp(depends=False, standalone=standalone, referents=[]),
+    )
+    session = StubSession(query="What are its RAM specifications?", debug_level=2900)
+    rw.rewrite(session)
+    messages = [
+        str(args[2])
+        for args, _ in _pretty_calls(rw)
+        if args[0] == "D"
+        and args[1] == "QueryRewrite"
+        and "Rewrite grounding (standalone)" in str(args[2])
+    ]
+    assert len(messages) == 1
+    assert expected in messages[0]
+
+
+def test_subject_rewrite_grounding_debug_reports_when_not_checked():
+    rw = _make_rewriter(
+        history_docs=[StubDoc("USER: what animal\nASSISTANT: hedgehogs")],
+        llm_response=_json_resp(
+            depends=True,
+            contextual="What are hedgehog spines?",
+            standalone="What are hedgehog spines?",
+            referents=["hedgehogs"],
+        ),
+    )
+    session = StubSession(query="What are its spines?", debug_level=2900)
+    rw.rewrite(session)
+    assert any(
+        "Rewrite grounding (subject): not evaluated" in str(args[2])
+        for args, _ in _pretty_calls(rw)
+        if len(args) >= 3 and args[0] == "D"
+    )
+
+
+def test_rejected_rewrite_shows_supported_group_and_unsupported_word():
+    rewrite = "do beetles, caterpillars and other animals have spines"
+    rw = _make_rewriter(llm_response=_json_resp(contextual=rewrite, standalone=rewrite))
+    session = StubSession(query="do they have spines")
+
+    assert (
+        rw.rewrite(session, previous_answer="beetles, caterpillars and animals")
+        == session.query
+    )
+    assert session.rewrite_failure_kind == "ungrounded_rewrite"
+    assert session.rewrite_underspecified_reason == (
+        f'the rewrite introduced unsupported words: other; proposed rewrite: "{rewrite}"'
+    )
+
+
+@pytest.mark.parametrize(
+    "status,candidates,kind,detail",
+    [
+        ("missing", [], "missing_referent", 'no referent for "it"'),
+        (
+            "ambiguous",
+            ["encoder", "reranker"],
+            "ambiguous_reference",
+            '"it" has multiple possible referents: "encoder", "reranker"',
+        ),
+        (
+            "resolved",
+            ["encoder", "reranker"],
+            "ambiguous_reference",
+            '"it" has multiple possible referents: "encoder", "reranker"',
+        ),
+        ("none", [], "missing_referent", 'no referent for "it"'),
+        (
+            "ambiguous",
+            ["encoder", "invented dragon"],
+            "failed_rewrite",
+            "candidate is not present",
+        ),
+        (
+            "ambiguous",
+            ["encoder", "ENCODER"],
+            "failed_rewrite",
+            "at least two distinct candidates",
+        ),
+    ],
+)
+def test_unresolved_reference_reports_grounded_reason(status, candidates, kind, detail):
+    session = StubSession(query="Does it support batching?")
+    session.last_topic_referents = ["previous subject"]
+    rw = _make_rewriter(
+        llm_response=_json_resp(
+            resolution={"status": status, "reference": "it", "candidates": candidates},
+        )
+    )
+    original = session.query
+    assert (
+        rw.rewrite(
+            session, previous_answer="The encoder and reranker support batching."
+        )
+        == original
+    )
+    assert session.rewrite_was_underspecified
+    assert session.rewrite_failure_kind == kind
+    assert detail in session.rewrite_underspecified_reason
+    assert "invented dragon" not in session.rewrite_underspecified_reason
+    assert session.last_topic_referents == ["previous subject"]
+
+
+def test_explicit_plural_group_is_not_ambiguous():
+    resolved = "Do the encoder and reranker support batching?"
+    session = StubSession(query="Do they support batching?")
+    rw = _make_rewriter(
+        llm_response=_json_resp(
+            contextual=resolved,
+            standalone=resolved,
+            resolution={
+                "status": "resolved",
+                "reference": "they",
+                "candidates": ["encoder", "reranker"],
+            },
+        )
+    )
+    assert (
+        rw.rewrite(
+            session, previous_answer="The encoder and reranker support batching."
+        )
+        == resolved
+    )
+    assert not session.rewrite_was_underspecified
+
+
+@pytest.mark.parametrize("debug_level,logged", [(3000, True), (0, False)])
+def test_invalid_reference_logs_model_fields_without_accepting_candidate(
+    debug_level, logged
+):
+    session = StubSession(query="Do they have spines?", debug_level=debug_level)
+    rw = _make_rewriter(
+        llm_response=_json_resp(
+            contextual="Do hedgehogs have spines?",
+            resolution={
+                "status": "resolved",
+                "reference": "they",
+                "candidates": ["hedgehogs"],
+            },
+        )
+    )
+    previous_answer = "| Entity | Diet |\n|---|---|\n| Hedgehog | Invertebrates |"
+
+    assert rw.rewrite(session, previous_answer=previous_answer) == session.query
+    assert session.rewrite_failure_kind == "failed_rewrite"
+    logs = [
+        str(args[2])
+        for args, _ in _pretty_calls(rw)
+        if len(args) >= 3
+        and "Model rewrite proposal rejected before grounding:" in str(args[2])
+    ]
+    assert bool(logs) is logged
+    grounding = [
+        str(args[2])
+        for args, _ in _pretty_calls(rw)
+        if len(args) >= 3
+        and args[0] == "D"
+        and "Rewrite grounding: not evaluated" in str(args[2])
+    ]
+    assert bool(grounding) is logged
+    if logged:
+        assert "'candidates': ['hedgehogs']" in logs[0]
+    rewrite_calls = [
+        (args, kwargs)
+        for args, kwargs in _pretty_calls(rw)
+        if len(args) >= 2 and args[1] == "QueryRewrite"
+    ]
+    assert rewrite_calls
+    assert all(
+        kwargs.get("color") in (BROWN, BRIGHT_BROWN) for _, kwargs in rewrite_calls
+    )
+    assert any(
+        args[0] == "W" and kwargs.get("color") == BRIGHT_BROWN
+        for args, kwargs in rewrite_calls
+    )
+
+
+def test_reference_must_come_from_query_not_metadata():
+    rw = _make_rewriter(
+        llm_response=_json_resp(
+            contextual="No compliance filters with examples",
+            resolution={
+                "status": "resolved",
+                "reference": "No file filter",
+                "candidates": ["compliance filters"],
+            },
+        )
+    )
+    session = StubSession(query="with examples")
+    assert rw.rewrite(session, previous_topic="compliance filters") == session.query
+    assert session.rewrite_failure_kind == "failed_rewrite"
+    assert "reference is not present" in session.rewrite_underspecified_reason
+    assert "[No file filter]" not in rw.llmCaller.last_kwargs["prompt"]
+
+
+@pytest.mark.parametrize("response", ["", "not JSON", "[]"])
+def test_reference_model_failure_is_not_reported_as_missing_referent(response):
+    rw = _make_rewriter(llm_response=response)
+    session = StubSession(query="Does it support batching?")
+    assert (
+        rw.rewrite(session, previous_answer="The encoder supports batching.")
+        == session.query
+    )
+    assert session.rewrite_failure_kind == "failed_rewrite"
+    assert "rewrite failed" in session.rewrite_underspecified_reason
 
 
 # ---------------------------------------------------------------------------
@@ -572,10 +1192,29 @@ def _json_resp(
 
 class TestRewriteEarlyReturn:
     def test_disabled_returns_original(self):
-        rw = _make_rewriter(cfg_overrides={"_QUERY_REWRITE.enabled": False})
+        rw = _make_rewriter(cfg_overrides={"_QUERY_REWRITE.mode": "off"})
         session = StubSession()
         assert rw.rewrite(session) == "are they mammals"
         assert len(_pretty_calls(rw)) == 0
+
+    def test_active_mode_overrides_config_and_off_blocks_rewriting(self):
+        rw = _make_rewriter(
+            cfg_overrides={"_QUERY_REWRITE.mode": "off"},
+            llm_response=_json_resp(
+                contextual="are hedgehogs mammals", standalone="are hedgehogs mammals"
+            ),
+        )
+        session = StubSession()
+        session.active_query_rewrite_mode = "last_answer"
+        assert (
+            rw.rewrite(session, previous_answer="hedgehogs eat worms")
+            == "are hedgehogs mammals"
+        )
+        session.active_query_rewrite_mode = "off"
+        session.enable_query_rewrite = True
+        assert (
+            rw.rewrite(session, previous_answer="hedgehogs eat worms") == session.query
+        )
 
     def test_no_history_returns_original(self):
         rw = _make_rewriter(history_docs=[])
@@ -643,9 +1282,7 @@ class TestRewriteSuccess:
         session = StubSession()
         assert rw.rewrite(session) == "What are mammals?"
 
-    def test_logs_purple_on_success(self):
-        from Gui.Colors import BRIGHT_MAGENTA
-
+    def test_logs_bright_brown_on_success(self):
         docs = [StubDoc("USER: q\nASSISTANT: a")]
         rw = _make_rewriter(
             history_docs=docs,
@@ -658,10 +1295,15 @@ class TestRewriteSuccess:
 
         found = False
         for _, kwargs in _pretty_calls(rw):
-            if kwargs.get("color") == BRIGHT_MAGENTA:
+            if kwargs.get("color") == BRIGHT_BROWN:
                 found = True
                 break
-        assert found, "Expected a purple-colored log message on successful rewrite"
+        assert found, "Expected a bright brown log message on successful rewrite"
+        assert all(
+            kwargs.get("color") in (BROWN, BRIGHT_BROWN)
+            for args, kwargs in _pretty_calls(rw)
+            if len(args) >= 2 and args[1] == "QueryRewrite"
+        )
 
     def test_logs_debug_prompt_at_level_60(self):
         docs = [StubDoc("USER: q\nASSISTANT: a")]
@@ -671,7 +1313,7 @@ class TestRewriteSuccess:
                 contextual="rewritten", standalone="rewritten standalone"
             ),
         )
-        session = StubSession(debug_level=60)
+        session = StubSession(debug_level=6000)
         rw.rewrite(session)
 
         found = False
@@ -679,7 +1321,7 @@ class TestRewriteSuccess:
             if len(args) >= 3 and "Topic-detect prompt:" in str(args[2]):
                 found = True
                 break
-        assert found, "Expected debug-level prompt dump at debug_level=60"
+        assert found, "Expected debug-level prompt dump at debug_level=6000"
 
     def test_no_debug_prompt_at_level_59(self):
         docs = [StubDoc("USER: q\nASSISTANT: a")]
@@ -689,13 +1331,48 @@ class TestRewriteSuccess:
                 contextual="rewritten", standalone="rewritten standalone"
             ),
         )
-        session = StubSession(debug_level=59)
+        session = StubSession(debug_level=5900)
         session.debug_mode = "le"
         rw.rewrite(session)
 
         for args, _ in _pretty_calls(rw):
             if len(args) >= 3:
                 assert "Topic-detect prompt:" not in str(args[2])
+
+    @pytest.mark.parametrize("debug_level,shown", [(2900, True), (2800, False)])
+    def test_considered_history_logged_only_at_rewrite_debug_level(
+        self, debug_level, shown
+    ):
+        docs = [
+            StubDoc("USER: old question\nASSISTANT: old answer"),
+            StubDoc("USER: recent question\nASSISTANT: recent answer"),
+        ]
+        rw = _make_rewriter(history_docs=docs)
+        session = StubSession(debug_level=debug_level)
+        session.debug_mode = "le"
+        rw.rewrite(session)
+        logs = [
+            str(args[2])
+            for args, _ in _pretty_calls(rw)
+            if len(args) >= 3
+            and "History considered for query rewrite:" in str(args[2])
+        ]
+        assert bool(logs) is shown
+        if shown:
+            assert "Previous user utterance: recent question" in logs[0]
+            assert "ASSISTANT: recent answer" in logs[0]
+            assert "old answer" not in logs[0]
+
+    def test_considered_previous_answer_logged(self):
+        rw = _make_rewriter()
+        session = StubSession(debug_level=2900)
+        rw.rewrite(session, previous_answer="the considered answer")
+        assert any(
+            "Rolling topic summary / previous answer: the considered answer"
+            in str(args[2])
+            for args, _ in _pretty_calls(rw)
+            if len(args) >= 3
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -731,11 +1408,11 @@ class TestRewriteFailure:
 
 
 # ---------------------------------------------------------------------------
-# Tests - ollama_options assembly
+# Tests - backend options assembly
 # ---------------------------------------------------------------------------
 
 
-class TestOllamaOptions:
+class TestRewriteOptions:
     def test_default_options(self):
         docs = [StubDoc("USER: q\nASSISTANT: a")]
         rw = _make_rewriter(
@@ -745,7 +1422,7 @@ class TestOllamaOptions:
         session = StubSession()
         rw.rewrite(session)
 
-        opts = rw.llmCaller.last_kwargs.get("ollama_options", {})
+        opts = rw.llmCaller.last_kwargs.get("options", {})
         assert opts["temperature"] == 0.05
         assert opts["top_k"] == 10
         assert opts["top_p"] == 0.9
@@ -758,12 +1435,12 @@ class TestOllamaOptions:
         rw = _make_rewriter(
             history_docs=docs,
             llm_response=_json_resp(contextual="r", standalone="r"),
-            use_gpu=False,
+            ollama_uses_gpu=False,
         )
         session = StubSession()
         rw.rewrite(session)
 
-        opts = rw.llmCaller.last_kwargs.get("ollama_options", {})
+        opts = rw.llmCaller.last_kwargs.get("options", {})
         assert opts["num_gpu"] == 0
 
     def test_call_llm_receives_correct_params(self):
@@ -777,7 +1454,7 @@ class TestOllamaOptions:
         kw = rw.llmCaller.last_kwargs
         assert kw["model"] == "mistral:7b"
         assert kw["answer_is_json"] is True
-        assert kw["streaming"] is False
+        assert "streaming" not in kw
         assert kw["stage"] == "Topic detect / query rewrite"
         assert kw["template_name"] == "_PROMPT_TOPIC_DETECT"
 
@@ -790,7 +1467,7 @@ class TestOllamaOptions:
         session = StubSession(context_size_override=4000)
         rw.rewrite(session)
 
-        opts = rw.llmCaller.last_kwargs.get("ollama_options", {})
+        opts = rw.llmCaller.last_kwargs.get("options", {})
         assert opts["num_ctx"] == 4000
 
     def test_context_size_override_clamped_to_auto(self):
@@ -802,7 +1479,7 @@ class TestOllamaOptions:
         session = StubSession(context_size_override=99999)
         rw.rewrite(session)
 
-        opts = rw.llmCaller.last_kwargs.get("ollama_options", {})
+        opts = rw.llmCaller.last_kwargs.get("options", {})
         assert opts["num_ctx"] == 8192  # clamped to StubTokenBudget limit
 
     def test_no_override_uses_auto(self):
@@ -814,7 +1491,7 @@ class TestOllamaOptions:
         session = StubSession(context_size_override=None)
         rw.rewrite(session)
 
-        opts = rw.llmCaller.last_kwargs.get("ollama_options", {})
+        opts = rw.llmCaller.last_kwargs.get("options", {})
         assert opts["num_ctx"] == 8192
 
 
@@ -839,6 +1516,7 @@ class TestPromptFormatting:
         prompt = rw.llmCaller.last_kwargs.get("prompt", "")
         assert "tell me more" in prompt  # previous_user_utterance from last turn
         assert "they are pets" in prompt  # rolling_topic_summary
+        assert "cats and dogs" not in prompt
         assert "are they mammals" in prompt  # current_user_utterance
 
     def test_prompt_sliced_to_max_history_turns(self):
@@ -1027,9 +1705,9 @@ class TestTopicDetection:
 
         assert result == "can bees fly?"
         assert session.rewrite_was_underspecified is False
-        # Grounded-via-history log emitted (I-level)
+        # Rewrite supported by history log emitted (I-level)
         info = [c for c, _ in _pretty_calls(rw) if c[0] == "I"]
-        assert any("Standalone grounded via history" in str(i) for i in info)
+        assert any("Standalone rewrite supported by history" in str(i) for i in info)
 
     def test_pronoun_dropped_without_entity_is_underspecified(self):
         """Hedgehog/RAM: LLM strips 'they' but adds no entity → underspecified.
@@ -1057,6 +1735,9 @@ class TestTopicDetection:
         rw.rewrite(session)
 
         assert session.rewrite_was_underspecified is True
+        assert session.rewrite_underspecified_reason == (
+            "the rewrite did not identify a referent for they"
+        )
 
     def test_hedgehog_ram_pronoun_resolved_via_history_is_accepted(self):
         """Hedgehog/RAM: LLM correctly substitutes 'they' → 'hedgehogs'.
@@ -1107,6 +1788,12 @@ class TestTopicDetection:
         assert session.rewrite_was_underspecified is True
         warns = [c for c, _ in _pretty_calls(rw) if c[0] == "W"]
         assert any("Standalone rejected" in str(w) for w in warns)
+        assert "computer" in session.rewrite_underspecified_reason
+        assert "unsupported words" in session.rewrite_underspecified_reason
+        assert (
+            'proposed rewrite: "can computers fly?"'
+            in session.rewrite_underspecified_reason
+        )
 
     def test_referents_cleared_on_topic_switch(self):
         session = StubSession()
@@ -1167,7 +1854,7 @@ class TestGroundingCheck:
 
         # W-level rejection log emitted
         warns = [c for c, _ in _pretty_calls(rw) if c[0] == "W"]
-        assert any("grounding_score" in str(w) for w in warns)
+        assert any("rewrite_context_score" in str(w) for w in warns)
         assert any("hedgehog" in str(w) for w in warns)
 
     def test_depends_false_no_pronoun_discards_standalone_rewrite(self):
@@ -1189,7 +1876,7 @@ class TestGroundingCheck:
         # Standalone discarded — original query returned unchanged
         assert result == "Tell me about animals."
         warns = [c for c, _ in _pretty_calls(rw) if c[0] == "W"]
-        assert not any("grounding_score" in str(w) for w in warns)
+        assert not any("rewrite_context_score" in str(w) for w in warns)
 
     def test_standalone_accepted_when_depends_true(self):
         """depends=True with referents — grounding check is skipped entirely."""
@@ -1209,7 +1896,7 @@ class TestGroundingCheck:
 
         assert result == "What are hedgehog spines made of?"
         warns = [c for c, _ in _pretty_calls(rw) if c[0] == "W"]
-        assert not any("grounding_score" in str(w) for w in warns)
+        assert not any("rewrite_context_score" in str(w) for w in warns)
 
     def test_standalone_kept_when_no_invention_despite_pronoun(self):
         """Original has 'its', standalone introduces no new content words — rewrite
@@ -1231,7 +1918,7 @@ class TestGroundingCheck:
         assert result == "What are the specifications?"
         # No W log because no entity was invented
         warns = [c for c, _ in _pretty_calls(rw) if c[0] == "W"]
-        assert not any("grounding_score" in str(w) for w in warns)
+        assert not any("rewrite_context_score" in str(w) for w in warns)
         # Flag is set regardless — pronoun with no referent is always underspecified
         assert session.rewrite_was_underspecified is True
 
@@ -1296,5 +1983,182 @@ class TestUnderspecifiedFlag:
         )
         session = StubSession(query="what are mammals")
         session.rewrite_was_underspecified = True  # stale from previous turn
+        session.rewrite_underspecified_reason = "stale reason"
         rw.rewrite(session)
         assert session.rewrite_was_underspecified is False
+        assert session.rewrite_underspecified_reason == ""
+
+
+# ---------------------------------------------------------------------------
+# Malformed model payloads
+# ---------------------------------------------------------------------------
+
+_MALFORMED_FIELDS = [
+    ("confidence", "high", "confidence"),
+    ("confidence", 1.5, "confidence"),
+    ("confidence", True, "confidence"),
+    ("depends_on_previous_turn", "false", "depends_on_previous_turn"),
+    ("contextual_rewrite", {"text": "cats"}, "contextual_rewrite"),
+    ("standalone_rewrite", 42, "standalone_rewrite"),
+    ("salient_referents", "cats", "salient_referents"),
+    ("salient_referents", ["cats", 3], "salient_referents"),
+    ("depends_on_previous_turn", None, "depends_on_previous_turn must not be null"),
+    ("confidence", None, "confidence must not be null"),
+    ("reasoning", None, "reasoning must not be null"),
+    ("standalone_rewrite", None, "standalone_rewrite must not be null"),
+    ("salient_referents", None, "salient_referents must not be null"),
+    ("standalone_rewrite", "", "standalone_rewrite must not be blank"),
+    ("standalone_rewrite", "   ", "standalone_rewrite must not be blank"),
+]
+
+
+def _malformed_resp(field: str, value: Any) -> str:
+    data = json.loads(
+        _json_resp(contextual="are cats mammals", standalone="are cats mammals")
+    )
+    data[field] = value
+    return json.dumps(data)
+
+
+@pytest.mark.parametrize(("field", "value", "named"), _MALFORMED_FIELDS)
+def test_malformed_fields_reject_previous_answer_rewrite(field, value, named):
+    rw = _make_rewriter(llm_response=_malformed_resp(field, value))
+    session = StubSession(query="are they mammals")
+
+    assert rw.rewrite(session, previous_answer="cats") == "are they mammals"
+    assert session.rewrite_was_underspecified is True
+    assert session.rewrite_failure_kind == "failed_rewrite"
+    assert named in session.rewrite_underspecified_reason
+    warns = [str(c) for c, _ in _pretty_calls(rw) if c[0] == "W"]
+    assert any("invalid rewrite fields" in w for w in warns)
+
+
+@pytest.mark.parametrize(("field", "value", "named"), _MALFORMED_FIELDS)
+def test_malformed_fields_keep_original_query_on_history_path(field, value, named):
+    rw = _make_rewriter(
+        history_docs=[StubDoc("USER: what animal\nASSISTANT: cats")],
+        llm_response=_malformed_resp(field, value),
+    )
+    session = StubSession(query="are they mammals")
+
+    assert rw.rewrite(session) == "are they mammals"
+    warns = [str(c) for c, _ in _pretty_calls(rw) if c[0] == "W"]
+    assert any("Invalid rewrite fields" in w and named in w for w in warns)
+
+
+def test_omitted_fields_use_defaults_and_contextual_may_be_null():
+    fields = parse_rewrite_fields({"contextual_rewrite": None}, "are they mammals")
+
+    assert fields == RewriteFields(
+        depends=False,
+        confidence=0.0,
+        reasoning="",
+        contextual=None,
+        standalone="are they mammals",
+        referents=[],
+    )
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -0.1])
+def test_non_finite_or_negative_confidence_is_rejected(value):
+    with pytest.raises(ValueError, match="confidence"):
+        parse_rewrite_fields({"confidence": value}, "q")
+
+
+# ---------------------------------------------------------------------------
+# Locally bound pronouns in the standalone check (real spaCy)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["Do hedgehogs clean their spines?", "Does the encoder support its own batching?"],
+)
+def test_locally_bound_possessive_is_not_an_unresolved_reference(query):
+    import spacy
+
+    rw = _make_rewriter(
+        history_docs=[StubDoc("USER: what animal\nASSISTANT: hedgehogs")],
+        llm_response=_json_resp(depends=False, contextual=None, standalone=query),
+    )
+    rw._nlp = spacy.load("en_core_web_sm")
+    session = StubSession(query=query)
+
+    assert rw.rewrite(session) == query
+    assert session.rewrite_was_underspecified is False
+
+
+def test_unbound_pronoun_without_referent_is_still_underspecified():
+    import spacy
+
+    query = "Does it have spines?"
+    rw = _make_rewriter(
+        history_docs=[StubDoc("USER: what animal\nASSISTANT: hedgehogs")],
+        llm_response=_json_resp(depends=False, contextual=None, standalone=query),
+    )
+    rw._nlp = spacy.load("en_core_web_sm")
+    session = StubSession(query=query)
+
+    rw.rewrite(session)
+
+    assert session.rewrite_was_underspecified is True
+    assert session.rewrite_failure_kind == "missing_referent"
+
+
+# ---------------------------------------------------------------------------
+# Shared rewrite gating and failure state
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "setting", "default", "expected"),
+    [
+        ("off", True, True, False),
+        (None, False, True, False),
+        (None, True, False, True),
+        ("salient", None, False, True),
+        (None, None, True, True),
+        (None, None, False, False),
+    ],
+)
+def test_rewrite_enabled_precedence(mode, setting, default, expected):
+    from types import SimpleNamespace
+
+    session = SimpleNamespace(
+        active_query_rewrite_mode=mode, enable_query_rewrite=setting
+    )
+
+    assert rewrite_enabled(session, default_enabled=default) is expected
+
+
+def test_rewrite_enabled_reads_default_only_when_needed():
+    from types import SimpleNamespace
+
+    def unavailable() -> bool:
+        raise AssertionError("default must not be read")
+
+    session = SimpleNamespace(
+        active_query_rewrite_mode="salient", enable_query_rewrite=None
+    )
+
+    assert rewrite_enabled(session, default_enabled=unavailable) is True
+
+
+def test_failure_state_snapshot_restores_previous_reason():
+    from types import SimpleNamespace
+    from Chat.Query.QueryRewriteMode import RewriteFailureState
+
+    session = SimpleNamespace()
+    mark_rewrite_failure(session, "first", "missing_referent")
+    snapshot = RewriteFailureState.capture(session)
+    mark_rewrite_failure(session, "second", "failed_rewrite")
+
+    snapshot.restore(session)
+
+    assert (
+        session.rewrite_was_underspecified,
+        session.rewrite_underspecified_reason,
+        session.rewrite_failure_kind,
+    ) == (True, "first", "missing_referent")
+    clear_rewrite_failure(session)
+    assert RewriteFailureState.capture(session) == RewriteFailureState(False, "", "")

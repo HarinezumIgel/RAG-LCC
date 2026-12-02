@@ -14,11 +14,28 @@ if SOURCE not in sys.path:
 
 from langchain_core.documents.base import Document as langchainDoc
 
+from Gui.Symbols import Symbols
 from Strategies.Chunkers.PageBasedChunker import PageBasedChunker
 from Strategies.Chunkers.PdfPageChunker import PdfPageChunker
 
 # Real test PDF shipped with the repository
 _HEDGEHOGS_PDF = os.path.join(ROOT, "TestDocs", "Hedgehogs.pdf")
+
+
+def test_pdf_page_extraction_progress_uses_pretty_writer(tmp_path, capsys, monkeypatch):
+    from pypdf import PdfWriter
+
+    path = tmp_path / "page.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.write(path)
+    monkeypatch.setattr(Symbols, "_use_emoji", lambda: True)
+
+    assert _make_chunker()._parse_pdf(str(path)) == []
+    assert (
+        "🔵 Progress                       PDF page extraction: 1 page(s) ["
+        in capsys.readouterr().err
+    )
 
 
 # ---------------------------------------------------------------------------

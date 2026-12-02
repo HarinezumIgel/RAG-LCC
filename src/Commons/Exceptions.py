@@ -145,6 +145,10 @@ class ConfigurationError(RAGLCCException):
     pass
 
 
+class InvalidDocumentsDirError(DocumentsDirError):
+    """Raised when the document directory configuration is invalid."""
+
+
 class QueryTranslationError(RAGLCCException):
     """Raised when an indexed query cannot be translated to a required language."""
 

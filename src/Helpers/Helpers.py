@@ -39,7 +39,8 @@ from pdf2image import \
     convert_from_path  # type: ignore[reportMissingImports]; type: ignore[reportUnknownVariableType, reportUnusedImport]
 from pptx import Presentation  # type: ignore[reportUnusedImport]
 
-from Commons.DriveRootGuard import is_drive_root, resolve_guard_path
+from Commons.DriveRootGuard import (HomeShorthandPathError, is_drive_root,
+                                    require_direct_path, resolve_guard_path)
 from Commons.Exceptions import (ConfigurationError, DeviceConfigurationError,
                                 DriveRootExecutionError, NoVirtualEnvError,
                                 TesseractPathError)
@@ -1208,7 +1209,13 @@ class Helpers:
 
         # Resolve the path
         resolved_path: str | None = None
-        path_candidate = Path(platform_path).expanduser()
+        try:
+            path_candidate = Path(require_direct_path(platform_path))
+        except HomeShorthandPathError as exc:
+            raise TesseractPathError(
+                f"Invalid TESSERACT_PATH: {exc} Update the TESSERACT_PATH "
+                "environment variable or src/Configuration/Config_Internet_Env.py."
+            ) from exc
         if path_candidate.exists():
             resolved_path = str(path_candidate)
         else:

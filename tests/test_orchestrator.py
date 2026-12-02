@@ -21,9 +21,16 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from Orchestrator.Orchestrator import Orchestrator
-from Orchestrator.OrchestratorTypes import GuardrailInputs
+from Orchestrator.OrchestratorTypes import (
+    GuardrailInputs,
+    RetrievalPlan,
+    VectorStageResult,
+)
+from Orchestrator.OrchestratorMessages import OrchestratorMessages
+from Chat.Query.QueryNormalizer import QueryNormalizer
 from Commons.Exceptions import ConfigurationError, QueryTranslationError
-from Gui.Colors import BRIGHT_GREEN, CYAN
+from Configuration import Config_Orchestrator
+from Gui.Colors import BROWN, BRIGHT_GREEN, CYAN, PASTEL_GREEN_WHITE, YELLOW
 
 
 class StubPretty:
@@ -42,6 +49,391 @@ class StubPerfLogger:
         self.calls.append((a, k))
 
 
+@pytest.mark.parametrize(
+    ("flow", "expected", "level", "mode"),
+    [
+        *(
+            (name, name, 2800, "le")
+            for name in Config_Orchestrator._ORCHESTRATION_FLOWS
+        ),
+        ("THOROUGH_QUERY_REWRITE", "ENGLISH_ALL_MULTILEG", 2800, "le"),
+        ("NATIVE_ALL", "NATIVE_ALL", 0, "is"),
+        ("NATIVE_ALL", "NATIVE_ALL", 2799, "le"),
+        ("NATIVE_ALL", "NATIVE_ALL", 3000, "ge"),
+    ],
+)
+def test_run_displays_selected_flow_baseline_before_aborting(
+    monkeypatch: pytest.MonkeyPatch,
+    flow: str,
+    expected: str,
+    level: int,
+    mode: str,
+) -> None:
+    host = HostStub()
+    cfg_values = {
+        "_ORCHESTRATION_FLOWS": Config_Orchestrator._ORCHESTRATION_FLOWS,
+        "_ORCHESTRATION_FLOW_ALIASES": Config_Orchestrator._ORCHESTRATION_FLOW_ALIASES,
+        "_ALLOWED_ORCHESTRATION_FLOWS": [],
+        "_DEFAULT_ORCHESTRATION_FLOW": "NATIVE_ALL",
+    }
+    host.cfg = SimpleNamespace(
+        get_dict=lambda key, default=None: cfg_values.get(key, default),
+        get_list=lambda key, default=None: cfg_values.get(key, default),
+        get_str=lambda key, default=None: cfg_values.get(key, default),
+    )
+    session = StubSession()
+    session.orchestrator_flow = flow
+    session.debug_level = level
+    session.debug_mode = mode
+    session.retrieval_language_override = "ENGLISH"
+    orchestrator = Orchestrator(host)
+    monkeypatch.setattr(
+        orchestrator,
+        "_run_pre_gate_pipeline",
+        MagicMock(return_value=SimpleNamespace(should_abort=True)),
+    )
+
+    assert orchestrator.run(session) == ("", 0)
+    baseline_calls = [
+        call
+        for call in host.pretty.calls
+        if len(call[0]) >= 3 and call[0][1] == "Orchestration Flow"
+    ]
+    assert len(baseline_calls) == 1
+    severity, _, message = baseline_calls[0][0][:3]
+    assert severity == "I"
+    assert (
+        message.splitlines()[0]
+        == "----------------------------------------------------"
+    )
+    assert f"{expected} baseline:" in message
+    assert Config_Orchestrator._ORCHESTRATION_FLOWS[expected]["explanation"] in message
+    assert "Session overrides and runtime gates" in message
+    assert (
+        message.splitlines()[-1]
+        == "----------------------------------------------------"
+    )
+    assert baseline_calls[0][1]["color"] == PASTEL_GREEN_WHITE
+
+
+def test_real_pretty_writer_prints_flow_with_debug_off_and_respects_suppression(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from Config.Config import Config
+    from Gui.PrettyWriter import PrettyWriter
+    from Helpers.DebugHelper import DebugHelper
+
+    host = HostStub()
+    host.cfg = Config()
+    host.pretty = PrettyWriter(cfg=host.cfg)
+    session = StubSession()
+    session.orchestrator_flow = "NATIVE_ALL"
+    session.debug_level = 0
+    session.debug_mode = "is"
+    orchestrator = Orchestrator(host)
+    monkeypatch.setattr(DebugHelper, "level", staticmethod(lambda _cfg: 0))
+    monkeypatch.setattr(
+        orchestrator,
+        "_run_pre_gate_pipeline",
+        MagicMock(return_value=SimpleNamespace(should_abort=True)),
+    )
+    capsys.readouterr()
+
+    assert orchestrator.run(session) == ("", 0)
+    output = capsys.readouterr().out
+    assert "NATIVE_ALL baseline:" in output
+    assert PASTEL_GREEN_WHITE in output
+    assert host.pretty.always_on is False
+
+    with PrettyWriter.suppress_info():
+        assert orchestrator.run(session) == ("", 0)
+    assert "NATIVE_ALL baseline:" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("blocked_by_filter", [True, False])
+def test_blocked_final_query_stops_before_retrieval(
+    monkeypatch: pytest.MonkeyPatch, blocked_by_filter: bool
+) -> None:
+    host = HostStub()
+    session = StubSession()
+    session.is_service = False
+    session.final_prompt_check_md = ""
+    host.aiHelpers = SimpleNamespace(
+        accumulator=SimpleNamespace(format_results_as_md=MagicMock(return_value="")),
+        check_user_prompt_with_filter_chain=MagicMock(
+            return_value=(blocked_by_filter, [])
+        ),
+        check_prompt_with_llm_guard=MagicMock(return_value=(True, "blocked")),
+    )
+    host.cfg = SimpleNamespace(get_bool=MagicMock(return_value=False))
+    host._log_final_query_check = MagicMock()
+    host._check_gates = lambda current, final: QueryNormalizer._check_gates(
+        host, current, final
+    )
+    orchestrator = Orchestrator(host)
+    plan = RetrievalPlan(
+        "raw action",
+        "resolved subject",
+        [],
+        "ALL",
+        "resolved subject",
+        "resolved subject",
+    )
+    monkeypatch.setattr(
+        orchestrator.orchestratorOverrides,
+        "resolve_orchestration_flow_profile",
+        MagicMock(return_value=SimpleNamespace(name="test", explanation="")),
+    )
+    monkeypatch.setattr(
+        orchestrator, "_prepare_session_flow_profile", MagicMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        orchestrator, "_normalize_user_query", MagicMock(return_value=plan)
+    )
+    post_gate_pipeline = MagicMock()
+    monkeypatch.setattr(orchestrator, "_run_post_gate_pipeline", post_gate_pipeline)
+
+    result = orchestrator.run(session)
+
+    assert result == ("", 0)
+    host.aiHelpers.check_user_prompt_with_filter_chain.assert_called_once_with(
+        "resolved subject", "PROMPT_CHECK"
+    )
+    if blocked_by_filter:
+        host.aiHelpers.check_prompt_with_llm_guard.assert_not_called()
+    else:
+        host.aiHelpers.check_prompt_with_llm_guard.assert_called_once_with(
+            "resolved subject"
+        )
+    assert session.final_query_compliance_blocked
+    assert "_set_vector_store" not in host.calls
+    post_gate_pipeline.assert_not_called()
+
+
+def test_vector_execution_feedback_excludes_failed_queries_but_keeps_zero_hits():
+    from Chat.Chatter import Chatter
+    from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
+
+    doc = SimpleNamespace(page_content="evidence", metadata={"id": "result"})
+    queries: list[str] = []
+    pretty = MagicMock()
+
+    def search(query: str, **_kwargs: Any):
+        prefix = (
+            "Query"
+            if query == "primary"
+            else (
+                "Guardrail query"
+                if query == "failed seed"
+                else f"Alternate query {len(queries) - 1}"
+            )
+        )
+        pretty.write.assert_called_with(
+            "I", "Chroma", f"{prefix}: {query!r}", color=YELLOW
+        )
+        queries.append(query)
+        if query in {"failed seed", "failed alternate"}:
+            raise RuntimeError("retriever unavailable")
+        return [doc] if query == "successful alternate" else []
+
+    host = SimpleNamespace(
+        vector_store=SimpleNamespace(similarity_search_with_score=search),
+        persist_directory="test",
+        pretty=pretty,
+        perf_logger=MagicMock(),
+        _query_language_label=lambda _session: "english",
+        _vector_kwargs=lambda _session: {},
+        chatContext=SimpleNamespace(annotate_chunks=lambda hits: hits),
+        _print_chroma_debug=MagicMock(),
+    )
+    session = LocalSessionStub()
+
+    result = LocalRetrieverExecutor._run_vector_retriever_with_guardrail(
+        host,
+        mySession=session,
+        primary_query="primary",
+        guardrail_query="failed seed",
+        use_guardrail=True,
+        alternate_queries=[
+            "empty alternate",
+            "failed alternate",
+            "successful alternate",
+        ],
+    )
+
+    assert queries == [
+        "primary",
+        "failed seed",
+        "empty alternate",
+        "failed alternate",
+        "successful alternate",
+    ]
+    assert result.alternate_queries == ["empty alternate", "successful alternate"]
+    assert session.retrieval_queries_used == [
+        "primary",
+        "empty alternate",
+        "successful alternate",
+    ]
+    notice = Chatter._build_query_notice(SimpleNamespace(), session, "primary")
+    assert "queries (executed)" in notice
+    assert "empty alternate" in notice and "successful alternate" in notice
+    assert "failed alternate" not in notice and "failed seed" not in notice
+    assert sum(call.args[0] == "W" for call in host.pretty.write.call_args_list) == 2
+
+
+def test_vector_primary_query_is_shown_before_failure():
+    from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
+
+    pretty = MagicMock()
+
+    def search(query: str, **_kwargs: Any) -> list[Any]:
+        pretty.write.assert_called_with(
+            "I", "Chroma", f"Query: {query!r}", color=YELLOW
+        )
+        raise RuntimeError("vector search failed")
+
+    host = SimpleNamespace(
+        vector_store=SimpleNamespace(similarity_search_with_score=search),
+        persist_directory="test",
+        pretty=pretty,
+        perf_logger=MagicMock(),
+        _query_language_label=lambda _session: "de",
+        _vector_kwargs=lambda _session: {},
+    )
+    with pytest.raises(RuntimeError, match="vector search failed"):
+        LocalRetrieverExecutor._run_vector_retriever_with_guardrail(
+            host,
+            mySession=LocalSessionStub(),
+            primary_query="primary",
+            guardrail_query="",
+            use_guardrail=False,
+            alternate_queries=[],
+        )
+    assert not any(call.args[0] == "O" for call in pretty.write.call_args_list)
+
+
+@pytest.mark.parametrize("failed_query", [None, "primary", "guardrail"])
+def test_indexed_execution_feedback_is_recorded_only_after_completion(failed_query):
+    from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
+
+    def search(query: str, **_kwargs: Any):
+        if query == failed_query:
+            raise RuntimeError("index unavailable")
+        return []
+
+    session = LocalSessionStub()
+    host = SimpleNamespace(
+        collection=object(),
+        collection_name="test",
+        pretty=MagicMock(),
+        perf_logger=MagicMock(),
+        _query_language_label=lambda _session, **_kwargs: "english",
+    )
+    arguments = dict(
+        mySession=session,
+        retriever=MagicMock(query=MagicMock(side_effect=search)),
+        label="BM25",
+        file_filter=None,
+        primary_query="primary",
+        guardrail_query="guardrail",
+        use_guardrail=True,
+    )
+
+    if failed_query:
+        with pytest.raises(RuntimeError, match="index unavailable"):
+            LocalRetrieverExecutor._run_indexed_retriever_with_guardrail(
+                host, **arguments
+            )
+    else:
+        assert LocalRetrieverExecutor._run_indexed_retriever_with_guardrail(
+            host, **arguments
+        ) == ([], 0, 0)
+
+    expected = (
+        []
+        if failed_query == "primary"
+        else ["primary"] if failed_query == "guardrail" else ["primary", "guardrail"]
+    )
+    assert session.retrieval_queries_used == expected
+
+
+@pytest.mark.parametrize("label", ["BM25", "Graph", "Regex"])
+@pytest.mark.parametrize(
+    ("use_guardrail", "failed_query"),
+    [(False, None), (True, None), (True, "primary"), (True, "guardrail")],
+)
+def test_indexed_query_is_printed_before_each_search(
+    label: str,
+    use_guardrail: bool,
+    failed_query: str | None,
+) -> None:
+    from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
+
+    events: list[tuple[Any, ...]] = []
+    pretty = MagicMock()
+    pretty.write.side_effect = lambda *args, **kwargs: events.append(
+        ("write", *args, kwargs.get("color"))
+    )
+
+    def search(query: str, **_kwargs: Any) -> list[Any]:
+        events.append(("search", query))
+        if query == failed_query:
+            raise RuntimeError("index unavailable")
+        return []
+
+    host = SimpleNamespace(
+        collection=object(),
+        collection_name="test",
+        pretty=pretty,
+        perf_logger=MagicMock(),
+        _query_language_label=lambda _session, **_kwargs: "de",
+    )
+    arguments = dict(
+        mySession=LocalSessionStub(),
+        retriever=MagicMock(query=MagicMock(side_effect=search)),
+        label=label,
+        file_filter={"Language": "de"},
+        primary_query="primary",
+        guardrail_query="guardrail",
+        use_guardrail=use_guardrail,
+    )
+    should_fail = failed_query == "primary" or (
+        use_guardrail and failed_query == "guardrail"
+    )
+    if should_fail:
+        with pytest.raises(RuntimeError, match="index unavailable"):
+            LocalRetrieverExecutor._run_indexed_retriever_with_guardrail(
+                host, **arguments
+            )
+    else:
+        assert LocalRetrieverExecutor._run_indexed_retriever_with_guardrail(
+            host, **arguments
+        ) == ([], 0, 0)
+
+    searches = [event[1] for event in events if event[0] == "search"]
+    expected = (
+        ["primary", "guardrail"]
+        if use_guardrail and failed_query != "primary"
+        else ["primary"]
+    )
+    assert searches == expected
+    for query in searches:
+        search_index = events.index(("search", query))
+        title = "Query" if query == "primary" else "Guardrail query"
+        assert events[search_index - 1] == (
+            "write",
+            "I",
+            label,
+            f"{title}: {query!r}",
+            YELLOW,
+        )
+    assert (
+        any(event[0] == "write" and event[1] == "O" for event in events)
+        is not should_fail
+    )
+
+
 class StubSession:
     def __init__(self) -> None:
         self.retrieve_mode: str = "ALL"
@@ -51,12 +443,19 @@ class StubSession:
         self.seed_retrieval_query: str | None = None
         self.t1_query: str | None = None
         self.enable_keyword_action_splitter: bool | None = False
-        self.debug_level: int = 0
-        self.debug_mode: str = "ge"
+        self.debug_level: int = 3000
+        self.debug_mode: str = "le"
+        self.user_language: str | None = "english"
+        self.rewrite_was_underspecified = False
+        self.force_skip_rewrite = False
+        self.use_chat_context = None
+        self.enable_query_rewrite = None
+        self.enable_pronoun_substitution = None
 
 
 class LocalSessionStub:
     def __init__(self) -> None:
+        self.retrieval_queries_used: list[str] = []
         self.vector_weight: float | None = None
         self.bm25_weight: float | None = None
         self.graph_weight: float | None = None
@@ -67,8 +466,8 @@ class LocalSessionStub:
         self.user_language: str | None = "english"
         self.retrieval_language: str | None = "english"
         self.user_query_original: str | None = None
-        self.debug_level: int = 0
-        self.debug_mode: str = "ge"
+        self.debug_level: int = 3000
+        self.debug_mode: str = "le"
 
         self.retrieval_top_k_orig_query_en: int | None = None
         self.retrieval_top_k_post_rewrite_query_en: int | None = None
@@ -215,6 +614,8 @@ class HostStub:
 
         self.pretty = StubPretty()
         self.perf_logger = StubPerfLogger()
+        self.promptRewrite = MagicMock()
+        self.chatContext = SimpleNamespace(conversation_id=None)
 
         self.calls: list[str] = []
         self.merge_args: tuple[Any, ...] | None = None
@@ -261,12 +662,18 @@ class HostStub:
         self.calls.append("_prepare_session")
         return "USER_ORIG"
 
+    def _detect_raw_query_language(self, session: StubSession, query: str) -> str:
+        return session.user_language or "english"
+
+    def _resolve_referents(self, session: StubSession, query: str) -> str:
+        return query
+
     def _normalize_query(
         self, session: StubSession, user_query_original: str
     ) -> tuple[str, list[str]]:
-        _ = session
         _ = user_query_original
         self.calls.append("_normalize_query")
+        session.query = "Q2"
         return "Q2", ["ALT1", "ALT2"]
 
     def _check_gates(self, session: StubSession, final_query: str) -> bool:
@@ -483,14 +890,15 @@ class LocalHostStub:
         guardrail_query: str,
         use_guardrail: bool,
         alternate_queries: list[str],
-    ) -> tuple[list[Any], int, int]:
+    ) -> VectorStageResult:
         self.calls.append("_run_vector_retriever_with_guardrail")
-        _ = mySession
-        _ = primary_query
-        _ = guardrail_query
-        _ = use_guardrail
-        _ = alternate_queries
-        return (["v1"], 1, 2)
+        for query in [
+            primary_query,
+            guardrail_query if use_guardrail else "",
+            *alternate_queries,
+        ]:
+            OrchestratorMessages.record_retrieval_query(mySession, query)
+        return VectorStageResult(["v1"], 1, 2, list(alternate_queries))
 
     @staticmethod
     def _accumulate_topk_counts(
@@ -519,9 +927,9 @@ class LocalHostStub:
             _ = docs
 
         return [
-            ("BM25", bm25_enabled, 1.0, object(), 10, _noop_debug_printer),
-            ("Graph", graph_enabled, 1.0, object(), 30, _noop_debug_printer),
-            ("Regex", regex_enabled, 1.0, object(), 30, _noop_debug_printer),
+            ("BM25", bm25_enabled, 1.0, object(), 1000, _noop_debug_printer),
+            ("Graph", graph_enabled, 1.0, object(), 3000, _noop_debug_printer),
+            ("Regex", regex_enabled, 1.0, object(), 3000, _noop_debug_printer),
         ]
 
     def _run_indexed_local_retrievers(
@@ -570,6 +978,10 @@ class LocalHostStub:
         if "Regex" in active_labels:
             docs["Regex"] = ["r1"]
 
+        if active_labels:
+            OrchestratorMessages.record_retrieval_query(mySession, primary_query)
+            if use_guardrail:
+                OrchestratorMessages.record_retrieval_query(mySession, guardrail_query)
         return docs, top_k_orig, top_k_post
 
     def _store_guardrail_retrieval_topk(
@@ -692,10 +1104,10 @@ class TestOrchestrator:
 
         assert (context, count) == ("CTX::chosen1,chosen2", 2)
         assert host.calls == [
-            "_set_vector_store",
             "_prepare_session",
             "_normalize_query",
             "_check_gates",
+            "_set_vector_store",
             "_merge_and_select",
             "_build_context",
         ]
@@ -943,7 +1355,7 @@ class TestOrchestrator:
                     return {
                         "FLOW_FLAGS": {
                             "translate_indexed_queries": False,
-                            "expand_indexed_queries_with_wordnet": False,
+                            "expand_indexed_queries_with_synonyms": False,
                             "confidence_evaluation": "llm",
                         }
                     }
@@ -1176,10 +1588,10 @@ class TestOrchestrator:
 
         assert (context, count) == ("CTX::PIPE", 9)
         assert host.calls == [
-            "_set_vector_store",
             "_prepare_session",
             "_normalize_query",
             "_check_gates",
+            "_set_vector_store",
         ]
         assert captured is not None
         assert captured[0] is session
@@ -1311,7 +1723,7 @@ class TestOrchestrator:
 
         assert (context, count) == ("", 0)
         assert post_gate_called is False
-        assert host.calls == ["_set_vector_store"]
+        assert host.calls == []
 
     def test_run_early_exit_when_vector_store_setup_fails(self) -> None:
         host = HostStub(set_vector_ok=False, gate_result=False)
@@ -1321,8 +1733,13 @@ class TestOrchestrator:
         context, count = orchestrator.run(session)
 
         assert (context, count) == ("", 0)
-        assert host.calls == ["_set_vector_store"]
-        assert len(host.perf_logger.calls) == 0
+        assert host.calls == [
+            "_prepare_session",
+            "_normalize_query",
+            "_check_gates",
+            "_set_vector_store",
+        ]
+        assert len(host.perf_logger.calls) == 1
 
     def test_run_early_exit_when_gate_blocks(self) -> None:
         host = HostStub(set_vector_ok=True, gate_result=True)
@@ -1333,7 +1750,6 @@ class TestOrchestrator:
 
         assert (context, count) == ("", 0)
         assert host.calls == [
-            "_set_vector_store",
             "_prepare_session",
             "_normalize_query",
             "_check_gates",
@@ -1419,12 +1835,29 @@ class TestOrchestrator:
         assert not any("idx_stage l=" in message for message in trace_messages)
         assert any("retrieve web candidates" in message for message in trace_messages)
 
-    def test_trace_emitted_without_debug_level_gate(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("level", "mode", "visible"),
+        [
+            (0, "le", False),
+            (2799, "le", False),
+            (2800, "le", True),
+            (2800, "is", True),
+            (2900, "is", False),
+            (2800, "ge", True),
+            (2801, "ge", False),
+        ],
+    )
+    def test_trace_respects_orchestration_debug_level(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        level: int,
+        mode: str,
+        visible: bool,
     ) -> None:
         host = HostStub(set_vector_ok=True, gate_result=False)
         session = StubSession()
-        session.debug_level = 0
+        session.debug_level = level
+        session.debug_mode = mode
 
         orchestrator = Orchestrator(host)
 
@@ -1482,12 +1915,18 @@ class TestOrchestrator:
             for call in host.pretty.calls
             if len(call[0]) >= 3 and call[0][1] == "Retrieval Orchestration"
         ]
-        assert any(
-            len(call[0]) >= 2
-            and call[0][0] == "I"
-            and call[0][1] == "Retrieval Orchestration"
-            for call in host.pretty.calls
+        assert (
+            any(
+                len(call[0]) >= 2
+                and call[0][0] == "I"
+                and call[0][1] == "Retrieval Orchestration"
+                for call in host.pretty.calls
+            )
+            is visible
         )
+        if not visible:
+            assert trace_msgs == []
+            return
         assert any("start retrieval turn" in msg for msg in trace_msgs)
         assert any("prepare session context" in msg for msg in trace_msgs)
         assert any("normalize user query" in msg for msg in trace_msgs)
@@ -1525,17 +1964,84 @@ class TestOrchestrator:
         info_messages = [
             str(call[0][2])
             for call in host.pretty.calls
-            if len(call[0]) >= 3
-            and call[0][0] == "I"
-            and call[0][1] == "Retrieval Orchestration"
+            if len(call[0]) >= 3 and call[0][0] == "I" and call[0][1] == "QueryRewrite"
         ]
-        assert not any("query language flow:" in msg for msg in info_messages)
         assert any(
             "query rewrite flow:" in msg
             and "\nseed_en='what eat hedgehogs'" in msg
             and "\nrewritten='what do hedgehogs eat'" in msg
             and "\nfinal_en='what do hedgehogs eat'" in msg
+            and "\nalternate_count=2" in msg
             for msg in info_messages
+        )
+        assert any(
+            "query rewrite flow:" in str(args[2])
+            and args[1] == "QueryRewrite"
+            and kwargs.get("color") == BROWN
+            for args, kwargs in host.pretty.calls
+            if len(args) >= 3
+        )
+
+    @pytest.mark.parametrize(
+        "level,mode,visible",
+        [
+            (0, "is", False),
+            (2800, "is", False),
+            (2900, "is", True),
+            (3000, "le", True),
+            (3000, "ge", False),
+        ],
+    )
+    def test_blocked_rewrite_reports_reason_without_fake_query(
+        self,
+        level: int,
+        mode: str,
+        visible: bool,
+    ) -> None:
+        host = HostStub()
+        host.cfg = SimpleNamespace(
+            get_dict=MagicMock(return_value={"mode": "salient_fallback"})
+        )
+        host._prepare_session = MagicMock(return_value="are they mammals")
+        host._detect_raw_query_language = MagicMock(return_value="english")
+
+        def reject(session: Any, query: str) -> str:
+            session.rewrite_was_underspecified = True
+            session.rewrite_underspecified_reason = "no grounded referent"
+            return query
+
+        host._resolve_referents = MagicMock(side_effect=reject)
+        host._normalize_query = MagicMock()
+        session = StubSession()
+        session.query = "are they mammals"
+        session.enable_keyword_action_splitter = True
+        session.debug_level = level
+        session.debug_mode = mode
+
+        plan = Orchestrator(host)._normalize_user_query(session)
+
+        assert plan.final_query == ""
+        host._normalize_query.assert_not_called()
+        logs = [
+            (args, kwargs)
+            for args, kwargs in host.pretty.calls
+            if len(args) >= 3 and "query rewrite flow:" in str(args[2])
+        ]
+        assert bool(logs) is visible
+        if visible:
+            args, kwargs = logs[0]
+            assert args[:2] == ("I", "QueryRewrite")
+            assert kwargs["color"] == BROWN
+            assert "blocked" in args[2]
+            assert "original='are they mammals'" in args[2]
+            assert "reason=no grounded referent" in args[2]
+            assert "final=(unavailable)" in args[2]
+            assert "final_en=''" not in args[2]
+        assert not any(
+            args[1] == "Retrieval Orchestration"
+            and "normalized query final=''" in str(args[2])
+            for args, _ in host.pretty.calls
+            if len(args) >= 3
         )
 
 
@@ -2550,6 +3056,7 @@ class TestLocalRetrievalOrchestration:
         orchestrator = Orchestrator(host)
 
         orchestrator.orchestratorMessages.write_indexed_stage_query_status(
+            mySession=LocalSessionStub(),
             flow_name="NATIVE_ALL",
             target_language="de",
             primary_query_source="REWRITTEN_QUERY",
@@ -2667,6 +3174,12 @@ class TestLocalRetrievalOrchestration:
             "Q1|de",
             "Q1|de",
         ]
+        assert session.retrieval_queries_used == [
+            "Q2|en",
+            "Q1|en",
+            "Q2|de",
+            "Q1|de",
+        ]
 
     def test_query_dispatch_trace_includes_language_bucket(self) -> None:
         host = LocalHostStub(
@@ -2677,7 +3190,7 @@ class TestLocalRetrievalOrchestration:
             [{"Language": "en"}, {"Language": "de"}]
         )
         session = LocalSessionStub()
-        session.debug_level = 28
+        session.debug_level = 2800
         session.current_query_lang = "german"
         session.user_language = "german"
         session.retrieval_language = "english"
@@ -2718,7 +3231,7 @@ class TestLocalRetrievalOrchestration:
             mode_flags=(True, False, False, False),
         )
         session = LocalSessionStub()
-        session.debug_level = 28
+        session.debug_level = 2800
         session.current_query_lang = "german"
         session.user_language = "german"
         session.retrieval_language = "english"
@@ -2756,11 +3269,12 @@ class TestLocalRetrievalOrchestration:
             for message in trace_messages
         )
         assert any(
-            "2 Alternate queries for vector retrieval:" in message
+            "2 Alternate queries for vector retrieval (executed):" in message
             and "\n1: 'ALT1'" in message
             and "\n2: 'ALT2'" in message
             for message in multiquery_messages
         )
+        assert session.retrieval_queries_used == ["Q2", "ALT1", "ALT2"]
 
     def test_shape_graph_regex_stage_queries_translates_non_english_with_argos(
         self,
@@ -2959,11 +3473,11 @@ class TestLocalRetrievalOrchestration:
             guardrail_query: str,
             use_guardrail: bool,
             alternate_queries: list[str],
-        ) -> tuple[list[Any], int, int]:
+        ) -> VectorStageResult:
             _ = (mySession, guardrail_query, use_guardrail, alternate_queries)
             if primary_query == "Schenkung mit Auflage":
-                return [RetrievalDocStub("v-de")], 0, 1
-            return [RetrievalDocStub("v-en")], 0, 1
+                return VectorStageResult([RetrievalDocStub("v-de")], 0, 1, [])
+            return VectorStageResult([RetrievalDocStub("v-en")], 0, 1, [])
 
         def _fake_run_indexed_local_retrievers(
             mySession: LocalSessionStub,
@@ -3401,7 +3915,7 @@ class TestLocalRetrievalOrchestration:
 
 
 class TestMultilingualQueryPlan:
-    @pytest.mark.parametrize("debug", [0, 30])
+    @pytest.mark.parametrize("debug", [0, 3000])
     def test_translation_warnings_deduplicate_per_turn_language_and_category(
         self,
         monkeypatch,
@@ -3438,7 +3952,7 @@ class TestMultilingualQueryPlan:
             for args, _ in host.pretty.calls
             if args[1] == "QueryPlan" and "translation failure;" in str(args[2])
         ]
-        assert len(details) == (12 if debug == 30 else 0)
+        assert len(details) == (12 if debug == 3000 else 0)
         assert {
             ("alternative", "en"),
             ("alternative", "de"),
@@ -3700,8 +4214,10 @@ class TestMultilingualQueryPlan:
         assert "_run_vector_retriever_with_guardrail" in host.calls
         assert host.run_indexed_primary_queries == []
 
-    @pytest.mark.parametrize("debug, enabled", [(0, True), (30, True), (30, False)])
-    def test_debug_30_steps_and_alternates_switch(self, debug, enabled) -> None:
+    @pytest.mark.parametrize(
+        "debug, enabled", [(0, True), (2800, True), (2800, False), (3000, True)]
+    )
+    def test_orchestration_steps_and_alternates_switch(self, debug, enabled) -> None:
         host = LocalHostStub(use_guardrail=False)
         host.cfg = _LocalCfgStub(indexed_settings={"use_alternates": enabled})
         session = LocalSessionStub()
@@ -3720,7 +4236,7 @@ class TestMultilingualQueryPlan:
             for a, _ in host.pretty.calls
             if len(a) > 2 and a[1] == "QueryPlan"
         ]
-        if debug == 30:
+        if debug:
             assert any(
                 "Step 4" in message and "whole collection" in message
                 for message in messages
@@ -3736,9 +4252,10 @@ class TestMultilingualQueryPlan:
             and a[1] == "Retrieval Orchestration"
             and "idx_stage flow=" in str(a[2])
         ]
-        assert len(indexed_messages) == 1
-        assert "original='original'" in indexed_messages[0]
-        assert ("alternative_query='alternative'" in indexed_messages[0]) is enabled
+        assert len(indexed_messages) == (1 if debug else 0)
+        if debug:
+            assert "original='original'" in indexed_messages[0]
+            assert ("alternative_query='alternative'" in indexed_messages[0]) is enabled
 
     def test_repeated_alternative_hits_do_not_outvote_original(
         self, monkeypatch
@@ -3764,7 +4281,7 @@ class TestMultilingualQueryPlan:
                 GraphRegexStageIteration("en", {"Language": "en"}, query, "", index > 0)
                 for index, query in enumerate(["original", "alt1", "alt2", "alt3"])
             ],
-            specs=[("BM25", True, 1.0, None, 10, None)],
+            specs=[("BM25", True, 1.0, None, 1000, None)],
             use_guardrail=False,
             dispatch_per_spec=False,
         )

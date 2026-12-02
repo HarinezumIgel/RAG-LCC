@@ -252,7 +252,7 @@ class AIHelpers(SingletonMixin):
         llm_result = self.llmCaller.call_llm(
             model=llm_model,
             prompt=prompt,
-            ollama_options=ollama_options,
+            options=ollama_options,
             answer_is_json=answer_is_json,
             template_name=template_name,
             on_chunk=handler,
@@ -298,8 +298,8 @@ class AIHelpers(SingletonMixin):
         )
         top_k: int = self.cfg.get_int(f"{compliance_config_slot}.LLM_PARAM.top_k")
         top_p: float = self.cfg.get_float(f"{compliance_config_slot}.LLM_PARAM.top_p")
-        use_gpu: bool = self.cfg.get_bool(
-            f"{compliance_config_slot}.LLM_PARAM.use_ollama_gpu"
+        ollama_uses_gpu: bool = bool(
+            self.helpers.get_active_endpoint_args().get("OLLAMA_USES_GPU", True)
         )
 
         token_budget = TokenBudget()
@@ -313,7 +313,7 @@ class AIHelpers(SingletonMixin):
             ),
             "num_ctx": token_budget.get_context_limit(llm_chk_model),
         }
-        if not use_gpu:
+        if not ollama_uses_gpu:
             compliance_options["num_gpu"] = 0
 
         try:
@@ -325,6 +325,8 @@ class AIHelpers(SingletonMixin):
                 template_name=prompt_chk_name or "",
                 stage="Check provided prompt",
             )
+        except LLMComplianceCheckError:
+            raise
         except ComplianceViolationError as exc:
             return True, str(exc)
 

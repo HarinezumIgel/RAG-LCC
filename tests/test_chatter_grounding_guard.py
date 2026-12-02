@@ -29,6 +29,13 @@ from Config.Config import Config
 _SRC = os.path.join(os.path.dirname(__file__), "..", "src", "Chat", "Chatter.py")
 
 
+@pytest.fixture(autouse=True)
+def _stub_history_annotations(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "Chat.Chatter._build_history_metadata", lambda *_args: "test annotations"
+    )
+
+
 def _extract_method(source: str, method_name: str) -> str:
     match = re.search(
         rf"(    def {re.escape(method_name)}\(.*?)(?=\n    @(?:staticmethod|classmethod|property)|\n    def |\nclass |\Z)",
@@ -314,6 +321,7 @@ class _SessionStub:
         self.debug_mode = "ge"
         self.grounding_proxy_text: str = ""
         self.grounding_proxy_sentences: dict[str, str] = {}
+        self.grounding_language: str = ""
 
 
 @pytest.mark.parametrize(
@@ -477,7 +485,7 @@ def test_answer_guard_displays_unverified_prose_and_structures(
     service: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from Chat.Chatter import Chatter
+    from Chat.Chatter import AnswerMarkdownBox, Chatter
     from Chat.ConfidenceEvaluator import ConfidenceEvaluator
 
     monkeypatch.setenv("WEB_SEARCH_MODE", "0")
@@ -559,6 +567,7 @@ def test_answer_guard_displays_unverified_prose_and_structures(
     assert success
     assert content is not None
     partial = unverified and "Hedgehogs" in body
+    displayed_answer = answer
     if service:
         assert content == "".join(delivered)
     else:
@@ -597,12 +606,18 @@ def test_answer_guard_displays_unverified_prose_and_structures(
             assert page.count("<th>") == 6
             assert page.count("<tr>") == 5
     if short:
-        assert content == chatter.grounder.short_answer_notice() + answer
+        expected = chatter.grounder.short_answer_notice() + displayed_answer
+        assert content == (
+            AnswerMarkdownBox().append(expected) if service else expected
+        )
         assert not session.answer_grounding_verified
         chatter.rag.confidenceEvaluator.store_answer_confidence.assert_not_called()
         chatter.rag._mark_sources.assert_not_called()
     elif unverified:
-        assert content == Grounder.unverified_answer_notice(partial=partial) + answer
+        expected = Grounder.unverified_answer_notice(partial=partial) + displayed_answer
+        assert content == (
+            AnswerMarkdownBox().append(expected) if service else expected
+        )
         assert (
             "Answer not completely verified." if partial else "Answer not verified."
         ) in content
@@ -610,15 +625,17 @@ def test_answer_guard_displays_unverified_prose_and_structures(
         assert session.last_chosen_chunks == [selected]
         assert session.chunk_texts_for_grounding == [selected.page_content]
         chatter.chatContext.add_chat_turn.assert_called_once_with(
-            session, session.query, content
+            session, session.query, answer, metadata_json="test annotations"
         )
-        cli_answer = chatter.print_llm_answer.call_args.args[0]
+        cli_answer = chatter.print_llm_answer.call_args.args[0].removeprefix(
+            "**Answer:**\n\n"
+        )
         assert cli_answer.startswith(
             Grounder.unverified_answer_notice(cli=True, partial=partial)
         )
-        assert re.sub(r"\033\[[0-9;]*m", "", cli_answer).replace(
-            "\ufe0f", ""
-        ) == content.replace("\ufe0f", "")
+        assert re.sub(r"\033\[[0-9;]*m", "", cli_answer).replace("\ufe0f", "") == (
+            Grounder.unverified_answer_notice(partial=partial) + answer
+        ).replace("\ufe0f", "")
         for line in cli_answer.splitlines():
             if "Purple spacecraft" in line or "Impossible engines" in line:
                 assert "\033[" not in line
@@ -628,7 +645,11 @@ def test_answer_guard_displays_unverified_prose_and_structures(
             session, outcome="grounding_unverified", answer_text=content
         )
     else:
-        assert content == answer
+        assert content == (
+            AnswerMarkdownBox().append(displayed_answer)
+            if service
+            else displayed_answer
+        )
         assert session.answer_grounding_verified
         chatter.rag.confidenceEvaluator.store_answer_confidence.assert_not_called()
     if partial:
@@ -637,7 +658,9 @@ def test_answer_guard_displays_unverified_prose_and_structures(
         assert calculated_confidence.level != "LOW"
         assert calculated_confidence.score > 0.0
         chatter._evaluate_answer_quality.assert_called_once_with(
-            session, calculated_confidence, content
+            session,
+            calculated_confidence,
+            Grounder.unverified_answer_notice(partial=partial) + answer,
         )
         evidence_check = next(
             call.kwargs
@@ -729,8 +752,8 @@ def test_web_leg_shows_answer_and_preserves_confidence_when_grounding_fails(
     chatter.rag.parse_chat_command.side_effect = RAGChatImpl.parse_chat_command
     chatter.rag.retrieve.return_value = (selected_result.page_content, 1)
     chatter.prompt = "Context: {context}\nQuery: {input}"
-    chatter._build_query_notice.side_effect = lambda current, current_query: (
-        Chatter._build_query_notice(chatter, current, current_query)
+    chatter._build_query_notice.side_effect = lambda current, current_query, **kwargs: (
+        Chatter._build_query_notice(chatter, current, current_query, **kwargs)
     )
     chatter._resolve_token_params.return_value = (8192, 512)
     chatter.llmCaller.call_llm.return_value = {"content": answer}
@@ -774,17 +797,27 @@ def test_web_leg_shows_answer_and_preserves_confidence_when_grounding_fails(
         debug_mode="ge",
     )
     delivered: list[str] = []
-    query_notice = Chatter._build_query_notice(chatter, session, session.query)
-
     success, content = Chatter.run(
         chatter, session, apiChunkHandler=delivered.append, is_streaming=False
+    )
+    rendered_query = "What does the web say?"
+    query_notice = Chatter._build_query_notice(
+        chatter, session, session.query, rendered_query=rendered_query
     )
 
     assert success
     assert content is not None
-    assert 'Query: "What does the web say?"' in content
+    assert 'Original query: "What does the web say?"' in content
     assert "new:" not in content
-    assert content == query_notice + Grounder.unverified_answer_notice() + answer
+    from Chat.Chatter import AnswerMarkdownBox
+
+    box = AnswerMarkdownBox()
+    assert (
+        content
+        == query_notice
+        + box.append(Grounder.unverified_answer_notice() + answer)
+        + box.finish()
+    )
     assert "".join(delivered) == content
     assert "Grounding failed" not in content
     assert session.answer_confidence_result is evaluated_confidence
@@ -792,6 +825,340 @@ def test_web_leg_shows_answer_and_preserves_confidence_when_grounding_fails(
     assert session.answer_confidence_result.score == 0.65
     assert session.last_chosen_chunks == [selected_result]
     chatter.rag.confidenceEvaluator.store_answer_confidence.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("service", "streaming", "grounding"),
+    [
+        (False, False, False),
+        (False, False, True),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+        (True, True, True),
+    ],
+)
+@pytest.mark.parametrize("debug_level", [0, 3000])
+def test_rendered_user_query_is_delivered_without_template_or_chunks(
+    service: bool,
+    streaming: bool,
+    grounding: bool,
+    debug_level: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from markdown_it import MarkdownIt
+
+    from Chat.Chatter import Chatter
+    from Chat.Query.KeywordActionSplitter import KeywordActionSplit
+    from Configuration.Config_RAGChat_Prompts import (
+        _PROMPT_KEYWORD_ACTION_ANSWER,
+        _PROMPT_KEYWORD_ACTION_OPERATION,
+    )
+    from Gui.Symbols import Symbols
+
+    monkeypatch.setenv("WEB_SEARCH_MODE", "0")
+    monkeypatch.setattr(Symbols, "_use_emoji", staticmethod(lambda: False))
+    answer = "Camels can weigh up to 700 kilograms.\n\n- They are mammals.\n- They eat plants."
+    context = (
+        "Kamele können bis zu 700 Kilogramm wiegen.\n"
+        "FilePath: D:\\RAG-LCC\\TestDocs\\Kamele.txt\n```mermaid\nA --> B\n````"
+    )
+    original = "create a mermaid diagram"
+    subject = "How heavy are camels?"
+    chatter = MagicMock()
+    chatter.rag.parse_chat_command.return_value = ("", "")
+    chatter.rag.retrieve.return_value = (context, 1)
+    chatter.prompt = "Context: {context}\nQuery: {input}\nLanguage: {response_language}"
+    chatter._build_query_notice.side_effect = lambda current, query, **kwargs: (
+        Chatter._build_query_notice(chatter, current, query, **kwargs)
+    )
+    templates = {
+        "_PROMPT_KEYWORD_ACTION_ANSWER": _PROMPT_KEYWORD_ACTION_ANSWER,
+        "_PROMPT_KEYWORD_ACTION_OPERATION": _PROMPT_KEYWORD_ACTION_OPERATION,
+    }
+    chatter.cfg.get_str.side_effect = templates.__getitem__
+    chatter._resolve_token_params.return_value = (8192, 512)
+    chatter.modelOutputAdapter.interpret.return_value = types.SimpleNamespace(
+        content=answer
+    )
+    chatter._check_answer_compliance.return_value = False
+    chatter.masker.mask.side_effect = lambda text: text
+    chatter._build_answer_confidence_notice.return_value = ""
+    chatter._build_answer_confidence_notice_cli.return_value = ""
+    chatter.helpers.build_selected_sources_md.return_value = ""
+    chatter.grounder.is_answer_too_short.return_value = False
+    chatter.grounder.has_grounded_evidence.return_value = True
+    chatter.grounder.collect_web_texts.return_value = []
+    chatter.grounder.has_local_spans.return_value = False
+    chatter.grounder.mark_answer_cli.return_value = answer
+    session = types.SimpleNamespace(
+        query=original,
+        retriever_k=20,
+        max_output_tokens=512,
+        max_output_tokens_override=None,
+        context_size_override=None,
+        temperature=0.1,
+        top_k=40,
+        top_p=0.9,
+        preferred_response_language="english",
+        keyword_action_split=KeywordActionSplit(
+            retrieval_queries=[subject],
+            action_part="Create a Mermaid diagram.",
+            answer_instruction="Using only the retrieved context, create a Mermaid diagram.",
+            entities=[],
+            key_words=[],
+            subject_query="",
+        ),
+        resolved_subject_query=subject,
+        rewritten_query=subject,
+        effective_query=subject,
+        effective_query_reason="rewritten",
+        retrieval_queries_used=[subject, "Wie schwer sind Kamele?"],
+        extraOllamaOptions=None,
+        ollamaTopLevelParams=None,
+        mark_text=grounding,
+        enable_grounding=grounding,
+        use_chat_context=True,
+        web_search=False,
+        answer_confidence_result=MagicMock(),
+        chunk_texts_for_grounding=[context],
+        last_chosen_chunks=[],
+        debug_level=debug_level,
+        debug_mode="is",
+    )
+    delivered: list[str] = []
+
+    def generate(*_args: Any, **kwargs: Any) -> dict[str, str]:
+        if service and streaming and not grounding:
+            for chunk in (answer[:12], answer[12:39], answer[39:]):
+                kwargs["on_chunk"]({"content": chunk})
+        return {"content": answer}
+
+    chatter.llmCaller.call_llm.side_effect = generate
+    chatter.llmCaller.make_on_chunk.return_value = lambda _chunk: None
+    success, content = Chatter.run(
+        chatter,
+        session,
+        apiChunkHandler=delivered.append if service else None,
+        is_streaming=streaming,
+    )
+
+    assert success and content is not None
+    sent_prompt = chatter.llmCaller.call_llm.call_args.args[1]
+    assert context in sent_prompt and subject in sent_prompt
+    sent_query = sent_prompt.partition("\nQuery: ")[2].removesuffix(
+        "\nLanguage: english"
+    )
+    assert sent_query
+    assert "Rendered user query:" not in sent_prompt
+    assert "Rendered user query:" not in content
+    assert 'Original query: "create a mermaid diagram"' in content
+    assert f'Rewritten query: "{subject}"' in content
+    assert '"Wie schwer sind Kamele?"' in content
+    assert '\u26a1 *Action: "Create a Mermaid diagram."' in content
+    assert "\U0001f4cb *Self-contained answer instruction:*" in content
+    assert (
+        "\U0001f6e0 *Requested operation to execute on the retrieved evidence:* Create a Mermaid diagram."
+        in content
+    )
+    assert f"\U0001f3af *Resolved information subject:* {subject}" in content
+    assert "\033" not in content
+    tokens = MarkdownIt().parse(content)
+    assert any(token.type == "blockquote_open" for token in tokens) is service
+    assert context not in content
+    assert "Context:" not in content and "Language: english" not in content
+    assert "Complete user request:" in sent_query
+    assert "Perform the operation, not a description" in sent_query
+    assert "Resolved information subject:\n" + subject in sent_query
+    assert "Complete user request:" not in content
+    assert "Perform the operation, not a description" not in content
+    assert "Add evidence phrases." not in content
+    assert not any(token.type == "html_block" for token in tokens)
+    from Chat.Chatter import AnswerMarkdownBox
+
+    box = AnswerMarkdownBox()
+    expected_answer = box.append(answer) + box.finish() if service else answer
+    assert content.endswith(expected_answer)
+    assert session.last_answer_content.endswith(answer)
+    printed = "".join(call.args[0] for call in chatter.print_llm_answer.call_args_list)
+    assert printed.count("Self-contained answer instruction:") == 1
+    printed_calls = chatter.print_llm_answer.call_args_list
+    assert "Self-contained answer instruction:" in printed_calls[0].args[0]
+    assert answer in re.sub(r"\033\[[0-9;]*m", "", printed_calls[1].args[0])
+    from Gui.Colors import BRIGHT_CYAN
+
+    assert printed_calls[1].kwargs["color"] == BRIGHT_CYAN
+    chatter.chatContext.add_chat_turn.assert_called_once_with(
+        session, original, answer, metadata_json="test annotations"
+    )
+    if service:
+        assert "".join(delivered) == content
+    prompt_logs = [
+        call
+        for call in chatter.pretty.write.call_args_list
+        if len(call.args) > 1 and call.args[1] == "Rendered user query"
+    ]
+    assert not prompt_logs
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 7, 1000])
+def test_answer_box_preserves_markdown_across_stream_chunks(chunk_size: int):
+    from Chat.Chatter import AnswerMarkdownBox
+    from markdown_it import MarkdownIt
+
+    answer = (
+        "A paragraph.\r\n\r\n| Animal | Food |\n| --- | --- |\n"
+        "| Hedgehog | insects |\n\n- item\n\n```mermaid\nA --> B\n```\n"
+    )
+    box = AnswerMarkdownBox()
+    actual = (
+        "".join(
+            box.append(answer[i : i + chunk_size])
+            for i in range(0, len(answer), chunk_size)
+        )
+        + box.finish()
+    )
+    full_box = AnswerMarkdownBox()
+    assert actual == full_box.append(answer) + full_box.finish()
+    tokens = MarkdownIt("commonmark").enable("table").parse(actual)
+    assert any(token.type == "table_open" for token in tokens)
+    code = next(token for token in tokens if token.type == "fence")
+    assert code.info == "mermaid"
+    assert code.content == "A --> B\n"
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3, 1000])
+def test_answer_box_leaves_sources_outside_without_splitting_fenced_content(
+    chunk_size: int,
+):
+    from Chat.Chatter import AnswerMarkdownBox
+    from markdown_it import MarkdownIt
+
+    answer = (
+        "### Answer\nEvidence.\n\n```text\n### Sources\nnot a footer\n```\n\n"
+        "### Sources\n- [document](https://example.test/document)"
+    )
+    box = AnswerMarkdownBox()
+    result = (
+        "".join(
+            box.append(answer[i : i + chunk_size])
+            for i in range(0, len(answer), chunk_size)
+        )
+        + box.finish()
+    )
+    tokens = MarkdownIt().parse(result)
+    code = next(token for token in tokens if token.type == "fence")
+    assert "### Sources\nnot a footer" in code.content
+    assert "### Answer" not in result
+    assert "Evidence." in result
+    close = next(
+        i for i, token in enumerate(tokens) if token.type == "blockquote_close"
+    )
+    assert any(token.type == "heading_open" for token in tokens[close + 1 :])
+    children = [child for token in tokens for child in (token.children or [])]
+    assert any(
+        token.type == "link_open"
+        and token.attrGet("href") == "https://example.test/document"
+        for token in children
+    )
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_terminal_output_order_and_blocked_answer(blocked, monkeypatch):
+    from Chat.Chatter import Chatter
+    from Gui.Colors import BRIGHT_CYAN
+
+    monkeypatch.setenv("WEB_SEARCH_MODE", "0")
+    events = []
+    chatter = MagicMock()
+    chatter.rag.parse_chat_command.return_value = ("", "")
+
+    def retrieve(session):
+        session.final_prompt_check_md = "query check"
+        return "evidence", 1
+
+    chatter.rag.retrieve.side_effect = retrieve
+    chatter.prompt = "{context} {input} {response_language}"
+    chatter._build_query_notice.side_effect = lambda session, query, **kwargs: (
+        Chatter._build_query_notice(chatter, session, query, **kwargs)
+    )
+    chatter._resolve_token_params.return_value = (8192, 512)
+    chatter.modelOutputAdapter.interpret.return_value = types.SimpleNamespace(
+        content="answer body"
+    )
+
+    def check(session, *_args):
+        session.final_answer_check_md = "answer check"
+        return blocked
+
+    chatter._check_answer_compliance.side_effect = check
+    chatter.masker.mask.side_effect = lambda text: text
+    chatter._build_answer_confidence_notice.return_value = (
+        "\n\n---\n\n**Answer confidence:** score"
+    )
+    chatter._build_answer_confidence_notice_cli.return_value = (
+        "\n\n---\n\n**Answer confidence:** score"
+    )
+    chatter._grounded_answer_browser_document.return_value = ("answer.html", b"", {})
+    chatter._open_grounded_answer_page.side_effect = lambda *_: events.append(
+        ("grounded link", "")
+    )
+    chatter._show_original_sources.side_effect = lambda *_: events.append(
+        ("sources", "")
+    )
+    chatter.helpers.build_document_metadata_md.return_value = "metadata"
+    chatter.print_llm_answer.side_effect = lambda text, *_args, **kwargs: events.append(
+        (text, kwargs.get("color", ""))
+    )
+    monkeypatch.setattr("builtins.print", lambda text: events.append((text, "")))
+    session = types.SimpleNamespace(
+        query="original",
+        rewritten_query="rewritten",
+        effective_query="rewritten",
+        final_retrieval_query="rewritten",
+        retrieval_queries_used=[],
+        retriever_k=10,
+        max_output_tokens=512,
+        max_output_tokens_override=None,
+        context_size_override=None,
+        temperature=0.1,
+        top_k=40,
+        top_p=0.9,
+        preferred_response_language="english",
+        keyword_action_split=None,
+        extraOllamaOptions=None,
+        ollamaTopLevelParams=None,
+        mark_text=False,
+        enable_grounding=False,
+        use_chat_context=False,
+        web_search=False,
+        answer_confidence_result=MagicMock(),
+        last_chosen_chunks=[object()],
+        debug_level=0,
+        debug_mode="ge",
+    )
+
+    success, _ = Chatter.run(chatter, session, is_streaming=False)
+    assert success is not blocked
+    output = "\n".join(text for text, _ in events)
+    labels = ["Original query", "Rewritten query"]
+    if not blocked:
+        labels += ["answer body", "grounded link", "metadata", "sources"]
+    labels += ["query check", "answer check"]
+    if not blocked:
+        labels += ["Answer confidence:"]
+        assert (
+            next(color for text, color in events if "answer body" in text)
+            == BRIGHT_CYAN
+        )
+    else:
+        assert "answer body" not in output
+        assert "Answer confidence:" not in output
+    positions = [output.index(label) for label in labels]
+    assert positions == sorted(positions)
+    calls = chatter.print_llm_answer.call_args_list
+    assert not calls[0].kwargs.get("section_separator", False)
+    assert all(call.kwargs.get("section_separator") is True for call in calls[1:])
 
 
 @pytest.mark.parametrize("service", [False, True])
@@ -802,7 +1169,7 @@ def test_new_topic_resets_history_without_leaking_command_into_answer_prompt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from Chat.Chatter import Chatter
-    from Chat.KeywordActionSplitter import KeywordActionSplit
+    from Chat.Query.KeywordActionSplitter import KeywordActionSplit
     from Chat.RAGChatImpl import RAGChatImpl
     from Configuration.Config_RAGChat_Prompts import _PROMPT_KEYWORD_ACTION_ANSWER
     from Gui.Colors import CYAN
@@ -1365,6 +1732,7 @@ class TestGroundingGuardHelpers:
             ("Zweiter Satz.", "en", "de"),
         ]
         assert session.grounding_proxy_text == "translated_hit translated_hit"
+        assert session.grounding_language == "en"
         assert session.grounding_proxy_sentences == {
             "Erster Satz direct_hit.": "translated_hit",
             "Zweiter Satz.": "translated_hit",
@@ -1402,13 +1770,13 @@ def test_source_marking_uses_translated_proxy(monkeypatch: pytest.MonkeyPatch) -
     ("level", "mode", "visible"),
     [
         (0, "is", False),
-        (30, "ge", True),
-        (33, "is", True),
-        (33, "ge", True),
-        (34, "is", False),
-        (34, "ge", False),
-        (30, "le", False),
-        (34, "le", True),
+        (3000, "ge", True),
+        (3300, "is", True),
+        (3300, "ge", True),
+        (3400, "is", False),
+        (3400, "ge", False),
+        (3000, "le", False),
+        (3400, "le", True),
     ],
 )
 @pytest.mark.parametrize("supported", [True, False])
@@ -1452,13 +1820,13 @@ def test_translated_grounding_text_respects_debug_mode(
     ("level", "mode", "visible"),
     [
         (0, "is", False),
-        (30, "ge", True),
-        (33, "is", True),
-        (33, "ge", True),
-        (34, "is", False),
-        (34, "ge", False),
-        (30, "le", False),
-        (34, "le", True),
+        (3000, "ge", True),
+        (3300, "is", True),
+        (3300, "ge", True),
+        (3400, "is", False),
+        (3400, "ge", False),
+        (3000, "le", False),
+        (3400, "le", True),
     ],
 )
 @pytest.mark.parametrize("supported", [True, False])
@@ -1510,7 +1878,7 @@ def test_unknown_document_language_does_not_claim_language_match(
     _install_grounder_stub(monkeypatch)
     shell = _Shell(lang="german")
     session = _SessionStub(retrieval_language="")
-    session.debug_level = 33
+    session.debug_level = 3300
     session.debug_mode = "is"
 
     assert shell._has_grounded_evidence(session, "direct_hit", ["evidence"], "german")

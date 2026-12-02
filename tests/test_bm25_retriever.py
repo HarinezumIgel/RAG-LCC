@@ -119,7 +119,7 @@ def _make_retriever(**overrides: Any) -> BM25Retriever:
     r._nlp_by_model = overrides.get("nlp_by_model", {})
     r._warned_spacy_model_unavailable = set()
     file_utils = overrides.get("file_utils", MagicMock())
-    file_utils.is_safe_delete_path.return_value = True
+    file_utils.is_safe_path.return_value = True
     r._file_utils = file_utils
     r.perf_logger = MagicMock()
     # Register as the singleton instance so is_loaded_for works
@@ -416,7 +416,7 @@ class TestRemoveByFilepath:
 
     def test_skips_removal_when_guard_rejects_path(self):
         file_utils = MagicMock()
-        file_utils.is_safe_delete_path.return_value = False
+        file_utils.is_safe_path.return_value = False
         r = _make_retriever(file_utils=file_utils)
         _build_index(r, CHUNKS)
 
@@ -424,7 +424,7 @@ class TestRemoveByFilepath:
         ids_before = list(r._data.chunk_ids)
         r.remove_by_filepath("/")
 
-        file_utils.is_safe_delete_path.assert_called_once_with("/")
+        file_utils.is_safe_path.assert_called_once_with("/")
         assert r._data.N == n_before
         assert r._data.chunk_ids == ids_before
 
@@ -860,16 +860,10 @@ class TestConfigValues:
     def test_k1_from_config(self):
         cfg = StubConfig()
         cfg._DEFAULTS["_BM25_INDEX.k1"] = 1.5
-        r = BM25Retriever.__new__(BM25Retriever)
-        r._initialized = True
-        r.cfg = cfg
-        r.pretty = StubPrettyWriter()
-        r._shared = StubSharedHelpers()
-        r._data = _BM25IndexData()
+        r = _make_retriever(cfg=cfg)
         r._k1 = r.cfg.get_float("_BM25_INDEX.k1")
         r._b = r.cfg.get_float("_BM25_INDEX.b")
         r._rrf_k = r.cfg.get_int("_BM25_INDEX.rrf_k")
-        r.perf_logger = MagicMock()
         assert r._k1 == 1.5
 
     def test_b_from_config(self):

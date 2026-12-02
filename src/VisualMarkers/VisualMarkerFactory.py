@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from VisualMarkers.DocxVisualMarker import DocxVisualMarker
+from VisualMarkers.ImageVisualMarker import ImageVisualMarker
 from VisualMarkers.PdfVisualMarker import PdfVisualMarker
 from VisualMarkers.PlainTextVisualMarker import PlainTextVisualMarker
 from VisualMarkers.PptxVisualMarker import PptxVisualMarker
@@ -25,4 +26,14 @@ class VisualMarkerFactory:
             return PptxVisualMarker()
         if suffix in (".md", ".txt"):
             return PlainTextVisualMarker()
+        if suffix in (
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".bmp",
+            ".webp",
+            ".tif",
+            ".tiff",
+        ):
+            return ImageVisualMarker()
         return None

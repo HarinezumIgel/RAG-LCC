@@ -183,7 +183,7 @@ def _make_retriever(nlp: Any = None, **overrides: Any) -> RegexRetriever:
     r._nlp_by_model = dict(overrides.get("nlp_by_model", {"en_core_web_sm": nlp}))
     r._nlp = nlp
     file_utils = overrides.get("file_utils", MagicMock())
-    file_utils.is_safe_delete_path.return_value = True
+    file_utils.is_safe_path.return_value = True
     r._file_utils = file_utils
 
     RegexRetriever._instance = r  # type: ignore[reportPrivateUsage]
@@ -432,14 +432,14 @@ class TestAddRemove:
 
     def test_skips_removal_when_guard_rejects_path(self):
         file_utils = MagicMock()
-        file_utils.is_safe_delete_path.return_value = False
+        file_utils.is_safe_path.return_value = False
         r = _make_retriever(nlp=StubNLP(TOKEN_MAP), file_utils=file_utils)
         _add(r, CHUNKS)
 
         before = dict(r._data.chunk_texts)
         r.remove_by_filepath("/")
 
-        file_utils.is_safe_delete_path.assert_called_once_with("/")
+        file_utils.is_safe_path.assert_called_once_with("/")
         assert r._data.chunk_texts == before
 
 

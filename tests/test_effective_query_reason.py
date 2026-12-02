@@ -24,6 +24,8 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from Globals.Session import Session
+from Chat.Query.KeywordActionSplitter import KeywordActionSplit
+from Gui.Symbols import Symbols
 
 # ===========================================================================
 # Session defaults
@@ -36,10 +38,12 @@ class TestSessionDefaults:
         session.indexed_query_notices = ["French skipped"]
         session.indexed_query_error = "Translation failed"
         session.indexed_query_warning_keys = {("alternative", "fr")}
+        session.retrieval_queries_used = ["expanded query"]
         session.reset_turn_state()
         assert session.indexed_query_notices == []
         assert session.indexed_query_error is None
         assert session.indexed_query_warning_keys == set()
+        assert session.retrieval_queries_used == []
 
     def test_retrieval_language_initial_and_reset_defaults(self):
         session = Session()
@@ -173,6 +177,12 @@ class _StubSession:
         self.top_p = 0.9
         self.effective_query: str | None = None
         self.effective_query_reason: str | None = None
+        self.keyword_action_split: KeywordActionSplit | None = None
+        self.user_query_input: str | None = None
+        self.rewritten_query: str | None = None
+        self.orig_translated_query_en: str | None = None
+        self.final_retrieval_query: str | None = None
+        self.retrieval_queries_used: list[str] = []
         self.clarification_response: str | None = None
         self.web_search = False
         self.debug_level = 0
@@ -272,6 +282,71 @@ class TestChatterClarificationNotice:
         assert "Retrieval stopped" in message and "'fr'" in message
         assert chunks == [message]
 
+    @pytest.mark.parametrize(
+        ("is_service", "with_callback"),
+        [(False, False), (True, False), (True, True)],
+    )
+    def test_missing_collection_is_a_recoverable_turn_failure(
+        self,
+        is_service,
+        with_callback,
+    ):
+        from Commons.Exceptions import CollectionNotFoundError
+        from Gui.Colors import RED
+
+        message = (
+            r"Collection 'missing' not found at D:\private\docs\missing. "
+            "Create a new collection running "
+            "RAGLoad.py --collection MyCollection or provide an existing collection."
+        )
+
+        class SwitchingRag(_RagStub):
+            def retrieve(self, session: Any) -> tuple[str, int]:
+                if session.collection_name == "missing":
+                    raise CollectionNotFoundError(message)
+                return super().retrieve(session)
+
+        chatter = _make_chatter(
+            SwitchingRag(None, None, "Ready for your next question.")
+        )
+        chatter.pretty = Mock()
+        chatter.confidence_logger = Mock()
+        session = Session()
+        session.query = "question"
+        session.retriever_k = 10
+        session.max_output_tokens = 512
+        session.temperature = 0.1
+        session.top_k = 40
+        session.top_p = 0.9
+        session.collection_name = "missing"
+        session.is_service = is_service
+        chunks = []
+
+        success, response = chatter.run(
+            session,
+            apiChunkHandler=chunks.append if with_callback else None,
+        )
+
+        assert success is False
+        expected = (
+            "Collection unavailable. Select an existing collection and retry."
+            if is_service
+            else message
+        )
+        assert response == session.indexed_query_error == expected
+        assert chunks == ([expected] if with_callback else [])
+        chatter.pretty.write.assert_any_call("W", "Collection", message, color=RED)
+        chatter.confidence_logger.flush_turn_csv.assert_called_once_with(
+            session,
+            outcome="collection_unavailable",
+            answer_text=expected,
+        )
+
+        session.collection_name = "existing"
+        success, response = chatter.run(session)
+        assert success is True
+        assert "Ready for your next question." in response
+
     def _call(
         self, session: _StubSession, rag_stub: _RagStub
     ) -> tuple[bool, str | None, list[str]]:
@@ -314,7 +389,8 @@ class TestChatterClarificationNotice:
         success, msg, chunks = self._call(s, rag)
         assert success is True
         assert msg is not None
-        assert msg.startswith("\U0001f50d *Translated query:")
+        assert msg.startswith('\U0001f4c4 *Original query: "haben igel stacheln?"*')
+        assert "\U0001f50d *Translated query:" in msg
         assert "Is it igel?" in msg
         assert "I'm not sure what 'it' refers to." in msg
 
@@ -364,6 +440,135 @@ class TestChatterClarificationNotice:
         success, msg, chunks = self._call(s, rag)
         assert len(chunks) == 1
 
+    @pytest.mark.parametrize(
+        "query,effective_query,action,changed",
+        [
+            ("create a table", "Which animals do herding?", "Create a table.", True),
+            ("Which animals do herding?", None, "Create a table.", True),
+            ("Does it herd?", "Do dogs herd?", None, True),
+            ("Which animals do herding?", "Which animals do herding?", None, False),
+            ("create a table", "create a table", "create a table", False),
+        ],
+    )
+    def test_split_notice_shows_original_subject_and_action_only_when_changed(
+        self,
+        query,
+        effective_query,
+        action,
+        changed,
+    ):
+        session = _StubSession(query)
+        session.keyword_action_split = KeywordActionSplit(
+            retrieval_queries=[effective_query or query],
+            action_part=action,
+            answer_instruction="Using only the retrieved context, answer the request.",
+            entities=[],
+            key_words=[],
+            subject_query=effective_query or query,
+        )
+        success, message, chunks = self._call(
+            session, _RagStub(effective_query, "rewritten", "Please clarify.")
+        )
+
+        assert success and message is not None
+        assert "".join(chunks) == message
+        if changed:
+            assert f'Original query: "{query}"' in chunks[0]
+            assert f'Rewritten query: "{effective_query or query}"' in chunks[0]
+            assert f'Action: "{action or "(none)"}"' in chunks[0]
+            assert len(chunks) == 2
+        else:
+            assert "Original query:" not in message
+            assert "Rewritten query:" not in message
+            assert "Action:" not in message
+            assert len(chunks) == 1
+
+    def test_new_topic_keeps_changed_query_details_without_command_prefix(self):
+        session = _StubSession("new: Was essen Igel?")
+        session.user_query_input = session.query
+
+        success, message, chunks = self._call(
+            session, _RagStub("What do hedgehogs eat?", "translated", "Please clarify.")
+        )
+
+        assert success and message is not None
+        assert 'Original query: "Was essen Igel?"' in message
+        assert 'Translated query: "What do hedgehogs eat?"' in message
+        assert "new:" not in message
+        assert "".join(chunks) == message
+
+    def test_notice_includes_all_distinct_normalized_and_dispatched_query_forms(self):
+        session = _StubSession("Fressen sie Fleisch?")
+        session.orig_translated_query_en = "Do they eat meat?"
+        session.rewritten_query = "Fressen Katzen und Igel Fleisch?"
+        session.final_retrieval_query = "Do cats and hedgehogs eat meat?"
+        session.retrieval_queries_used = [
+            session.final_retrieval_query,
+            "cats hedgehogs meat carnivore diet",
+            "Katzen Igel Fleisch Nahrung",
+            "cats hedgehogs meat carnivore diet",
+        ]
+        session.keyword_action_split = KeywordActionSplit(
+            retrieval_queries=[session.final_retrieval_query],
+            subject_query=session.final_retrieval_query,
+            action_part="Create a table.",
+            answer_instruction="Using only the retrieved context, create a table.",
+            entities=[],
+            key_words=[],
+        )
+
+        success, message, chunks = self._call(
+            session,
+            _RagStub(
+                session.final_retrieval_query, "translated+rewritten", "Please clarify."
+            ),
+        )
+
+        assert success and message is not None
+        assert 'Original query: "Fressen sie Fleisch?"' in message
+        assert 'Translated query: "Do they eat meat?"' in message
+        assert f'Rewritten query: "{session.rewritten_query}"' in message
+        assert f'Retrieval query: "{session.final_retrieval_query}"' in message
+        assert "Expanded / alternate retrieval queries (executed):" in message
+        assert message.count("cats hedgehogs meat carnivore diet") == 1
+        assert message.count("Katzen Igel Fleisch Nahrung") == 1
+        assert 'Action: "Create a table."' in message
+        notice_body = chunks[0].split("\n\n---", 1)[0]
+        assert "\n\n" in notice_body
+        assert f'{Symbols.sym_icon("RETRIEVAL")}*Expanded / alternate' in notice_body
+        assert f'{Symbols.sym_icon("ACTION")}*Action:' in notice_body
+        assert "\033" not in chunks[0]
+        assert "".join(chunks) == message
+        assert "Expanded / alternate retrieval queries (executed):" in chunks[0]
+
+    @pytest.mark.parametrize("expanded", [False, True])
+    def test_expansion_without_a_rewrite_shows_only_distinct_query_forms(
+        self, expanded
+    ):
+        query = "Do cats eat meat?"
+        session = _StubSession(query)
+        session.retrieval_queries_used = [
+            query,
+            "cats meat carnivore diet" if expanded else query,
+        ]
+
+        success, message, chunks = self._call(
+            session, _RagStub(None, None, "Please clarify.")
+        )
+
+        assert success and message is not None
+        assert (
+            "Expanded / alternate retrieval queries (executed):" in message
+        ) is expanded
+        if expanded:
+            assert f'Original query: "{query}"' in message
+            assert f'Rewritten query: "{query}"' in message
+            assert '\u2022 "cats meat carnivore diet"' in message
+        else:
+            assert "Original query:" not in message
+            assert "Rewritten query:" not in message
+        assert "".join(chunks) == message
+
     # -------------------------------------------------------------------
     # Return value: notice is part of msg regardless of API vs CLI
     # -------------------------------------------------------------------
@@ -386,8 +591,6 @@ def test_cli_repeats_original_query_before_no_results_answer_at_debug_zero(
     capsys: pytest.CaptureFixture[str],
     clarification: str | None,
 ):
-    from Gui.Colors import RESET, YELLOW
-
     class RewritingRag(_RagStub):
         def retrieve(self, session: _StubSession) -> tuple[str, int]:
             session.query = "rewritten query"
@@ -401,9 +604,9 @@ def test_cli_repeats_original_query_before_no_results_answer_at_debug_zero(
         success, answer = chatter.run(session)
         output = capsys.readouterr().out
         assert success and answer
-        assert output.startswith(f"{YELLOW}Original query: {query}{RESET}\n")
-        assert "rewritten query" not in output.splitlines()[0]
-        assert "💬" in output.splitlines()[1]
+        assert output.count(f'Original query: "{query}"') == 1
+        assert "Rewritten query:" in output
+        assert "💬" in output.splitlines()[0]
 
 
 @pytest.mark.parametrize("service", [False, True])
@@ -423,3 +626,54 @@ def test_service_answer_does_not_repeat_cli_query(
     assert "Original query:" not in capsys.readouterr().out
     if callback:
         assert chunks == [answer]
+
+
+@pytest.mark.parametrize("operation", ["", '\n```mermaid\nA["Subject"]\n```\n'])
+def test_unchanged_query_does_not_repeat_rendered_user_query(operation: str):
+    from markdown_it import MarkdownIt
+
+    from Chat.Chatter import Chatter
+
+    query = "How heavy are camels?"
+    rendered_query = query + operation
+    notice = Chatter._build_query_notice(
+        object.__new__(Chatter),
+        _StubSession(query),
+        query,
+        rendered_query=rendered_query,
+    )
+
+    assert "Rendered user query:" not in notice
+    assert "Original query:" in notice
+    assert "Rewritten query:" in notice
+    fences = [token for token in MarkdownIt().parse(notice) if token.type == "fence"]
+    assert not fences
+
+
+def test_query_details_omit_missing_fields_and_escape_markdown():
+    from markdown_it import MarkdownIt
+    from Chat.Chatter import Chatter
+
+    session = Session()
+    session.keyword_action_split = KeywordActionSplit(
+        retrieval_queries=["hedgehogs"],
+        subject_query="hedgehogs",
+        action_part=None,
+        answer_instruction="Using only the retrieved context,\nshow *facts* about <animals>.",
+        entities=[],
+        key_words=[],
+    )
+    notice = Chatter._build_query_notice(
+        object.__new__(Chatter),
+        session,
+        "hedgehogs",
+        rendered_query="full prompt\n\nAdd evidence phrases.",
+    )
+
+    assert "Requested operation to execute" not in notice
+    assert "Resolved information subject:" not in notice
+    assert "Rendered user query:" not in notice
+    assert "Add evidence phrases." not in notice
+    html = MarkdownIt().render(notice)
+    assert "show *facts* about &lt;animals&gt;." in html
+    assert "<em>facts</em>" not in html

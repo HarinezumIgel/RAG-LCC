@@ -23,6 +23,15 @@ def grounder():
     Grounder._reset()
 
 
+@pytest.fixture
+def configured_related_languages(monkeypatch):
+    languages = {"en", "de", "es", "fr", "it", "nl"}
+    monkeypatch.setattr(
+        "Grounding.Grounder.get_active_argos_pairs",
+        lambda _cfg: [("en", language) for language in languages if language != "en"],
+    )
+
+
 SOURCE = "Storage for program variables is reserved by memory allocation."
 ANSWER = "Memory allocation reserves storage for program variables."
 STATEMENTS = [SummaryStatement(ANSWER, (7,))]
@@ -471,6 +480,738 @@ def test_actual_pdf_marks_relaxed_source_and_reports_pages(
     assert reader.metadata["/RAGHighlightPages"] == "1"
 
 
+def test_grounded_picture_ocr_marks_the_whole_image(grounder, source_pdf):
+    from pypdf import PdfReader
+    from pypdf.generic import ArrayObject
+
+    evidence = SOURCE
+    bbox = (20.0, 30.0, 120.0, 100.0)
+    doc = Document(
+        page_content=evidence,
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "ImageX0": bbox[0],
+            "ImageTop": bbox[1],
+            "ImageX1": bbox[2],
+            "ImageBottom": bbox[3],
+        },
+    )
+    session = SimpleNamespace(
+        last_answer_content=evidence,
+        chunk_texts_for_grounding=[evidence],
+        grounding_proxy_text="",
+    )
+
+    duplicate_doc = Document(page_content=evidence, metadata=dict(doc.metadata))
+    snippets = grounder.build_grounded_snippets(session, [doc, duplicate_doc], "orange")
+    assert len(snippets[str(source_pdf)]) == 1
+    image_snippet = snippets[str(source_pdf)][0]
+    assert image_snippet.image_bbox == bbox
+
+    output = PdfVisualMarker().mark_to_bytes(source_pdf, [image_snippet])
+    reader = PdfReader(io.BytesIO(output))
+    annotations = reader.pages[0]["/Annots"]
+    assert isinstance(annotations, ArrayObject)
+    image_annotations = [
+        ref.get_object()
+        for ref in annotations
+        if ref.get_object()["/Subtype"] == "/Square"
+    ]
+    assert len(image_annotations) == 1
+    page_height = float(reader.pages[0].mediabox.height)
+    assert tuple(float(value) for value in image_annotations[0]["/Rect"]) == (
+        bbox[0],
+        page_height - bbox[3],
+        bbox[2],
+        page_height - bbox[1],
+    )
+    assert reader.metadata and reader.metadata["/RAGImageHighlightCount"] == "1"
+
+
+@pytest.mark.parametrize(
+    "diet",
+    [
+        "They are nocturnal, feeding on insects, eggs, and fruit, and have a high metabolic rate.",
+        "They are nocturnal, feeding on insects, fruits, and occasionally eggs, and have a high metabolic rate.",
+    ],
+)
+def test_summary_marks_partially_related_image_without_verifying_claim(
+    grounder, source_pdf, diet
+):
+    from types import MethodType
+
+    from Chat.RAGChatImpl import RAGChatImpl
+    from Globals.Session import Session
+    from pypdf import PdfReader
+
+    ocr = (
+        "Hedgehogs are mammals. Their diet includes beetles and caterpillars. "
+        "They may also eat eggs and fruit."
+    )
+    summary = f"{ANSWER} {diet}"
+    docs = [
+        Document(
+            page_content=SOURCE,
+            metadata={
+                "FilePath": str(source_pdf),
+                "PageNumber": 1,
+            },
+        ),
+        Document(
+            page_content=ocr,
+            metadata={
+                "FilePath": str(source_pdf),
+                "PageNumber": 1,
+                "ImageOCR": True,
+                "ImageX0": 20.0,
+                "ImageTop": 30.0,
+                "ImageX1": 120.0,
+                "ImageBottom": 100.0,
+            },
+        ),
+    ]
+    session = Session()
+    session.summary_grounding = True
+    session.last_answer_content = summary
+    session.grounding_proxy_text = ""
+    session.grounding_language = "en"
+    session.retrieval_language = "en"
+    session.chunk_texts_for_grounding = [doc.page_content for doc in docs]
+    session.summary_statements = []
+    session.debug_level = 0
+    session.debug_mode = "none"
+    support = grounder.summary_support(
+        summary, [doc.page_content for doc in docs], [1, 2]
+    )
+    assert not any(
+        position == 1 for matches in support.values() for position, _ in matches
+    )
+
+    stub = Mock(spec=RAGChatImpl)
+    stub.cfg = Config()
+    stub.pretty = Mock()
+    stub._group_chunks_by_file = MethodType(RAGChatImpl._group_chunks_by_file, stub)
+    stub._resolve_mark_colors = MethodType(RAGChatImpl._resolve_mark_colors, stub)
+    stub._produce_marked_bytes = MethodType(RAGChatImpl._produce_marked_bytes, stub)
+    stub._mark_pdfs_in_parallel.return_value = {}
+    RAGChatImpl._mark_sources(stub, session, docs, summary=True)
+
+    assert len(session.marked_documents) == 1
+    reader = PdfReader(io.BytesIO(session.marked_documents[0][1]))
+    squares = [
+        ref.get_object()
+        for ref in reader.pages[0].get("/Annots", [])
+        if ref.get_object().get("/Subtype") == "/Square"
+    ]
+    assert len(squares) == 1
+    assert tuple(float(value) for value in squares[0]["/C"]) == (1.0, 1.0, 0.0)
+    assert reader.metadata and reader.metadata["/RAGImageHighlightCount"] == "1"
+    assert any(
+        "not verified summary claims" in str(call)
+        for call in stub.pretty.write.call_args_list
+    )
+
+
+@pytest.mark.parametrize(
+    "answer,ocr",
+    [
+        ("They eat eggs and fruit.", "They eat worms and snails."),
+        ("They do not eat eggs and fruit.", "They may eat eggs and fruit."),
+        ("They eat eggs and fruit.", "They never eat eggs and fruit."),
+        ("They eat fruit. They also eat eggs.", "They eat eggs and fruit."),
+        ("They eat fruit or eggs.", "They eat eggs and fruit."),
+        (
+            "Fruit and plants are common, and the animals sometimes lay eggs.",
+            "They eat eggs and fruit.",
+        ),
+    ],
+)
+def test_summary_related_image_requires_nearby_non_negated_terms(
+    grounder, source_pdf, answer, ocr
+):
+    doc = Document(
+        page_content=ocr,
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "ImageX0": 20.0,
+            "ImageTop": 30.0,
+            "ImageX1": 120.0,
+            "ImageBottom": 100.0,
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content=answer,
+        grounding_proxy_text="",
+        grounding_language="en",
+        retrieval_language="en",
+    )
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+
+
+@pytest.mark.parametrize(
+    "language,positive,negative",
+    [
+        ("de", "Sie essen Eier und Früchte.", "Sie essen Eier und Früchte nicht."),
+        ("es", "Comen huevos y fruta.", "No comen huevos y fruta."),
+        (
+            "fr",
+            "Ils mangent des œufs et fruits.",
+            "Ils ne mangent pas des œufs et fruits.",
+        ),
+        ("it", "Mangiano uova e frutta.", "Non mangiano uova e frutta."),
+    ],
+)
+def test_related_image_checks_negation_in_answer_and_ocr_language(
+    grounder,
+    source_pdf,
+    monkeypatch,
+    configured_related_languages,
+    language,
+    positive,
+    negative,
+):
+    translations = {
+        "de": ("nein", "nicht", "nie", "ohne", "weder", "oder", "außer", "und"),
+        "es": ("no", "no", "nunca", "sin", "ninguno", "ni", "salvo", "y"),
+        "fr": ("aucun", "pas", "jamais", "sans", "ni", "ni", "sauf", "et"),
+        "it": ("no", "non", "mai", "senza", "né", "né", "eccetto", "e"),
+    }
+    terms = ("no", "not", "never", "without", "neither", "nor", "except", "and")
+    translate = Mock(
+        side_effect=lambda word, target, source: dict(zip(terms, translations[target]))[
+            word
+        ]
+    )
+    monkeypatch.setattr(
+        "Compliance.SharedHelpers.SharedHelpers",
+        Mock(return_value=SimpleNamespace(translate_query_text=translate)),
+    )
+    doc = Document(
+        page_content=positive,
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "Language": language,
+            "ImageX0": 20.0,
+            "ImageTop": 30.0,
+            "ImageX1": 120.0,
+            "ImageBottom": 100.0,
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content=positive,
+        grounding_proxy_text="",
+        grounding_language=language,
+    )
+    assert (
+        len(
+            grounder.build_related_summary_image_snippets(session, [doc], "yellow")[
+                str(source_pdf)
+            ]
+        )
+        == 1
+    )
+    session.last_answer_content = negative
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+    session.last_answer_content = positive
+    doc.page_content = negative
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+    assert translate.call_count == len(terms)
+
+
+@pytest.mark.parametrize("negation", ["außer", "ausser"])
+def test_related_image_german_sharp_s_negation(
+    grounder, source_pdf, monkeypatch, configured_related_languages, negation
+):
+    terms = ("no", "not", "never", "without", "neither", "nor", "except", "and")
+    german = ("nein", "nicht", "nie", "ohne", "weder", "oder", "außer", "und")
+    translate = Mock(
+        side_effect=lambda word, _target, _source: dict(zip(terms, german))[word]
+    )
+    monkeypatch.setattr(
+        "Compliance.SharedHelpers.SharedHelpers",
+        Mock(return_value=SimpleNamespace(translate_query_text=translate)),
+    )
+    doc = Document(
+        page_content="Sie essen Eier und Früchte.",
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "Language": "de",
+            "ImageX0": 20.0,
+            "ImageTop": 30.0,
+            "ImageX1": 120.0,
+            "ImageBottom": 100.0,
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content=f"Sie essen Eier und Früchte {negation} Samen.",
+        grounding_proxy_text="",
+        grounding_language="de",
+    )
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+
+
+def test_related_image_uses_proxy_language_not_response_language(grounder, source_pdf):
+    doc = Document(
+        page_content="They eat eggs and fruit.",
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "Language": "en",
+            "ImageX0": 20.0,
+            "ImageTop": 30.0,
+            "ImageX1": 120.0,
+            "ImageBottom": 100.0,
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content="Sie essen keine Eier und Früchte.",
+        preferred_response_language="de",
+        grounding_language="en",
+        grounding_proxy_text="They do not eat eggs and fruit.",
+    )
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+    session.grounding_proxy_text = "They eat eggs and fruit."
+    assert (
+        len(
+            grounder.build_related_summary_image_snippets(session, [doc], "yellow")[
+                str(source_pdf)
+            ]
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "answer_language,source_language", [("nl", "en"), ("en", "nl"), ("en", "")]
+)
+def test_related_image_unknown_or_unsupported_language_warns(
+    grounder,
+    source_pdf,
+    monkeypatch,
+    configured_related_languages,
+    answer_language,
+    source_language,
+):
+    from Commons.Exceptions import QueryTranslationError
+
+    translator = Mock()
+    translator.translate_query_text.side_effect = QueryTranslationError(
+        "pair unavailable"
+    )
+    monkeypatch.setattr(
+        "Compliance.SharedHelpers.SharedHelpers", Mock(return_value=translator)
+    )
+    doc = Document(
+        page_content="They eat eggs and fruit.",
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "Language": source_language,
+            "ImageX0": 20.0,
+            "ImageTop": 30.0,
+            "ImageX1": 120.0,
+            "ImageBottom": 100.0,
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content=doc.page_content,
+        grounding_proxy_text="",
+        grounding_language=answer_language,
+    )
+    pretty = Mock()
+    monkeypatch.setattr(grounder, "pretty", pretty)
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+    assert any(
+        "unknown language" in str(call) or "translation en->nl failed" in str(call)
+        for call in pretty.write.call_args_list
+    )
+
+
+def test_related_image_invalid_translation_warns_and_is_not_cached(
+    grounder, source_pdf, monkeypatch, configured_related_languages
+):
+    def translate(word, _target, _source):
+        return "#" if word == "neither" else word
+
+    translator = Mock()
+    translator.translate_query_text.side_effect = translate
+    monkeypatch.setattr(
+        "Compliance.SharedHelpers.SharedHelpers", Mock(return_value=translator)
+    )
+    pretty = Mock()
+    monkeypatch.setattr(grounder, "pretty", pretty)
+    doc = Document(
+        page_content="Eier und Früchte.",
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "Language": "de",
+            "ImageX0": 20.0,
+            "ImageTop": 30.0,
+            "ImageX1": 120.0,
+            "ImageBottom": 100.0,
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content=doc.page_content,
+        grounding_proxy_text="",
+        grounding_language="de",
+    )
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+    first_count = translator.translate_query_text.call_count
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+    assert translator.translate_query_text.call_count == first_count * 2
+    assert any("no usable words" in str(call) for call in pretty.write.call_args_list)
+
+
+@pytest.mark.parametrize(
+    "configured,warning",
+    [
+        (False, "not active or configured"),
+        (True, "pair unavailable"),
+    ],
+)
+def test_related_image_checks_language_configuration_and_installation(
+    grounder, source_pdf, monkeypatch, configured, warning
+):
+    from Commons.Exceptions import QueryTranslationError
+
+    monkeypatch.setattr(
+        "Grounding.Grounder.get_active_argos_pairs",
+        lambda _cfg: [("en", "de")] if configured else [],
+    )
+    translator = Mock()
+    translator.translate_query_text.side_effect = QueryTranslationError(
+        "pair unavailable"
+    )
+    monkeypatch.setattr(
+        "Compliance.SharedHelpers.SharedHelpers", Mock(return_value=translator)
+    )
+    pretty = Mock()
+    monkeypatch.setattr(grounder, "pretty", pretty)
+    doc = Document(
+        page_content="Eier und Früchte.",
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "Language": "de",
+            "ImageX0": 20.0,
+            "ImageTop": 30.0,
+            "ImageX1": 120.0,
+            "ImageBottom": 100.0,
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content=doc.page_content,
+        grounding_proxy_text="",
+        grounding_language="de",
+    )
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+    if configured:
+        translator.translate_query_text.assert_called_once()
+    else:
+        translator.translate_query_text.assert_not_called()
+    assert any(warning in str(call) for call in pretty.write.call_args_list)
+
+
+def test_summary_related_image_reports_missing_coordinates(
+    grounder, source_pdf, monkeypatch
+):
+    doc = Document(
+        page_content="They eat eggs and fruit.",
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content="They eat eggs and fruit.",
+        grounding_proxy_text="",
+        grounding_language="en",
+        retrieval_language="en",
+    )
+    pretty = Mock()
+    monkeypatch.setattr(grounder, "pretty", pretty)
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+    assert any("invalid location" in str(call) for call in pretty.write.call_args_list)
+
+
+def test_summary_related_image_deduplicates_and_is_summary_only(grounder, source_pdf):
+    doc = Document(
+        page_content="They eat eggs and fruit.",
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "ImageX0": 20.0,
+            "ImageTop": 30.0,
+            "ImageX1": 120.0,
+            "ImageBottom": 100.0,
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content="They eat eggs and fruit.",
+        grounding_proxy_text="",
+        grounding_language="en",
+        retrieval_language="en",
+    )
+    related = grounder.build_related_summary_image_snippets(
+        session, [doc, doc], "yellow"
+    )
+    assert len(related[str(source_pdf)]) == 1
+    session.summary_grounding = False
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+
+
+@pytest.mark.parametrize(
+    "bbox",
+    [
+        (float("nan"), 30, 120, 100),
+        (120, 30, 20, 100),
+        (20, -1, 120, 100),
+    ],
+)
+def test_related_image_invalid_bounds_are_reported(
+    grounder, source_pdf, bbox, monkeypatch
+):
+    doc = Document(
+        page_content="They eat eggs and fruit.",
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "ImageX0": bbox[0],
+            "ImageTop": bbox[1],
+            "ImageX1": bbox[2],
+            "ImageBottom": bbox[3],
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content="They eat eggs and fruit.",
+        grounding_proxy_text="",
+        grounding_language="en",
+        retrieval_language="en",
+    )
+    pretty = Mock()
+    monkeypatch.setattr(grounder, "pretty", pretty)
+    assert grounder.build_related_summary_image_snippets(session, [doc], "yellow") == {}
+    assert any(
+        "invalid image bounds" in str(call) for call in pretty.write.call_args_list
+    )
+
+
+def test_related_image_outside_page_does_not_produce_annotation(grounder, source_pdf):
+    from pypdf import PdfReader
+
+    doc = Document(
+        page_content="They eat eggs and fruit.",
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "ImageX0": 20,
+            "ImageTop": 30,
+            "ImageX1": 9999,
+            "ImageBottom": 100,
+        },
+    )
+    session = SimpleNamespace(
+        summary_grounding=True,
+        last_answer_content="They eat eggs and fruit.",
+        grounding_proxy_text="",
+        grounding_language="en",
+        retrieval_language="en",
+    )
+    snippets = grounder.build_related_summary_image_snippets(session, [doc], "yellow")
+    reader = PdfReader(
+        io.BytesIO(
+            PdfVisualMarker().mark_to_bytes(source_pdf, snippets[str(source_pdf)])
+        )
+    )
+    assert reader.metadata and reader.metadata["/RAGImageHighlightCount"] == "0"
+
+
+def test_verified_image_mark_takes_precedence_over_related_mark(
+    grounder, source_pdf, monkeypatch
+):
+    from Chat.RAGChatImpl import RAGChatImpl
+    from Globals.Session import Session
+
+    bbox = (20.0, 30.0, 120.0, 100.0)
+    doc = Document(
+        page_content="They eat eggs and fruit.",
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "ImageX0": bbox[0],
+            "ImageTop": bbox[1],
+            "ImageX1": bbox[2],
+            "ImageBottom": bbox[3],
+        },
+    )
+    session = Session()
+    session.summary_grounding = True
+    session.last_answer_content = doc.page_content
+    session.grounding_language = "en"
+    session.retrieval_language = "en"
+    verified = ChunkSnippet(
+        text=doc.page_content, page_number=1, image_bbox=bbox, color="orange"
+    )
+    monkeypatch.setattr(
+        grounder, "build_grounded_snippets", lambda *args: {str(source_pdf): [verified]}
+    )
+    stub = Mock(spec=RAGChatImpl)
+    stub.cfg = Config()
+    stub.pretty = Mock()
+    stub._group_chunks_by_file.return_value = {str(source_pdf): [doc]}
+    stub._resolve_mark_colors.return_value = ("yellow", "orange")
+    stub._produce_marked_bytes.return_value = []
+    RAGChatImpl._mark_sources(stub, session, [doc], summary=True)
+    assert stub._produce_marked_bytes.call_args.args[1] == {str(source_pdf): [verified]}
+    assert not any(
+        "not verified summary claims" in str(call)
+        for call in stub.pretty.write.call_args_list
+    )
+
+
+def test_grounded_markdown_picture_carries_asset_path_and_reference_line(
+    grounder, source_pdf
+):
+    markdown_path = source_pdf.with_suffix(".md")
+    image_path = source_pdf.with_suffix(".png")
+    markdown_path.write_text("![diagram](source.png)\n", encoding="utf-8")
+    doc = Document(
+        page_content=SOURCE,
+        metadata={
+            "FilePath": str(markdown_path),
+            "ImageOCR": True,
+            "ImageFilePath": str(image_path),
+            "ImageLine": 4,
+            "HeadingPath": "Specifications",
+        },
+    )
+    session = SimpleNamespace(
+        last_answer_content=SOURCE,
+        chunk_texts_for_grounding=[SOURCE],
+        grounding_proxy_text="",
+    )
+
+    snippets = grounder.build_grounded_snippets(session, [doc], "orange")
+
+    assert len(snippets[str(markdown_path)]) == 1
+    snippet = snippets[str(markdown_path)][0]
+    assert snippet.image_asset_path == str(image_path)
+    assert snippet.image_line == 4
+
+
+def test_picture_marker_requires_a_valid_physical_page(source_pdf):
+    from pypdf import PdfReader
+
+    output = PdfVisualMarker().mark_to_bytes(
+        source_pdf,
+        [
+            ChunkSnippet(
+                text=SOURCE,
+                image_bbox=(20.0, 30.0, 120.0, 100.0),
+            )
+        ],
+    )
+    metadata = PdfReader(io.BytesIO(output)).metadata
+    assert metadata and metadata["/RAGImageHighlightCount"] == "0"
+
+
+def test_unsupported_answer_does_not_mark_picture_ocr(grounder, source_pdf):
+    evidence = SOURCE
+    doc = Document(
+        page_content=evidence,
+        metadata={
+            "FilePath": str(source_pdf),
+            "PageNumber": 1,
+            "ImageOCR": True,
+            "ImageX0": 20.0,
+            "ImageTop": 30.0,
+            "ImageX1": 120.0,
+            "ImageBottom": 100.0,
+        },
+    )
+    session = SimpleNamespace(
+        last_answer_content="Unrelated unsupported statement.",
+        chunk_texts_for_grounding=[evidence],
+        grounding_proxy_text="",
+    )
+
+    assert grounder.build_grounded_snippets(session, [doc], "orange") == {}
+
+
+def test_worker_preserves_picture_bbox_annotation(source_pdf):
+    from pypdf import PdfReader
+    from pypdf.generic import ArrayObject
+    from VisualMarkers.MarkWorker import mark_in_subprocess
+
+    bbox = (20.0, 30.0, 120.0, 100.0)
+    output = mark_in_subprocess(
+        str(source_pdf),
+        [ChunkSnippet(text=SOURCE, page_number=1, color="orange", image_bbox=bbox)],
+        "yellow",
+        30,
+    )
+    reader = PdfReader(io.BytesIO(output))
+    annotations = reader.pages[0]["/Annots"]
+    assert isinstance(annotations, ArrayObject)
+    image_annotations = [
+        ref.get_object()
+        for ref in annotations
+        if ref.get_object()["/Subtype"] == "/Square"
+    ]
+    assert len(image_annotations) == 1
+
+
+def test_picture_annotation_renders_as_visible_outline(source_pdf):
+    pdfium = pytest.importorskip("pypdfium2")
+    from PIL import ImageChops
+
+    output = PdfVisualMarker().mark_to_bytes(
+        source_pdf,
+        [
+            ChunkSnippet(
+                text=SOURCE,
+                page_number=1,
+                color="orange",
+                image_bbox=(20.0, 30.0, 120.0, 100.0),
+            )
+        ],
+    )
+    with pdfium.PdfDocument(output) as document:
+        page = document[0]
+        marked = page.render(draw_annots=True).to_pil()
+        plain = page.render(draw_annots=False).to_pil()
+        assert ImageChops.difference(marked, plain).getbbox() is not None
+
+
 def test_actual_pdf_highlights_render(source_pdf):
     pdfium = pytest.importorskip("pypdfium2")
     from PIL import ImageChops
@@ -569,7 +1310,7 @@ def test_summary_without_verified_passages_warns(grounder, source_pdf, monkeypat
     session.debug_mode = "none"
     RAGChatImpl._mark_sources(stub, session, [], summary=True)
     assert any(
-        "No verified source passages for this summary; zero new highlights."
+        "No verified source passages or related image OCR for this summary; zero new highlights."
         in str(call)
         for call in stub.pretty.write.call_args_list
     )

@@ -104,7 +104,7 @@ class QualityDimensionEvaluator:
                 response = llm_caller.call_llm(
                     model=model,
                     prompt=prompt_template.format(answer=answer_text),
-                    ollama_options={
+                    options={
                         "temperature": float(
                             self.cfg.get("_QUALITY_CONFIDENCE.judge_temperature", 0.0)
                         ),

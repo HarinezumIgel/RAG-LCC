@@ -31,6 +31,9 @@ class ChunkSnippet:
     text: str
     page_number: int | None = None
     color: str | None = None
+    image_bbox: tuple[float, float, float, float] | None = None
+    image_asset_path: str | None = None
+    image_line: int | None = None
 
 
 class VisualMarker:

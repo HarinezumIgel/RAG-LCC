@@ -7,6 +7,9 @@ from InquirerPy.validator import ValidationError  # type: ignore[attr-defined]
 
 from AI.TokenBudget import TokenBudget
 from Chat.ContextSummarizer import ContextSummarizer
+from Chat.Query.QueryRewriteMode import (resolve_rewrite_mode,
+                                         validate_rewrite_mode)
+from Chat.Query.ReferentResolver import ReferentResolver
 from Chat.QueryPartsProtocol import QueryPartsContext
 from Config.Config import Config
 from Globals.Session import Session
@@ -53,7 +56,10 @@ class SessionSettingsApplier:
         self.cfg.set("DEBUG_LEVEL", combined, force=True)
         FileUtils.configure_network_debug(
             self.cfg.get_bool("URL_DEBUG")
-            or DebugHelper.check_session(self.session, 55)
+            or DebugHelper.check_session(self.session, 5500)
+        )
+        FileUtils.configure_markdown_debug(
+            DebugHelper.check_session(self.session, 15000)
         )
 
     def _set(self: QueryPartsContext, tok: str, p: str):
@@ -89,6 +95,25 @@ class SessionSettingsApplier:
             self._print_metadata_filters()
             return
 
+        if tok == "enable_query_rewrite":
+            raw = p.strip().lower()
+            if raw in ("true", "false", "1", "0", "yes", "no", "y", "n"):
+                self.session.query_rewrite_mode = None
+                self.session.enable_query_rewrite = self.to_bool(raw)
+                if (
+                    self.session.enable_query_rewrite
+                    and resolve_rewrite_mode(self.cfg, self.session) == "off"
+                ):
+                    self.session.query_rewrite_mode = "salient_fallback"
+            else:
+                try:
+                    mode = validate_rewrite_mode(raw)
+                except ValueError as exc:
+                    print(f"⚠ {exc}")
+                    return
+                self.session.query_rewrite_mode = mode
+                self.session.enable_query_rewrite = mode != "off"
+            return
         if tok.startswith("enable_"):
             if not hasattr(self.session, tok):
                 print(f"⚠ Invalid command: {tok}")
@@ -179,6 +204,8 @@ class SessionSettingsApplier:
                     "summary_length",
                     "summary_temperature",
                     "chunk_overlap",
+                    "referent_confidence_threshold",
+                    "referent_ambiguity_margin",
                 ):
                     print(f"\u26a0 {exc}")
                     return
@@ -188,8 +215,14 @@ class SessionSettingsApplier:
 
     def _clear(self: QueryPartsContext, tok: str):
         s = self.session
-        if tok in ("summary_length", "summary_temperature", "chunk_overlap"):
-            setattr(s, tok, None)
+        if tok in (
+            "summary_length",
+            "summary_temperature",
+            "chunk_overlap",
+            "referent_confidence_threshold",
+            "referent_ambiguity_margin",
+        ):
+            setattr(s, self._get_attr_name(tok) or tok, None)
             print(f"[{tok}] override cleared (configuration default will be used)")
         elif tok in ("file", "path"):
             s.file_name, s.file_path = None, None
@@ -226,6 +259,12 @@ class SessionSettingsApplier:
         ):
             setattr(s, self._get_attr_name(tok) or tok, None)
             print(f"[{tok}] cleared (flow baseline will be used)")
+        elif tok == "enable_query_rewrite":
+            s.query_rewrite_mode = None
+            s.enable_query_rewrite = None
+            print(
+                "[query_rewrite] override cleared (flow and configuration defaults will be used)"
+            )
         elif tok.startswith("enable_") and hasattr(s, tok):
             setattr(s, tok, None)
             if tok == "enable_rerank":
@@ -318,6 +357,8 @@ class SessionSettingsApplier:
         """Persist orchestration-flow switch defaults on the session object."""
         for flow_switch, session_attr in self._FLOW_SWITCH_TO_SESSION_ATTR.items():
             setattr(session, session_attr, bool(profile_raw.get(flow_switch, True)))
+        if session.query_rewrite_mode is not None:
+            session.enable_query_rewrite = session.query_rewrite_mode != "off"
 
         allowed_modes = {
             str(item).strip().upper()
@@ -385,7 +426,6 @@ class SessionSettingsApplier:
         turn = self.cfg.get_int(f"_STRATEGIES.{key}.turns")
         bs = self.cfg.get_int(f"_STRATEGIES.{key}.prune_batch")
         mht = self.cfg.get_int(f"_STRATEGIES.{key}.max_history_turns")
-        tsm = self.cfg.get_str(f"_STRATEGIES.{key}.TOPIC_SUMMARY_MODE") or "last"
 
         s.final_chunks_to_llm = chunks_win
         s.retriever_k = chroma_kval
@@ -407,7 +447,6 @@ class SessionSettingsApplier:
         s.turns = turn
         s.prune_batch = bs
         s.max_history_turns = mht
-        s.topic_summary_mode = tsm
 
         # Always use debug_level from Config_Global.py (respects CLI override if present)
         _debug_str = self.cfg.get_str("DEBUG_LEVEL", "none")
@@ -455,6 +494,17 @@ class SessionSettingsApplier:
         """
         spec = self.COMMAND_SPECS.get(tok, {})
         expected_type = spec.get("type", "str")
+        if tok in ("referent_confidence_threshold", "referent_ambiguity_margin"):
+            try:
+                value = ReferentResolver.validate_setting(
+                    tok.removeprefix("referent_"), raw
+                )
+            except ValueError as exc:
+                if from_interactive:
+                    raise ValidationError(message=str(exc)) from exc
+                raise
+            setattr(self.session, tok, value)
+            return
         if tok in ("summary_length", "summary_temperature", "chunk_overlap"):
             try:
                 value = ContextSummarizer.validate_setting(tok, raw)

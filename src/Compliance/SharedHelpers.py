@@ -125,7 +125,7 @@ class SharedHelpers(SingletonMixin):
         self._emit_startup_inventory: bool = emit_startup_inventory
         self._emit_startup_warnings: bool = emit_startup_warnings
 
-        if self._emit_startup_inventory and DebugHelper.check(self.cfg, 10):
+        if self._emit_startup_inventory and DebugHelper.check(self.cfg, 1000):
             self._log_installed_argos_languages(langs)
             self._log_installed_spacy_packages()
             self.pretty.write("N", "", "")
@@ -673,7 +673,7 @@ class SharedHelpers(SingletonMixin):
                 source_lang="en",
                 warn_on_fallback=False,
             )
-            if DebugHelper.check(self.cfg, 40):
+            if DebugHelper.check(self.cfg, 4000):
                 self.pretty.write(
                     "D",
                     f"Cache build {algo} Translated",

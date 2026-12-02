@@ -20,6 +20,8 @@ from Gui.PrettyWriter import PrettyWriter
 from Helpers.DebugHelper import DebugHelper
 from Helpers.Helpers import Helpers
 
+_PROGRESS_FORMAT = "{desc}: {n_fmt}/{total_fmt} {unit} [{elapsed}, {rate_fmt}]"
+
 
 class ContextSummarizer:
     LENGTH_INSTRUCTIONS = {
@@ -168,27 +170,44 @@ class ContextSummarizer:
         )
 
     def _batches(
-        self, parts: Sequence[SummaryStatement], instruction: str, overlap: int
+        self,
+        parts: Sequence[SummaryStatement],
+        instruction: str,
+        overlap: int,
+        *,
+        description: str,
     ) -> list[list[SummaryStatement]]:
         batches: list[list[SummaryStatement]] = []
         start = 0
         previous: list[SummaryStatement] = []
-        while start < len(parts):
-            carry = previous[-overlap:] if overlap else []
-            # Keep as many complete previous chunks as fit, but always make
-            # room for at least one new chunk so even large overlaps progress.
-            while carry and not self._fits([*carry, parts[start]], instruction):
-                carry = carry[1:]
-            batch = list(carry)
-            end = start
-            while end < len(parts) and self._fits([*batch, parts[end]], instruction):
-                batch.append(parts[end])
-                end += 1
-            if end == start:
-                raise ValueError("Summarize: a chunk exceeds the usable model context.")
-            batches.append(batch)
-            previous = batch
-            start = end
+        with tqdm(
+            total=len(parts),
+            desc=PrettyWriter.progress_description(description),
+            unit="part",
+            dynamic_ncols=True,
+            bar_format=_PROGRESS_FORMAT,
+        ) as progress:
+            while start < len(parts):
+                carry = previous[-overlap:] if overlap else []
+                # Keep as many complete previous chunks as fit, but always make
+                # room for at least one new chunk so even large overlaps progress.
+                while carry and not self._fits([*carry, parts[start]], instruction):
+                    carry = carry[1:]
+                batch = list(carry)
+                end = start
+                while end < len(parts) and self._fits(
+                    [*batch, parts[end]], instruction
+                ):
+                    batch.append(parts[end])
+                    end += 1
+                if end == start:
+                    raise ValueError(
+                        "Summarize: a chunk exceeds the usable model context."
+                    )
+                batches.append(batch)
+                previous = batch
+                progress.update(end - start)
+                start = end
         return batches
 
     def _call_summary(
@@ -222,9 +241,9 @@ class ContextSummarizer:
             "num_predict": output_tokens,
         }
         endpoint = self.helpers.get_active_endpoint_args("_ACTIVE_LLM")
-        if not endpoint.get("USE_GPU", True):
+        if not endpoint.get("OLLAMA_USES_GPU", True):
             options["num_gpu"] = 0
-        if self.debug_helper.on(30):
+        if self.debug_helper.on(3000):
             self.pretty.write(
                 "D",
                 "Summarize",
@@ -234,7 +253,7 @@ class ContextSummarizer:
         response = self.llm_caller.call_llm(
             model=self.model,
             prompt=prompt,
-            ollama_options=options,
+            options=options,
             answer_is_json=True,
             top_level_params=(
                 {"format": SUMMARY_SCHEMA}
@@ -263,7 +282,13 @@ class ContextSummarizer:
         try:
             statements = parse_summary(content)
         except ValueError as exc:
-            raise LLMResultError(f"Invalid structured document summary: {exc}") from exc
+            raise LLMResultError(
+                f"Invalid structured document summary: {exc}. "
+                "The model may have returned incomplete or invalid structured output, "
+                "possibly due to the output token limit. Try summary_length=short; "
+                "if the problem persists, check the backend response's finish_reason "
+                "and JSON schema."
+            ) from exc
         allowed: set[int] = set()
         for part in parts:
             for number in part.context_chunk_ids:
@@ -413,29 +438,52 @@ class ContextSummarizer:
                 "Summarize: the model context cannot fit the summary prompt and content."
             )
         parts: list[SummaryStatement] = []
-        for chunk_id, document in enumerate(documents, 1):
-            document.metadata["SummaryChunkId"] = chunk_id
-            if document.page_content.strip():
-                parts.extend(
-                    self._split_statement(
-                        SummaryStatement(document.page_content, (chunk_id,)),
-                        self.summary_prompt_template,
+        with tqdm(
+            total=len(documents),
+            desc=PrettyWriter.progress_description("Preparing summary chunks"),
+            unit="chunk",
+            dynamic_ncols=True,
+            bar_format=_PROGRESS_FORMAT,
+        ) as progress:
+            for chunk_id, document in enumerate(documents, 1):
+                document.metadata["SummaryChunkId"] = chunk_id
+                if document.page_content.strip():
+                    parts.extend(
+                        self._split_statement(
+                            SummaryStatement(document.page_content, (chunk_id,)),
+                            self.summary_prompt_template,
+                        )
                     )
-                )
+                progress.update(1)
         if not parts:
             raise ValueError("Summarize: the selected document has no indexed text.")
 
-        batches = self._batches(parts, self.summary_prompt_template, self.chunk_overlap)
-        # Show first-call diagnostics before drawing the continuously updated bar.
+        batches = self._batches(
+            parts,
+            self.summary_prompt_template,
+            self.chunk_overlap,
+            description="Preparing summary batches",
+        )
+        print(
+            f"{PrettyWriter.progress_description('Summarize batches')}: "
+            f"0/{len(batches)} batch",
+            flush=True,
+        )
+        # Show first-call diagnostics before starting the updating counter.
         first_summary = self._call_summary(
             batches[0], self.summary_prompt_template, final=False
         )
         self.chunk_summaries.append(first_summary)
         self._write_debug_summary(
-            34, f"Batch summary 1/{len(batches)}", first_summary, session=session
+            3400, f"Batch summary 1/{len(batches)}", first_summary, session=session
         )
         with tqdm(
-            total=len(batches), initial=1, desc="Summarize batches", unit="batch"
+            total=len(batches),
+            initial=1,
+            desc=PrettyWriter.progress_description("Summarize batches"),
+            unit="batch",
+            dynamic_ncols=True,
+            bar_format=_PROGRESS_FORMAT,
         ) as progress:
             for batch_number, batch in enumerate(batches[1:], start=2):
                 batch_summary = self._call_summary(
@@ -443,7 +491,7 @@ class ContextSummarizer:
                 )
                 self.chunk_summaries.append(batch_summary)
                 self._write_debug_summary(
-                    34,
+                    3400,
                     f"Batch summary {batch_number}/{len(batches)}",
                     batch_summary,
                     session=session,
@@ -454,18 +502,35 @@ class ContextSummarizer:
         while not self._fits(results, self.final_prompt_template):
             pass_number = len(self.reduction_summaries) + 1
             reduction_parts: list[SummaryStatement] = []
-            for result in results:
-                reduction_parts.extend(
-                    self._split_statement(result, reduction_prompt_template)
-                )
+            with tqdm(
+                total=len(results),
+                desc=PrettyWriter.progress_description(
+                    f"Preparing reduction parts (pass {pass_number})"
+                ),
+                unit="part",
+                dynamic_ncols=True,
+                bar_format=_PROGRESS_FORMAT,
+            ) as progress:
+                for result in results:
+                    reduction_parts.extend(
+                        self._split_statement(result, reduction_prompt_template)
+                    )
+                    progress.update(1)
             reduction_batches = self._batches(
-                reduction_parts, reduction_prompt_template, 0
+                reduction_parts,
+                reduction_prompt_template,
+                0,
+                description=f"Preparing reduction batches (pass {pass_number})",
             )
             reduced: list[list[SummaryStatement]] = []
             with tqdm(
                 total=len(reduction_batches),
-                desc=f"Reduce summaries (pass {len(self.reduction_summaries) + 1})",
+                desc=PrettyWriter.progress_description(
+                    f"Reduce summaries (pass {pass_number})"
+                ),
                 unit="batch",
+                dynamic_ncols=True,
+                bar_format=_PROGRESS_FORMAT,
             ) as progress:
                 for batch_number, batch in enumerate(reduction_batches, start=1):
                     batch_summary = self._call_summary(
@@ -473,7 +538,7 @@ class ContextSummarizer:
                     )
                     reduced.append(batch_summary)
                     self._write_debug_summary(
-                        34,
+                        3400,
                         f"Aggregation pass {pass_number}, batch "
                         f"{batch_number}/{len(reduction_batches)}",
                         batch_summary,
@@ -489,7 +554,13 @@ class ContextSummarizer:
                 )
             self.reduction_summaries.append(reduced)
             results = flattened
-        with tqdm(total=1, desc="Final summary", unit="merge") as progress:
+        with tqdm(
+            total=1,
+            desc=PrettyWriter.progress_description("Final summary"),
+            unit="merge",
+            dynamic_ncols=True,
+            bar_format=_PROGRESS_FORMAT,
+        ) as progress:
             self.statements = self._call_summary(
                 results, self.final_prompt_template, final=True
             )
@@ -497,7 +568,7 @@ class ContextSummarizer:
             if session is not None:
                 session.summary_statements = list(self.statements)
             self._write_debug_summary(
-                32, "Final output", self.statements, session=session
+                3200, "Final output", self.statements, session=session
             )
             progress.update(1)
         if not any(item.context_chunk_ids for item in self.statements):

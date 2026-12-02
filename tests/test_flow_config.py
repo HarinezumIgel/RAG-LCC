@@ -102,6 +102,53 @@ class TestShippedCatalog:
 
 
 class TestValidation:
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_synonym_switch_resolves(self, enabled):
+        cfg = _shipped_cfg(
+            _ORCHESTRATION_FLOWS={
+                "CUSTOM": {"expand_indexed_queries_with_synonyms": enabled}
+            },
+            _DEFAULT_ORCHESTRATION_FLOW="CUSTOM",
+        )
+        raw = FlowConfig.flow_profile_raw(cfg, "CUSTOM")
+        assert raw["expand_indexed_queries_with_synonyms"] is enabled
+        profile = OrchestratorOverrides(
+            SimpleNamespace(cfg=cfg)
+        ).resolve_orchestration_flow_profile(
+            cast(Session, _session(orchestrator_flow="CUSTOM"))
+        )
+        assert profile.enable_indexed_query_wordnet_expansion is enabled
+
+    def test_synonym_switch_rejects_non_boolean(self):
+        cfg = _shipped_cfg(
+            _ORCHESTRATION_FLOWS={
+                "CUSTOM": {"expand_indexed_queries_with_synonyms": "false"}
+            }
+        )
+        with pytest.raises(ConfigurationError, match="must be True or False"):
+            FlowConfig.load_flow_map(cfg)
+
+    def test_old_wordnet_switch_is_rejected(self):
+        cfg = _shipped_cfg(
+            _ORCHESTRATION_FLOWS={
+                "CUSTOM": {
+                    "expand_indexed_queries_with_wordnet": False,
+                }
+            }
+        )
+        with pytest.raises(
+            ConfigurationError, match="expand_indexed_queries_with_wordnet.*unknown key"
+        ):
+            FlowConfig.load_flow_map(cfg)
+
+    @pytest.mark.parametrize("value", ["", "   ", None, True, 12])
+    def test_invalid_explanation_rejected(self, value):
+        with pytest.raises(ConfigurationError, match="explanation.*nonempty string"):
+            FlowConfig.validate_flow_profiles({"X": {"explanation": value}})
+
+    def test_explanation_is_optional_for_custom_flows(self):
+        FlowConfig.validate_flow_profiles({"X": {"run_vector": True}})
+
     def test_unknown_key_and_bad_values_are_reported_together(self):
         flows = {
             "X": {

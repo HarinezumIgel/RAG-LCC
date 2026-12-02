@@ -24,15 +24,32 @@ from AI.ModelsCache import ModelsCache
 # ---------------------------------------------------------------------------
 
 
+def test_models_cache_rejects_home_shorthand_before_initialization():
+    from Commons.Exceptions import ConfigurationError
+
+    class ConfigStub:
+        def get_str(self, key):
+            return "~/hf-cache"
+
+    cache = object.__new__(ModelsCache)
+    with pytest.raises(ConfigurationError, match="Home shorthand") as caught:
+        ModelsCache.__init__(cache, cfg=ConfigStub())
+    assert "_HF_HUB_CACHE" in str(caught.value)
+    assert "~/hf-cache" in str(caught.value)
+    assert "Config_Global.py" in str(caught.value)
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert not getattr(cache, "_initialized", False)
+
+
 @pytest.mark.parametrize(
     "debug,stage,expected",
     [
-        ("le 30", "Encode", True),
-        ("le 55", "Encode", True),
-        ("le 30", "Cross-encode", True),
-        ("le 20", "Cross-encode", False),
-        ("ge 20", "Cross-encode", True),
-        ("ge 55", "Cross-encode", False),
+        ("le 3000", "Encode", True),
+        ("le 5500", "Encode", True),
+        ("le 3000", "Cross-encode", True),
+        ("le 2000", "Cross-encode", False),
+        ("ge 2000", "Cross-encode", True),
+        ("ge 5500", "Cross-encode", False),
     ],
 )
 def test_vllm_embedding_traces_require_component_debug(debug, stage, expected):
@@ -42,12 +59,12 @@ def test_vllm_embedding_traces_require_component_debug(debug, stage, expected):
 
 
 def test_vllm_first_embedding_trace_per_model_at_level_30():
-    mc = _build_models_cache({"DEBUG_LEVEL": "le 30"})
+    mc = _build_models_cache({"DEBUG_LEVEL": "le 3000"})
     mc._log_vllm_call("Encode", "first", "model-a")
     mc._log_vllm_call("Encode", "repeat", "model-a")
     mc._log_vllm_call("Encode", "other model", "model-b")
     assert len(mc.pretty.messages) == 4
-    mc.cfg.set("DEBUG_LEVEL", "le 55")
+    mc.cfg.set("DEBUG_LEVEL", "le 5500")
     mc._log_vllm_call("Encode", "detail", "model-a")
     assert len(mc.pretty.messages) == 6
 
@@ -798,6 +815,25 @@ class TestLoadQuantizedModel:
 
 
 class TestGetCrossEncoder:
+    def test_downloader_path_error_is_not_replaced_by_cache_cleanup_hint(
+        self, monkeypatch
+    ):
+        from Commons.Exceptions import HFDownloaderError
+
+        mc = _build_models_cache()
+        original = HFDownloaderError(
+            "Invalid _HF_HUB_CACHE '~/cache'. Use an explicit path."
+        )
+
+        class BadHFDownloader:
+            def download(self, key):
+                raise original
+
+        monkeypatch.setattr(_mc_mod, "HFDownloader", BadHFDownloader)
+        with pytest.raises(HFDownloaderError) as caught:
+            mc.get_cross_encoder()
+        assert caught.value is original
+
     def test_returns_cross_encoder(self, monkeypatch, tmp_path):
         """Should load and return a CrossEncoder instance."""
         mc = _build_models_cache()

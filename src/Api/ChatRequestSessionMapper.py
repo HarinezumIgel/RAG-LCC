@@ -47,6 +47,39 @@ _ALLOWED_STRATEGIES: frozenset[str] = frozenset(
 )
 
 
+def _as_bool_or_none(value: Any) -> Optional[bool]:
+    """Normalize common OpenWebUI boolean representations."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "y", "on"):
+        return True
+    if text in ("0", "false", "no", "n", "off"):
+        return False
+    return None
+
+
+def _clamp_01(value: float) -> float:
+    """Clamp a request scalar to the shared 0..1 configuration range."""
+    return max(0.0, min(1.0, value))
+
+
+def _normalize_web_search_mode(raw_value: bool | str) -> str:
+    """Normalize legacy booleans and explicit web-search mode strings."""
+    if isinstance(raw_value, bool):
+        return "local_and_web" if raw_value else "local_only"
+    text = str(raw_value).strip().strip("\"'").lower()
+    if text in ("true", "1"):
+        return "local_and_web"
+    if text in ("false", "0"):
+        return "local_only"
+    return text
+
+
 def _buildQuery(messages: List[ChatMessage]) -> str:
     """
     Extract the user query from the messages array.
@@ -229,33 +262,6 @@ class RequestSessionMapper:
             setattr(session, name, value)
 
         request_notices: list[str] = []
-
-        def _as_bool_or_none(value: Any) -> Optional[bool]:
-            if value is None:
-                return None
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, (int, float)):
-                return bool(value)
-            text = str(value).strip().lower()
-            if text in ("1", "true", "yes", "y", "on"):
-                return True
-            if text in ("0", "false", "no", "n", "off"):
-                return False
-            return None
-
-        def _clamp_01(value: float) -> float:
-            return max(0.0, min(1.0, value))
-
-        def _normalize_web_search_mode(raw_value: bool | str) -> str:
-            if isinstance(raw_value, bool):
-                return "local_and_web" if raw_value else "local_only"
-            text = str(raw_value).strip().strip("\"'").lower()
-            if text in ("true", "1"):
-                return "local_and_web"
-            if text in ("false", "0"):
-                return "local_only"
-            return text
 
         def _apply_query_source(value: str | None, session_attr: str) -> None:
             if value is None or not value.strip():

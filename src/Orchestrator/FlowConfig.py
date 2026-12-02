@@ -35,7 +35,7 @@ FLOW_SWITCH_KEY_TO_FIELD: dict[str, str] = {
     "use_vector_alternates": "enable_vector_alternate_queries",
     "shape_indexed_queries": "enable_indexed_query_shaping",
     "translate_indexed_queries": "enable_indexed_query_translation",
-    "expand_indexed_queries_with_wordnet": "enable_indexed_query_wordnet_expansion",
+    "expand_indexed_queries_with_synonyms": "enable_indexed_query_wordnet_expansion",
     "run_vector": "enable_vector_retriever",
     "run_bm25": "enable_bm25_retriever",
     "run_graph": "enable_graph_retriever",
@@ -47,6 +47,7 @@ FLOW_SWITCH_KEY_TO_FIELD: dict[str, str] = {
 }
 
 FLOW_VALUE_KEYS: tuple[str, ...] = (
+    "explanation",
     "force_retrieve_mode",
     "main_query_source",
     "secondary_query_source",
@@ -240,6 +241,9 @@ def validate_flow_profiles(
             where = f"_ORCHESTRATION_FLOWS[{flow_name!r}][{key!r}]"
             if key not in KNOWN_FLOW_KEYS:
                 problems.append(f"{where}: unknown key")
+            elif key == "explanation":
+                if not isinstance(value, str) or not value.strip():
+                    problems.append(f"{where}: must be a nonempty string")
             elif key in FLOW_SWITCH_KEY_TO_FIELD:
                 if not isinstance(value, bool):
                     problems.append(f"{where}: must be True or False, got {value!r}")

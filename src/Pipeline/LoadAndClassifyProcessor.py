@@ -3,13 +3,13 @@ import logging
 import os
 import sys
 import time
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from typing import Any, Dict
 
 # Third-party imports
 import pandas as pd  # type: ignore[reportMissingTypeStubs]
-import pytesseract  # type: ignore[reportMissingTypeStubs]
 from chromadb.api import Collection  # type: ignore[reportPrivateImportUsage]
 from langdetect import detect  # type: ignore[reportMissingTypeStubs]
 from openpyxl.worksheet.worksheet import Worksheet
@@ -24,7 +24,9 @@ from tqdm import tqdm
 
 from Algos.Masker import Masker
 from Algos.UnicodeNormalizer import UnicodeNormalizer
-from Commons.Exceptions import DataProcessingError, DocumentsDirError
+from Commons.DriveRootGuard import HomeShorthandPathError, require_direct_path
+from Commons.Exceptions import (DataProcessingError, DocumentsDirError,
+                                InvalidDocumentsDirError)
 from Commons.SingletonMixin import SingletonMixin
 from Compliance.Exclusions import Exclusions
 from Config.Config import Config
@@ -40,6 +42,8 @@ from Helpers.Helpers import Helpers
 from Helpers.OfficeDocConverter import OfficeDocConverter
 from Helpers.PerfLogger import PerfLogger
 from Helpers.ValidExtensions import ValidExtensions
+from OCR import (OCR, MarkdownPictureOCRExtractor, PdfPictureOCRExtractor,
+                 PictureOCRBlock)
 from Strategies.Chunkers.TableChunker import DocumentBlock, TableChunker
 from Strategies.ProcessingStrategy import ProcessingStrategy
 from Strategies.StrategyType import StrategyType
@@ -66,6 +70,15 @@ class LoadAndClassifyProcessor(SingletonMixin):
     ) -> None:
         if self._initialized:
             return
+        config = cfg or Config()
+        doc_dir = config.get_str("DOC_DIR")
+        try:
+            require_direct_path(doc_dir)
+        except HomeShorthandPathError as exc:
+            raise InvalidDocumentsDirError(
+                f"Invalid DOC_DIR: {exc} Update DOC_DIR in "
+                "src/Configuration/Config_Global.py or its CLI override."
+            ) from exc
         self._initialized = True
         self.strategy: ProcessingStrategy = strategy
 
@@ -81,6 +94,8 @@ class LoadAndClassifyProcessor(SingletonMixin):
         self.pretty: PrettyWriter = pretty or PrettyWriter()
         self.pretty_always: PrettyWriter = PrettyWriter(always_on=True)
         self.helpers: Helpers = helpers or Helpers()
+        self.ocr = OCR()
+        self.pdf_picture_ocr = PdfPictureOCRExtractor(self.ocr, pretty=self.pretty)
         self.fileUtils: FileUtils = FileUtils()
         self.csvWriter: CSVWriter = CSVWriter()
         self.masker: Masker = Masker()
@@ -90,6 +105,8 @@ class LoadAndClassifyProcessor(SingletonMixin):
         self.fileName: str | None = None
         self.fileHash: str = "N/A"
         self._document_blocks: list[DocumentBlock] = []
+        self._picture_ocr_blocks: list[PictureOCRBlock] = []
+        self._picture_ocr_only_content: bool = False
 
         # Validators, converters & delegates
         self.valid_extsInstance: ValidExtensions = ValidExtensions()
@@ -97,8 +114,14 @@ class LoadAndClassifyProcessor(SingletonMixin):
         self.globalsInstance: Globals = Globals()
 
         # Configuration
-        self.cfg = cfg or Config()
-        self.doc_dir: str = self.cfg.get_str("DOC_DIR")
+        self.cfg = config
+        self.doc_dir: str = doc_dir
+        self.markdown_picture_ocr = MarkdownPictureOCRExtractor(
+            self.ocr,
+            allowed_root=self.cfg.get_str("_ABSOLUTE_PATH"),
+            cfg=self.cfg,
+            pretty=self.pretty,
+        )
         p = Path(self.doc_dir)
         # readable
         if not os.access(p, os.R_OK):
@@ -240,6 +263,12 @@ class LoadAndClassifyProcessor(SingletonMixin):
         }
         if self._document_blocks:
             self.doc["blocks"] = self._document_blocks
+        if (
+            self._picture_ocr_blocks
+            and self.strategy.strategy_type == StrategyType.DOCUMENT_INGESTION
+        ):
+            self.doc["picture_ocr_blocks"] = self._picture_ocr_blocks
+            self.doc["picture_ocr_only_content"] = self._picture_ocr_only_content
 
         return self.doc
 
@@ -308,6 +337,8 @@ class LoadAndClassifyProcessor(SingletonMixin):
         disabled_office_component: str = ""
         # Reset per file so failed/empty extraction cannot reuse prior tables.
         self._document_blocks = []
+        self._picture_ocr_blocks = []
+        self._picture_ocr_only_content = False
         is_ingestion = self.strategy.strategy_type == StrategyType.DOCUMENT_INGESTION
 
         if self.valid_extsInstance.check(file_name, ["pdf"]):
@@ -316,17 +347,18 @@ class LoadAndClassifyProcessor(SingletonMixin):
             if not content:
                 for page in tqdm(
                     convert_from_path(self.escapedFilePath, dpi=300),
-                    desc="PDF OCR",
-                    unit="page",
+                    desc=PrettyWriter.progress_description("PDF OCR"),
+                    unit="page(s)",
                     dynamic_ncols=True,
                     bar_format="{desc}: {n_fmt} {unit} [{elapsed}, {rate_fmt}]",
                 ):
                     try:
-                        content += (
-                            str(pytesseract.image_to_string(page)) + "\n"  # type: ignore[reportUnknownMemberType]
-                        )
+                        content += self.ocr.extract_text(page) + "\n"
                     finally:
                         page.close()
+            self._picture_ocr_blocks = self.pdf_picture_ocr.extract(
+                self.escapedFilePath
+            )
             if is_ingestion:
                 self._document_blocks = TableChunker.extract_pdf(
                     self.escapedFilePath,
@@ -335,12 +367,29 @@ class LoadAndClassifyProcessor(SingletonMixin):
                         "_CHUNKERS.PDF_PAGE.DETECT_PRINTED_LABEL", True, silent=True
                     ),
                 )
+                if not content and self._picture_ocr_blocks:
+                    self._picture_ocr_only_content = True
+                    content = "\n".join(
+                        block.text for block in self._picture_ocr_blocks
+                    )
+            elif self._picture_ocr_blocks:
+                content += "\n" + "\n".join(
+                    block.text for block in self._picture_ocr_blocks
+                )
 
         # _CONSIDER_AS_TEXT_FILE: plain-text formats whose
         # content is read as-is (txt, md, py, csv, log, …).
         elif self.valid_extsInstance.check(file_name, self.consider_as_text_file):
             with open(self.escapedFilePath, "r", encoding="utf-8") as f:
                 content = f.read()
+            if self.valid_extsInstance.check(file_name, ["md"]):
+                self._picture_ocr_blocks = self.markdown_picture_ocr.extract(
+                    self.escapedFilePath
+                )
+                if not is_ingestion and self._picture_ocr_blocks:
+                    content += "\n" + "\n".join(
+                        block.text for block in self._picture_ocr_blocks
+                    )
 
         elif self.valid_extsInstance.check(file_name, ["doc", "docx"]):
             if (
@@ -404,11 +453,18 @@ class LoadAndClassifyProcessor(SingletonMixin):
             file_name,
             ["png", "jpg", "jpeg", "gif", "bmp", "tiff", "webp"],
         ):
-            img = Image.open(self.escapedFilePath)
-            if file_name.lower().endswith(".webp"):
-                self.pretty.write("I", "Conversion", "Converting WebP → RGB for OCR")
-                img = img.convert("RGB")
-            content = str(pytesseract.image_to_string(img))  # type: ignore[reportUnknownMemberType]
+            with Image.open(self.escapedFilePath) as img:
+                if file_name.lower().endswith(".webp"):
+                    self.pretty.write(
+                        "I", "Conversion", "Converting WebP → RGB for OCR"
+                    )
+                    converted = img.convert("RGB")
+                    try:
+                        content = self.ocr.extract_text(converted)
+                    finally:
+                        converted.close()
+                else:
+                    content = self.ocr.extract_text(img)
 
         return content, disabled_office_component
 
@@ -416,8 +472,8 @@ class LoadAndClassifyProcessor(SingletonMixin):
     def _extract_pdf_text(file_path: str) -> str:
         """Use pdfminer's default extraction pipeline with per-page progress."""
         with open(file_path, "rb") as source, StringIO() as output, tqdm(
-            desc="PDF text extraction",
-            unit="page",
+            desc=PrettyWriter.progress_description("PDF text extraction"),
+            unit="page(s)",
             dynamic_ncols=True,
             bar_format="{desc}: {n_fmt} {unit} [{elapsed}, {rate_fmt}]",
         ) as progress:
@@ -473,6 +529,11 @@ class LoadAndClassifyProcessor(SingletonMixin):
         return False
 
     def _normalize_and_route_current_doc(self, content: str) -> None:
+        self.pretty.write(
+            "I",
+            "UnicodeNormalizer",
+            "NFKC: Compatibility Decomposition + Canonical Composition",
+        )
         self.content = self.unicode_normalizer.normalize(
             content,
             preserve_newlines=self._chunker_preserves_newlines(),
@@ -481,6 +542,18 @@ class LoadAndClassifyProcessor(SingletonMixin):
         self._document_blocks = TableChunker.normalize_blocks(
             self._document_blocks, self.unicode_normalizer, self.masker
         )
+        self._picture_ocr_blocks = [
+            replace(
+                block,
+                text=self.masker.mask(
+                    self.unicode_normalizer.normalize(
+                        block.text, preserve_newlines=True
+                    )
+                ),
+                metadata=dict(block.metadata),
+            )
+            for block in self._picture_ocr_blocks
+        ]
         self.doc = self._make_doc()
         self.strategy.process(self.doc)
         self.processed_countInstance.increment()

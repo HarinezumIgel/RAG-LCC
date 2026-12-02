@@ -19,7 +19,8 @@ from rich.style import Style
 from rich.text import Text
 from rich.theme import Theme
 
-from Gui.Colors import RESET, YELLOW
+from Gui.Colors import BOLD, BRIGHT_CYAN, LIGHT_GRAY, RESET, TURQUOISE, YELLOW
+from Gui.Symbols import Symbols
 
 _SGR_RE = re.compile(r"\033\[([0-9;]*)m")
 
@@ -157,6 +158,7 @@ class RichAnswerRenderer:
         background: str = "",
         foreground: str = "",
         body_background: str = "",
+        section_separator: bool = False,
     ) -> None:
         """Print Markdown with Rich; Mermaid fences remain readable source blocks."""
         console = self.console or Console(file=sys.stdout)
@@ -174,6 +176,14 @@ class RichAnswerRenderer:
             # Plain print with explicit ANSI: the yellow query line must not
             # depend on Rich terminal detection (e.g. under piped output).
             print(f"{YELLOW}Original query: {original_query}{RESET}")
+        if section_separator:
+            console.print(
+                Text(
+                    " " * console.width,
+                    style=Style(bgcolor=Color.from_rgb(198, 168, 137)),
+                ),
+                no_wrap=True,
+            )
         if prefix:
             console.print(Text(prefix.rstrip()))
 
@@ -199,6 +209,42 @@ class RichAnswerRenderer:
             )
 
     @staticmethod
+    def _style_query_notices(text: str) -> str:
+        """Color notice rows only in the terminal rendering copy."""
+        search_icon = Symbols.sym_icon("SEARCH")
+        action_icon = Symbols.sym_icon("ACTION")
+        color = ""
+        lines: list[str] = []
+        for line in text.splitlines(keepends=True):
+            if line.startswith(
+                (
+                    f'{Symbols.sym_icon("DOC")}*Original query:',
+                    f"{search_icon}*Query:",
+                )
+            ):
+                color = BOLD + TURQUOISE
+            elif line.startswith(
+                f'{Symbols.sym_icon("INSTRUCTION")}*Self-contained answer instruction:'
+            ):
+                color = ""
+            elif line.strip() == "---":
+                color = ""
+            elif color and line.startswith(
+                f'{Symbols.sym_icon("RETRIEVAL")}*Expanded / alternate'
+            ):
+                color = LIGHT_GRAY
+            elif color and line.startswith(f"{action_icon}*Action:"):
+                color = BRIGHT_CYAN
+            content = line.rstrip()
+            # Keep Markdown's two-space hard breaks after the ANSI reset.
+            lines.append(
+                color + content + RESET + line[len(content) :]
+                if color and content
+                else line
+            )
+        return "".join(lines)
+
+    @staticmethod
     def _print_markdown(
         console: Console,
         text: str,
@@ -209,6 +255,7 @@ class RichAnswerRenderer:
         ansi_foreground: str,
     ) -> None:
         """Render one Markdown section, keeping the block background intact."""
+        text = RichAnswerRenderer._style_query_notices(text)
         if style:
             # Grounder marks end with an ANSI reset which would punch a hole
             # in the block background for the rest of that segment (ragged

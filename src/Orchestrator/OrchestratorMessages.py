@@ -5,7 +5,8 @@ from contextlib import contextmanager
 from typing import Any, cast
 
 from Globals.Session import Session
-from Gui.Colors import BRIGHT_BLACK, BRIGHT_GREEN, BRIGHT_MAGENTA, CYAN, ORANGE
+from Gui.Colors import (BRIGHT_BLACK, BRIGHT_GREEN, BRIGHT_MAGENTA, BROWN,
+                        CYAN, ORANGE, PASTEL_GREEN_WHITE)
 from Helpers.DebugHelper import DebugHelper
 from Orchestrator import FlowConfig
 from Orchestrator.OrchestratorOverrides import OrchestratorOverrides
@@ -37,6 +38,9 @@ class OrchestratorMessages:
         self.orchestratorOverrides = overrides
         self._normalize_language_bucket = normalize_language_bucket
         self._last_language_status_signature: (
+            tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None
+        ) = None
+        self._last_language_debug_signature: (
             tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None
         ) = None
         self._defer_indexed_stage_status = False
@@ -144,13 +148,35 @@ class OrchestratorMessages:
         severity: str,
         message: str,
         color: str | None = BRIGHT_MAGENTA,
+        mySession: Session | None = None,
     ) -> None:
-        """Write retrieval orchestration lines with PrettyWriter always-on semantics."""
+        """Gate progress output by session level; always emit warnings and errors."""
+        if severity.strip().upper() not in {"W", "WARNING", "E", "ERROR"}:
+            if mySession is None:
+                raise ValueError("Retrieval orchestration progress requires a session")
+            if not DebugHelper.check_session(mySession, 2800):
+                return
         self._write_always_on(
             severity=severity,
             stage="Retrieval Orchestration",
             message=message,
             color=color,
+        )
+
+    def write_flow_explanation(self, flow_profile: OrchestrationFlowProfile) -> None:
+        """Show the selected flow's baseline independently of debug filters."""
+        if not flow_profile.explanation:
+            return
+        self._write_always_on(
+            severity="I",
+            stage="Orchestration Flow",
+            message=(
+                "----------------------------------------------------\n"
+                f"{flow_profile.name} baseline: {flow_profile.explanation}\n"
+                "Session overrides and runtime gates may change what runs.\n"
+                "----------------------------------------------------"
+            ),
+            color=PASTEL_GREEN_WHITE,
         )
 
     def write_multiquery_status(
@@ -191,6 +217,7 @@ class OrchestratorMessages:
             severity="I",
             message=f"session overrides: {'  '.join(tokens)}",
             color=ORANGE,
+            mySession=mySession,
         )
 
     def trace(
@@ -232,6 +259,7 @@ class OrchestratorMessages:
             severity="I",
             message=formatted_message,
             color=BRIGHT_MAGENTA,
+            mySession=mySession,
         )
 
     def trace_stage(
@@ -298,7 +326,7 @@ class OrchestratorMessages:
     def emit_flow_knob_stage_status(
         self,
         *,
-        mySession: Session | None,
+        mySession: Session,
         stage_name: str,
         knob_name: str,
         enabled: bool,
@@ -333,6 +361,7 @@ class OrchestratorMessages:
             severity="I",
             message=message,
             color=CYAN,
+            mySession=mySession,
         )
 
         if mySession is not None:
@@ -420,7 +449,7 @@ class OrchestratorMessages:
             ),
             (
                 "Indexed WordNet expansion stage",
-                "expand_indexed_queries_with_wordnet",
+                "expand_indexed_queries_with_synonyms",
                 flow_profile.enable_indexed_query_wordnet_expansion,
             ),
             (
@@ -692,6 +721,15 @@ class OrchestratorMessages:
             retrieve_mode=mode_text,
         )
 
+    @staticmethod
+    def record_retrieval_query(mySession: Session, query: str) -> None:
+        """Retain completed query forms independently of diagnostic verbosity."""
+        query = query.strip()
+        queries = getattr(mySession, "retrieval_queries_used", [])
+        if query and query not in queries:
+            queries.append(query)
+        mySession.retrieval_queries_used = queries
+
     def trace_query_dispatch(
         self,
         mySession: Session,
@@ -770,11 +808,13 @@ class OrchestratorMessages:
                 severity="I",
                 message=message,
                 color=BRIGHT_MAGENTA,
+                mySession=mySession,
             )
 
     def write_indexed_stage_query_status(
         self,
         *,
+        mySession: Session,
         flow_name: str,
         target_language: str | None,
         primary_query_source: str,
@@ -839,6 +879,8 @@ class OrchestratorMessages:
             f"{primary_lines}{guardrail_lines}"
             f"{alternatives_header}{alternative_lines}"
         )
+        if not DebugHelper.check_session(mySession, 2800):
+            return
         if self._defer_indexed_stage_status:
             self._pending_indexed_stage_status.append(message)
             return
@@ -846,9 +888,10 @@ class OrchestratorMessages:
             severity="I",
             message=message,
             color=BRIGHT_BLACK,
+            mySession=mySession,
         )
 
-    def flush_indexed_stage_query_status(self) -> None:
+    def flush_indexed_stage_query_status(self, mySession: Session) -> None:
         """Emit any preflight query reports immediately before indexed retrieval."""
         messages = self._pending_indexed_stage_status
         self._pending_indexed_stage_status = []
@@ -857,6 +900,7 @@ class OrchestratorMessages:
                 severity="I",
                 message=message,
                 color=BRIGHT_BLACK,
+                mySession=mySession,
             )
 
     def indexed_query_source_language(
@@ -902,6 +946,7 @@ class OrchestratorMessages:
     def emit_original_query_leg_status(
         self,
         *,
+        mySession: Session,
         original_query_leg: OriginalQueryLeg,
     ) -> None:
         """Emit one status line describing original-language leg planning."""
@@ -917,6 +962,7 @@ class OrchestratorMessages:
                 f"reason={original_query_leg.reason}"
             ),
             color=BRIGHT_MAGENTA,
+            mySession=mySession,
         )
 
     def emit_vector_query_language_flow(self, mySession: Session) -> None:
@@ -953,6 +999,7 @@ class OrchestratorMessages:
                 f"retrieval={retrieval_language}"
             ),
             color=BRIGHT_MAGENTA,
+            mySession=mySession,
         )
 
     def emit_vector_alternate_queries_status(
@@ -960,7 +1007,7 @@ class OrchestratorMessages:
         *,
         alternate_queries: list[str],
     ) -> None:
-        """Emit vector alternate-query fanout details as a multiline block."""
+        """Emit successfully executed vector alternates as a multiline block."""
         if not alternate_queries:
             return
 
@@ -968,7 +1015,7 @@ class OrchestratorMessages:
             f"{index}: {query!r}"
             for index, query in enumerate(alternate_queries, start=1)
         ]
-        message = f"{len(alternate_queries)} Alternate queries for vector retrieval:"
+        message = f"{len(alternate_queries)} Alternate queries for vector retrieval (executed):"
         if query_lines:
             message = message + "\n" + "\n".join(query_lines)
 
@@ -985,7 +1032,26 @@ class OrchestratorMessages:
         plan: RetrievalPlan,
     ) -> None:
         """Emit per-turn query-rewrite status block."""
-
+        if not DebugHelper.check_session(mySession, 2900):
+            return
+        if not plan.final_query:
+            reason = (
+                getattr(mySession, "rewrite_underspecified_reason", "")
+                or getattr(mySession, "clarification_response", "")
+                or "no retrieval query was produced"
+            )
+            self._write_always_on(
+                severity="I",
+                stage="QueryRewrite",
+                message=(
+                    "query rewrite flow: blocked"
+                    f"\noriginal={self.clip_message_text(plan.user_query_original)!r}"
+                    f"\nreason={self.clip_message_text(reason)}"
+                    "\nfinal=(unavailable)"
+                ),
+                color=BROWN,
+            )
+            return
         seed_query_en = self.clip_message_text(plan.orig_translated_query_en)
         rewritten_query = self.clip_message_text(
             getattr(mySession, "rewritten_query", None)
@@ -994,15 +1060,17 @@ class OrchestratorMessages:
             getattr(mySession, "post_rewrite_query_en", None) or plan.final_query
         )
 
-        self.write_retrieval_orchestration(
+        self._write_always_on(
             severity="I",
+            stage="QueryRewrite",
             message=(
                 "query rewrite flow:"
-                f"\nseed_en={seed_query_en!r}"
-                f"\nrewritten={rewritten_query!r}"
-                f"\nfinal_en={final_query_en!r}"
+                f"\nseed_en={repr(seed_query_en) if seed_query_en else '(unavailable)'}"
+                f"\nrewritten={repr(rewritten_query) if rewritten_query else '(unavailable)'}"
+                f"\nfinal_en={repr(final_query_en) if final_query_en else '(unavailable)'}"
+                f"\nalternate_count={len(plan.alternate_queries)}"
             ),
-            color=BRIGHT_MAGENTA,
+            color=BROWN,
         )
 
     def trace_effective_stage_gates(
@@ -1025,11 +1093,14 @@ class OrchestratorMessages:
                 f"web_stage={'on' if gates.web_stage_enabled else 'off'}"
             ),
             color=BRIGHT_GREEN,
+            mySession=mySession,
         )
 
     def debug_query_step(self, mySession: Session, message: str) -> None:
-        if DebugHelper.check_session(mySession, 30):
-            self.write("D", "QueryPlan", message, color=CYAN)
+        if DebugHelper.check_session(mySession, 2800):
+            self._write_always_on(
+                severity="D", stage="QueryPlan", message=message, color=CYAN
+            )
 
     @staticmethod
     def record_indexed_query_notice(mySession: Session, message: str) -> None:
@@ -1087,22 +1158,25 @@ class OrchestratorMessages:
             tuple(active_codes),
             tuple(undefined_languages),
         )
-        if signature == self._last_language_status_signature:
-            return
-        self._last_language_status_signature = signature
-
         languages_label = ", ".join(vector_store_languages)
         active_label = ", ".join(active_codes)
-        self.write_retrieval_orchestration(
-            severity="I",
-            message=(
-                "discovered corpus language buckets: "
-                f"[{languages_label}] active config buckets: [{active_label}]"
-            ),
-            color=BRIGHT_MAGENTA,
-        )
+        if (
+            signature != self._last_language_debug_signature
+            and DebugHelper.check_session(mySession, 2800)
+        ):
+            self.write_retrieval_orchestration(
+                severity="I",
+                message=(
+                    "discovered corpus language buckets: "
+                    f"[{languages_label}] active config buckets: [{active_label}]"
+                ),
+                color=BRIGHT_MAGENTA,
+                mySession=mySession,
+            )
+            self._last_language_debug_signature = signature
 
-        if undefined_languages:
+        if undefined_languages and signature != self._last_language_status_signature:
+            self._last_language_status_signature = signature
             pretty = getattr(self._rag_chat_impl, "pretty", None)
             if pretty is None or not hasattr(pretty, "write"):
                 return
@@ -1118,4 +1192,6 @@ class OrchestratorMessages:
             )
             return
 
+        if not undefined_languages:
+            self._last_language_status_signature = signature
         return

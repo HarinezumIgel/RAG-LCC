@@ -18,21 +18,21 @@ class DebugHelper:
         from Helpers.DebugHelper import DebugHelper
         self.dbg = DebugHelper(self.cfg)
 
-        if self.dbg.on(30):        # DEBUG_LEVEL >= 30  (unconditional)
+        if self.dbg.on(3000):        # DEBUG_LEVEL >= 3000  (unconditional)
             self.pretty.write(...)
 
-        if self.dbg.only(45):      # DEBUG_LEVEL == 45  (unconditional)
+        if self.dbg.only(4500):      # DEBUG_LEVEL == 4500  (unconditional)
             self.pretty.write(...)
 
-        if self.dbg.active(30):    # respects DEBUG_MODE ("ge", "is", or "le")
+        if self.dbg.active(3000):    # respects DEBUG_MODE ("ge", "is", or "le")
             self.pretty.write(...)
 
     Parsing::
 
-        level, mode = DebugHelper.parse("is 30")   # → (30, "is")
-        level, mode = DebugHelper.parse("ge 30")   # → (30, "ge")
-        level, mode = DebugHelper.parse("30")      # → (30, "le")
-        level, mode = DebugHelper.parse(30)        # → (30, "le")
+        level, mode = DebugHelper.parse("is 3000")   # → (3000, "is")
+        level, mode = DebugHelper.parse("ge 3000")   # → (3000, "ge")
+        level, mode = DebugHelper.parse("3000")      # → (3000, "le")
+        level, mode = DebugHelper.parse(3000)        # → (3000, "le")
     """
 
     def __init__(self, cfg: "Config") -> None:
@@ -133,15 +133,15 @@ class DebugHelper:
         =============  =========  ============================================
         Input          Result     Meaning
         =============  =========  ============================================
-        ``30``         (30, "le") plain int → <= (default)
-        ``"30"``       (30, "le") plain string number
-        ``"ge 30"``    (30, "ge") explicit greater-equal
-        ``">= 30"``    (30, "ge") alternative spelling
-        ``"is 30"``    (30, "is") exact match
-        ``"eq 30"``    (30, "is") alias for is
-        ``"== 30"``    (30, "is") alternative spelling
-        ``"le 30"``    (30, "le") less-equal (this level and below)
-        ``"<= 30"``    (30, "le") alternative spelling
+        ``3000``         (3000, "le") plain int → <= (default)
+        ``"3000"``       (3000, "le") plain string number
+        ``"ge 3000"``    (3000, "ge") explicit greater-equal
+        ``">= 3000"``    (3000, "ge") alternative spelling
+        ``"is 3000"``    (3000, "is") exact match
+        ``"eq 3000"``    (3000, "is") alias for is
+        ``"== 3000"``    (3000, "is") alternative spelling
+        ``"le 3000"``    (3000, "le") less-equal (this level and below)
+        ``"<= 3000"``    (3000, "le") alternative spelling
         ``"none"``     (0, "is")  alias for silent
         ``""``         (0, "is")  empty string → silent
         =============  =========  ============================================
@@ -185,5 +185,5 @@ class DebugHelper:
         except ValueError:
             raise ValueError(
                 f"Invalid debug level '{raw}'. "
-                "Use a number (e.g. '30'), 'ge 30' (>=), 'is 30' (==), 'le 30' (<=), or 'none' (silent)."
+                "Use a number (e.g. '3000'), 'ge 3000' (>=), 'is 3000' (==), 'le 3000' (<=), or 'none' (silent)."
             )

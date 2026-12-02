@@ -10,7 +10,7 @@ from Orchestrator import FlowConfig
 
 if TYPE_CHECKING:
     from Chat.ConfidenceEvaluator import AnswerConfidenceResult
-    from Chat.KeywordActionSplitter import KeywordActionSplit
+    from Chat.Query.KeywordActionSplitter import KeywordActionSplit
 
 
 class Session:
@@ -49,6 +49,9 @@ class Session:
         self.summary_length: str | None = None
         self.summary_temperature: float | None = None
         self.chunk_overlap: int | None = None
+        self.referent_confidence_threshold: float | None = None
+        self.referent_ambiguity_margin: float | None = None
+        self.query_rewrite_mode: str | None = None
         self.retriever_k: int | None = None
         self.rerank: bool | None = None
         self.final_chunks_to_llm: int | None = None
@@ -58,7 +61,6 @@ class Session:
         self.turns: int | None = None
         self.prune_batch: int | None = None
         self.max_history_turns: int | None = None
-        self.topic_summary_mode: str | None = None
         self.last_topic_referents: list[str] | None = (
             None  # saved from previous rewrite turn
         )
@@ -162,6 +164,7 @@ class Session:
         # displayed answer is never replaced.
         self.grounding_proxy_text: str = ""
         self.grounding_proxy_sentences: dict[str, str] = {}
+        self.grounding_language: str = ""
         self.answer_grounding_verified: bool = False
         # Last chosen chunks for this query. Stored so that orange grounding
         # can map grounded sentences back to their source documents.
@@ -179,6 +182,13 @@ class Session:
         # RAGChatImpl resets it to False at the start of every _retrieve() call.
         self.force_skip_rewrite: bool = False
         self.keyword_action_split: KeywordActionSplit | None = None
+        self.split_request_needs_context: bool | None = None
+        self.resolved_subject_query: str | None = None
+        self.final_prompt_check_md: str = ""
+        self.final_answer_check_md: str = ""
+        self.final_query_compliance_blocked: bool = False
+        # An inherited subject skips redundant rewriting, not fresh retrieval.
+        self.subject_reuse_eligible: bool = False
         # Query IDs are zero-based positions in split.retrieval_queries.
         # For ["Where do hedgehogs live?", "What do hedgehogs eat?"],
         # query ID 0 is the habitat query; query ID 1 is the diet query.
@@ -197,6 +207,7 @@ class Session:
         self.keyword_action_keyword_leg: bool = False
         self.summarize: bool = False
         self.summary_grounding: bool = False
+        self.grounding_language = ""
         self.browser_answer_content: str = ""
         self.summary_statements: list[SummaryStatement] = []
         # Set by RAGChatImpl to the effective (translated / rewritten) retrieval
@@ -206,6 +217,11 @@ class Session:
         # Why the query changed: "translated", "rewritten", or
         # "translated+rewritten".  Chatter uses this to pick the notice label.
         self.effective_query_reason: str | None = None
+        # Distinct completed query forms, including shaped and alternate queries.
+        self.retrieval_queries_used: list[str] = []
+        self.referent_resolution: dict[str, Any] | None = None
+        self.referent_expanded_query: str | None = None
+        self.active_query_rewrite_mode: str | None = None
         self.indexed_query_notices: list[str] = []
         self.indexed_query_error: str | None = None
         self.indexed_query_warning_keys: set[tuple[str, str | None]] = set()
@@ -220,6 +236,9 @@ class Session:
         # rewrite_language: detected language of rewritten_query
         # post_rewrite_query_en: final retrieval query after post-rewrite enforcement
         self.user_language: str | None = None
+        # Interim (query_text, language) from this turn's first detection so
+        # later pipeline stages reuse it instead of re-detecting the same text.
+        self.interim_query_language: tuple[str, str] | None = None
         self.retrieval_language: str | None = retrieval_language
         self.orig_translated_query_en: str | None = None
         # Compatibility aliases.
@@ -261,9 +280,10 @@ class Session:
         self.original_query_leg_regex_hits: int | None = None
         self.original_query_leg_regex_added: int | None = None
         self.original_query_leg_regex_overlap: int | None = None
-        # Set by PromptRewrite when it strips a pronoun from a depends=False /
-        # referents=[] query.  Used by RetrievalGate as a secondary trigger.
+        # Rewrite failure and its specific cause, consumed by RetrievalGate.
         self.rewrite_was_underspecified: bool = False
+        self.rewrite_underspecified_reason: str = ""
+        self.rewrite_failure_kind: str = ""
 
     def export_session_state_as_cell(self, max_items_per_line: int = 6) -> str:
         """
@@ -291,7 +311,6 @@ class Session:
             "turns",
             "prune_batch",
             "max_history_turns",
-            "topic_summary_mode",
             "vector_weight",
             "bm25_weight",
             "graph_weight",

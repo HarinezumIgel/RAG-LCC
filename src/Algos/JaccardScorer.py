@@ -134,7 +134,7 @@ class JaccardScorer(ScorerBase):
         self.char_grams_text = self.sharedHelpers.char_ngrams(
             text_norm, *char_ngram_range
         )
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "D",
                 "Jaccard Scorer",

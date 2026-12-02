@@ -227,7 +227,7 @@ class GraphRetriever(SingletonMixin, RetrieverBase):
         """Guard remove_by_filepath with the shared jailbreak-safe path check."""
         if not hasattr(self, "_file_utils"):
             self._file_utils = FileUtils(cfg=self.cfg, pretty=self.pretty)
-        return self._file_utils.is_safe_delete_path(file_path)
+        return self._file_utils.is_safe_path(file_path)
 
     def remove_by_filepath(self, file_path: str) -> None:
         """Remove all chunks belonging to *file_path* and rebuild derived data."""

@@ -75,7 +75,8 @@ if str(_SRC_DIR) not in sys.path:
 import Configuration.Config_Global as _ConfigGlobal  # noqa: E402
 # Resolve and validate project root before any setup actions.
 from Commons.DriveRootGuard import (assert_script_project_root,  # noqa: E402
-                                    is_drive_root, resolve_guard_path)
+                                    is_drive_root, require_direct_path,
+                                    resolve_guard_path)
 from Gui.PrettyWriter import PrettyWriter  # noqa: E402
 from Helpers.FileUtils import (FileUtils,  # noqa: E402
                                resolve_cache_root_absolute)
@@ -609,7 +610,7 @@ def _confirm(prompt_msg: str) -> bool:
 
 def _normalize_abs_path(path_value: str | Path) -> Path:
     """Return a normalized absolute path for a raw path string/value."""
-    return Path(os.path.normpath(os.path.abspath(os.path.expanduser(str(path_value)))))
+    return Path(os.path.normpath(os.path.abspath(require_direct_path(str(path_value)))))
 
 
 def _passes_minimum_root_guard(

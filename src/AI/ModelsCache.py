@@ -19,7 +19,9 @@ from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from transformers import logging as hf_logging
 
 from AI.VllmClients import VllmCrossEncoder, VllmEmbeddings
-from Commons.Exceptions import ModelLoadError
+from Commons.DriveRootGuard import HomeShorthandPathError, require_direct_path
+from Commons.Exceptions import (ConfigurationError, HFDownloaderError,
+                                ModelLoadError)
 from Commons.SingletonMixin import SingletonMixin
 from Compliance.HFDownloader import HFDownloader
 from Config.Config import Config
@@ -53,11 +55,19 @@ class ModelsCache(SingletonMixin):
     ):
         if getattr(self, "_initialized", False):
             return
+        config = cfg or Config()
+        try:
+            cache_dir = require_direct_path(config.get_str("_HF_HUB_CACHE"))
+        except HomeShorthandPathError as exc:
+            raise ConfigurationError(
+                f"Invalid _HF_HUB_CACHE: {exc} Update _HF_HUB_CACHE in "
+                "src/Configuration/Config_Global.py."
+            ) from exc
         self._initialized = True
 
         # --- injected deps ---
         self.pretty: PrettyWriter = pretty or PrettyWriter()
-        self.cfg: Config = cfg or Config()
+        self.cfg: Config = config
         self.helpers: Helpers = helpers or Helpers()
         self.perf_logger: PerfLogger = PerfLogger()
 
@@ -66,7 +76,7 @@ class ModelsCache(SingletonMixin):
         self.sentence_transformer_cache: List[Dict[str, SentenceTransformer]] = []
 
         # --- config values used for model loading ---
-        self.cache_dir: str = self.cfg.get_str("_HF_HUB_CACHE")
+        self.cache_dir: str = cache_dir
         self.chunk_size: int = self.helpers.get_chunker_max_size()
         self.hf_hub_offline: str = os.environ.get("HF_HUB_OFFLINE", "1")
         self.use_cpu: bool = self.cfg.get_bool("USE_CPU")
@@ -269,7 +279,7 @@ class ModelsCache(SingletonMixin):
     def _log_vllm_call(self, stage: str, purpose: str, model: str) -> None:
         """Show the first embedding call per model, then require component detail."""
         logged_models = self._logged_embedding_models
-        level = 55 if stage == "Encode" and model in logged_models else 30
+        level = 5500 if stage == "Encode" and model in logged_models else 3000
         if not DebugHelper.check(self.cfg, level):
             return
         self.pretty.write("I", "Call LLM", f"Stage: {stage}", color=TURQUOISE)
@@ -518,7 +528,7 @@ class ModelsCache(SingletonMixin):
                 )
                 meta = downloader.download("_MODELS._CROSS")
                 return _load_from_meta(meta, torch.device("cpu"))
-            except ModelLoadError:
+            except (HFDownloaderError, ModelLoadError):
                 raise
             except Exception as err:
                 model_dir, legacy_meta_missing_model_dir = (

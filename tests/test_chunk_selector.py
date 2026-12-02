@@ -13,7 +13,7 @@ Covers:
   * filter_threshold        — boosted chunk in hits list (original score preserved)
   * filter_threshold        — non-boosted multi-chunk file stays below threshold
   * filter_threshold        — rerank-skip fallback when pool max < threshold
-  * _print_final_score      — called when debug_level >= 10 (smoke test, no crash)
+  * _print_final_score      — called when debug_level >= 1000 (smoke test, no crash)
 """
 
 from __future__ import annotations
@@ -161,7 +161,7 @@ def _make_selector(session: _StubSession) -> ScoreRankedSelector:
 def test_score_selector_debug_levels_do_not_change_selected_chunks(
     mode, show_summary, show_content
 ):
-    session = _StubSession(debug_level=30)
+    session = _StubSession(debug_level=3000)
     session.debug_mode = mode
     selector = _make_selector(session)
     chunk = _make_chunk(0.9, "")
@@ -346,7 +346,7 @@ class TestFilterThresholdMessage:
 
 class TestPrintFinalScore:
     def test_smoke_no_crash_with_boosted_and_plain_chunks(self):
-        session = _StubSession(threshold=0.59, boost=1.25, debug_level=10)
+        session = _StubSession(threshold=0.59, boost=1.25, debug_level=1000)
         sel = _make_selector(session)
         # Mix: boosted hit, plain hit, plain miss
         lonely_hit = _make_chunk(score=0.29, path="/docs/lonely.txt")

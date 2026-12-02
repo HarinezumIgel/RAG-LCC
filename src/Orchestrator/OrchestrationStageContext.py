@@ -392,6 +392,7 @@ class OrchestrationStageContext(Protocol):
 
     def _merge_native_indexed_leg(
         self,
+        mySession: Session,
         indexed_stage_result: IndexedStageResult,
         native_stage_result: IndexedStageResult | None,
     ) -> tuple[dict[str, list[Any]], dict[str, int]]: ...

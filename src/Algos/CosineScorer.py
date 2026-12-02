@@ -145,7 +145,7 @@ class CosineScorer(SingletonMixin, ScorerBase):
             if isinstance(t, torch.Tensor):
                 self.phrase_vecs.append((phrase, t))
 
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "D",
                 "Cosine Scorer",
@@ -199,7 +199,7 @@ class CosineScorer(SingletonMixin, ScorerBase):
                 if list_cache is not None:
                     list_cache[phrase] = emb.tolist()  # type: ignore[reportUnknownMemberType]
 
-                if DebugHelper.check(self.cfg, 40):
+                if DebugHelper.check(self.cfg, 4000):
                     self.pretty.write(
                         "D",
                         "Cache build Cosine Banned",

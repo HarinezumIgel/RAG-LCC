@@ -15,7 +15,8 @@ import os
 import sys
 from typing import TYPE_CHECKING
 
-from Gui.Colors import BRIGHT_BLUE, GREEN, MAGENTA, RED, RESET, WHITE, YELLOW
+from Gui.Colors import (BRIGHT_BLUE, GREEN, MAGENTA, ORANGE, RED, RESET, WHITE,
+                        YELLOW)
 
 if TYPE_CHECKING:
     from Config.Config import Config
@@ -56,6 +57,7 @@ class Symbols:
         "I": "\U0001f535 ",
         "WARNING": "\U0001f7e1 ",  # 🟡
         "W": "\U0001f7e1 ",
+        "WARNING_ORANGE": "\U0001f7e0 ",
         "ERROR": "\U0001f534 ",  # 🔴
         "E": "\U0001f534 ",
         "ATTENTION": "\U0001f7e3 ",  # 🟣
@@ -73,6 +75,7 @@ class Symbols:
         "I": BRIGHT_BLUE,
         "WARNING": YELLOW,
         "W": YELLOW,
+        "WARNING_ORANGE": ORANGE,
         "ERROR": RED,
         "E": RED,
         "ATTENTION": MAGENTA,
@@ -96,6 +99,11 @@ class Symbols:
         "DOC": ("\U0001f4c4 ", "\U0001f4c4 "),
         "CHAT": ("\U0001f4ac ", "\U0001f4ac "),
         "SEARCH": ("\U0001f50d ", "\U0001f50d "),
+        "ACTION": ("\u26a1 ", "\u26a1 "),
+        "RETRIEVAL": ("\U0001f50e ", "\U0001f50e "),
+        "INSTRUCTION": ("\U0001f4cb ", "\U0001f4cb "),
+        "OPERATION": ("\U0001f6e0 ", "\U0001f6e0 "),
+        "SUBJECT": ("\U0001f3af ", "\U0001f3af "),
         "LINK": ("\U0001f4ce ", "\U0001f4ce "),
     }
 

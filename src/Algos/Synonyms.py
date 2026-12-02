@@ -93,7 +93,7 @@ class Synonyms(SingletonMixin):
         list is returned unchanged.
         """
         if not self.enabled:
-            if DebugHelper.check(self.cfg, 10) and not self._warned:
+            if DebugHelper.check(self.cfg, 1000) and not self._warned:
                 self._warned = True
                 self.pretty.write(
                     "D",
@@ -164,14 +164,14 @@ class Synonyms(SingletonMixin):
                 added_for_phrase += 1
                 total_added += 1
 
-                if DebugHelper.check(self.cfg, 55):
+                if DebugHelper.check(self.cfg, 5500):
                     self.pretty.write(
                         "D",
                         "WordNet Synonyms",
                         f"  +synonym: {phrase!r} → {syn!r}",
                     )
 
-        if DebugHelper.check(self.cfg, 10):
+        if DebugHelper.check(self.cfg, 1000):
             self.pretty.write(
                 "D",
                 "WordNet Synonyms",

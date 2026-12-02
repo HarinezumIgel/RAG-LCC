@@ -10,9 +10,12 @@ import zipfile
 from pathlib import Path
 from types import MethodType
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+from PIL import Image
+
+from Gui.Colors import ORANGE
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SOURCE = os.path.join(ROOT, "src")
@@ -21,10 +24,12 @@ if SOURCE not in sys.path:
 
 from VisualMarkers import ChunkSnippet, VisualMarkerFactory
 from VisualMarkers.DocxVisualMarker import DocxVisualMarker
+from VisualMarkers.ImageVisualMarker import ImageVisualMarker, marked_image_filename
 from VisualMarkers.PdfVisualMarker import PdfVisualMarker
 from VisualMarkers.PlainTextVisualMarker import PlainTextVisualMarker
 from VisualMarkers.PptxVisualMarker import PptxVisualMarker
 from VisualMarkers.VisualMarker import VisualMarker
+from Chat.DocumentMarkingService import DocumentMarkingService
 
 _HEDGEHOGS_PDF = Path(ROOT) / "TestDocs" / "Hedgehogs.pdf"
 _APES_DOCX = Path(ROOT) / "TestDocs" / "Apes.docx"
@@ -71,6 +76,10 @@ def test_factory_returns_plaintext_marker_for_txt():
 def test_factory_returns_plaintext_marker_for_md():
     marker = VisualMarkerFactory.for_path(Path("FOO.MD"))
     assert isinstance(marker, PlainTextVisualMarker)
+
+
+def test_factory_returns_image_marker_for_png():
+    assert isinstance(VisualMarkerFactory.for_path("foo.png"), ImageVisualMarker)
 
 
 @pytest.mark.parametrize("name", ["foo.html", "foo"])
@@ -753,6 +762,130 @@ def test_md_marker_does_not_modify_source(tmp_path: Path):
     before = work.read_bytes()
     PlainTextVisualMarker().mark_to_bytes(work, [ChunkSnippet(text="cats")])
     assert work.read_bytes() == before
+
+
+def test_md_marker_highlights_picture_reference_and_links_marked_asset(tmp_path: Path):
+    source = tmp_path / "guide.md"
+    image = tmp_path / "diagram.png"
+    source.write_text("# Guide\n![diagram](diagram.png)\n", encoding="utf-8")
+    image.write_bytes(b"image")
+
+    output = (
+        PlainTextVisualMarker()
+        .mark_to_bytes(
+            source,
+            [
+                ChunkSnippet(
+                    text="Serial ZX-24",
+                    color="orange",
+                    image_asset_path=str(image),
+                    image_line=2,
+                )
+            ],
+        )
+        .decode("utf-8")
+    )
+
+    assert "<mark><strong>![diagram](diagram.png)</strong></mark>" in output
+    assert f"[Open marked image]({marked_image_filename(image)})" in output
+
+
+def test_image_marker_draws_border_without_modifying_source(tmp_path: Path):
+    source = tmp_path / "diagram.png"
+    Image.new("RGB", (40, 30), "white").save(source)
+    original = source.read_bytes()
+
+    output = ImageVisualMarker().mark_to_bytes(
+        source,
+        [ChunkSnippet(text="OCR evidence", color="#FF8000")],
+    )
+
+    assert source.read_bytes() == original
+    with Image.open(io.BytesIO(output)) as marked:
+        assert marked.getpixel((1, 1)) == (255, 128, 0)
+        assert marked.getpixel((20, 15)) == (255, 255, 255)
+
+
+def test_marked_markdown_includes_marked_local_image_asset(tmp_path: Path):
+    doc_dir = tmp_path / "docs"
+    doc_dir.mkdir()
+    source = doc_dir / "guide.md"
+    ref_dir = tmp_path / "TestDocsRefPics"
+    ref_dir.mkdir()
+    image = ref_dir / "diagram.png"
+    source.write_text("![diagram](../TestDocsRefPics/diagram.png)\n", encoding="utf-8")
+    Image.new("RGB", (40, 30), "white").save(image)
+    cfg = MagicMock()
+    cfg.get_str.side_effect = lambda key, *_args, **_kwargs: (
+        {
+            "DEBUG_LEVEL": "none",
+            "_ABSOLUTE_PATH": str(tmp_path),
+            "DOC_DIR": str(doc_dir),
+        }[key]
+    )
+    service = object.__new__(DocumentMarkingService)
+    service.cfg = cfg
+    service.pretty = MagicMock()
+    snippet = ChunkSnippet(
+        text="Serial ZX-24",
+        color="orange",
+        image_asset_path=str(image),
+        image_line=1,
+    )
+
+    with patch.object(
+        DocumentMarkingService, "_mark_pdfs_in_parallel", return_value={}
+    ):
+        produced = service._produce_marked_bytes({str(source): [snippet]}, {}, "yellow")
+
+    assert [path for path, _data in produced] == [str(source), str(image)]
+    marked_markdown = produced[0][1].decode("utf-8")
+    assert (
+        "<mark><strong>![diagram](../TestDocsRefPics/diagram.png)</strong></mark>"
+        in marked_markdown
+    )
+    assert f"[Open marked image]({marked_image_filename(image)})" in marked_markdown
+    with Image.open(io.BytesIO(produced[1][1])) as marked_image:
+        assert marked_image.getpixel((1, 1)) == (255, 165, 0)
+
+
+def test_marking_rejects_grounded_image_outside_project_root(tmp_path: Path):
+    project_root = tmp_path / "project"
+    doc_dir = project_root / "docs"
+    doc_dir.mkdir(parents=True)
+    source = doc_dir / "guide.md"
+    source.write_text("![diagram](../../outside.png)\n", encoding="utf-8")
+    outside_image = tmp_path / "outside.png"
+    Image.new("RGB", (40, 30), "white").save(outside_image)
+    cfg = MagicMock()
+    cfg.get_str.side_effect = lambda key, *_args, **_kwargs: (
+        {
+            "DEBUG_LEVEL": "ge 3000",
+            "_ABSOLUTE_PATH": str(project_root),
+            "DOC_DIR": str(doc_dir),
+        }[key]
+    )
+    service = object.__new__(DocumentMarkingService)
+    service.cfg = cfg
+    service.pretty = MagicMock()
+    snippet = ChunkSnippet(
+        text="Serial ZX-24",
+        color="orange",
+        image_asset_path=str(outside_image),
+        image_line=1,
+    )
+
+    with patch.object(
+        DocumentMarkingService, "_mark_pdfs_in_parallel", return_value={}
+    ):
+        produced = service._produce_marked_bytes({str(source): [snippet]}, {}, "yellow")
+
+    assert len(produced) == 1
+    assert "[Open marked image]" not in produced[0][1].decode("utf-8")
+    assert any(
+        call.args[0] == "W" and call.kwargs.get("color") == ORANGE
+        for call in service.pretty.write.call_args_list
+    )
 
 
 # ---------------------------------------------------------------------------

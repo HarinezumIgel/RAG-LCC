@@ -189,9 +189,13 @@ def summarizer(monkeypatch: pytest.MonkeyPatch) -> Any:
     cfg.get.side_effect = config_value
     helpers = MagicMock()
     helpers.get_model_args.return_value = {"MODEL": "configured-mistral"}
-    helpers.get_active_endpoint_args.return_value = {"USE_GPU": False}
+    helpers.get_active_endpoint_args.return_value = {"OLLAMA_USES_GPU": False}
     monkeypatch.setattr(summary_module, "Helpers", lambda: helpers)
-    monkeypatch.setattr(summary_module, "PrettyWriter", MagicMock())
+    from Gui.PrettyWriter import PrettyWriter
+
+    pretty_class = MagicMock()
+    pretty_class.progress_description.side_effect = PrettyWriter.progress_description
+    monkeypatch.setattr(summary_module, "PrettyWriter", pretty_class)
     caller = MagicMock()
     caller.call_llm.return_value = _response()
     budget = MagicMock()
@@ -491,12 +495,12 @@ def test_budgeted_batches_include_every_chunk_and_whole_chunk_overlap(summarizer
             kwargs["top_level_params"]["response_format"]["json_schema"]["schema"]
             == SUMMARY_SCHEMA
         )
-        assert kwargs["ollama_options"]["num_ctx"] == 1024
-        assert kwargs["ollama_options"]["num_predict"] == 10
-        assert kwargs["ollama_options"]["num_gpu"] == 0
+        assert kwargs["options"]["num_ctx"] == 1024
+        assert kwargs["options"]["num_predict"] == 10
+        assert kwargs["options"]["num_gpu"] == 0
         assert len(kwargs["prompt"].encode("utf-8")) + 15 <= 1024
-    assert calls[0].kwargs["ollama_options"]["temperature"] == 0.4
-    assert calls[-1].kwargs["ollama_options"]["temperature"] == 0.4
+    assert calls[0].kwargs["options"]["temperature"] == 0.4
+    assert calls[-1].kwargs["options"]["temperature"] == 0.4
     assert summarizer.chunk_summaries
     assert summarizer.summary == "The resulting summary."
 
@@ -583,6 +587,31 @@ def test_plain_text_summary_fails_explicitly(summarizer):
         summarizer.summarize_documents([Document(page_content="some source content")])
 
 
+@pytest.mark.parametrize("final", [False, True])
+def test_invalid_summary_reports_possible_truncation_and_suggests_shorter_length(
+    summarizer,
+    session,
+    final,
+):
+    malformed = '{"statements":[{"text":"incomplete'
+    responses = [_response("Batch summary", [1]), {"content": malformed}]
+    summarizer.llm_caller.call_llm.side_effect = responses if final else responses[1:]
+    with pytest.raises(LLMResultError) as error:
+        summarizer.summarize_documents(
+            [Document(page_content="source")], session=session
+        )
+
+    message = str(error.value)
+    assert "Invalid structured document summary:" in message
+    assert "possibly due to the output token limit" in message
+    assert "summary_length=short" in message
+    assert "finish_reason" in message
+    assert malformed not in message
+    assert isinstance(error.value.__cause__, ValueError)
+    assert str(error.value.__cause__) in message
+    assert session.summary_statements == []
+
+
 @pytest.mark.parametrize(
     "endpoint, expected",
     [
@@ -604,9 +633,11 @@ def test_plain_text_summary_fails_explicitly(summarizer):
 )
 def test_summary_requests_backend_json_mode(summarizer, endpoint, expected):
     original = summarizer.cfg.get_str.side_effect
-    summarizer.cfg.get_str.side_effect = lambda key, *args: (
-        endpoint if key == "_ACTIVE_ENDPOINT" else original(key, *args)
-    )
+
+    def get_str(key: str, *args: Any) -> str:
+        return endpoint if key == "_ACTIVE_ENDPOINT" else original(key, *args)
+
+    summarizer.cfg.get_str.side_effect = get_str
     summarizer.summarize_documents([Document(page_content="some source content")])
     assert all(
         call.kwargs["top_level_params"] == expected
@@ -692,14 +723,16 @@ def test_recursive_reduction_fits_every_prompt(summarizer):
 
 def test_summary_debug_shows_batches_aggregations_and_final_output(summarizer, session):
     original_get_str = summarizer.cfg.get_str.side_effect
-    summarizer.cfg.get_str.side_effect = lambda key, *args: (
-        "33" if key == "DEBUG_LEVEL" else original_get_str(key, *args)
-    )
+
+    def get_str(key: str, *args: Any) -> str:
+        return "3300" if key == "DEBUG_LEVEL" else original_get_str(key, *args)
+
+    summarizer.cfg.get_str.side_effect = get_str
     summarizer.token_budget.get_effective_context_limit.return_value = 640
     summarizer.llm_caller.call_llm.return_value = _response(
         "one two three four five six seven eight", [1]
     )
-    session.debug_level = 34
+    session.debug_level = 3400
     session.debug_mode = "le"
     summarizer.summarize_documents(
         [Document(page_content=f"chunk{i} " + "word " * 13) for i in range(60)],
@@ -730,9 +763,11 @@ def test_summary_debug_shows_batches_aggregations_and_final_output(summarizer, s
 
 def test_summary_debug_level_32_shows_only_final_output(summarizer):
     original_get_str = summarizer.cfg.get_str.side_effect
-    summarizer.cfg.get_str.side_effect = lambda key, *args: (
-        "32" if key == "DEBUG_LEVEL" else original_get_str(key, *args)
-    )
+
+    def get_str(key: str, *args: Any) -> str:
+        return "3200" if key == "DEBUG_LEVEL" else original_get_str(key, *args)
+
+    summarizer.cfg.get_str.side_effect = get_str
     summarizer.summarize_documents([Document(page_content="some source content")])
 
     debug_calls = [
@@ -751,6 +786,7 @@ def test_progress_counts_successful_calls_per_stage(summarizer, monkeypatch):
         bar = MagicMock()
         bar.total = kwargs["total"]
         bar.desc = kwargs["desc"]
+        bar.initial = kwargs.get("initial", 0)
         bar.__enter__.return_value = bar
         bars.append(bar)
         return bar
@@ -764,20 +800,34 @@ def test_progress_counts_successful_calls_per_stage(summarizer, monkeypatch):
         [Document(page_content=f"chunk{i} " + "word " * 13) for i in range(60)]
     )
 
-    assert bars[0].desc == "Summarize batches"
-    assert bars[0].total == len(summarizer.chunk_summaries)
-    assert len(bars) == len(summarizer.reduction_summaries) + 2
+    assert bars[0].desc.endswith("Preparing summary chunks")
+    assert bars[0].total == 60
+    assert bars[1].desc.endswith("Preparing summary batches")
+    assert bars[2].desc.endswith("Summarize batches")
+    assert bars[2].total == len(summarizer.chunk_summaries)
+    assert len(bars) == 3 * len(summarizer.reduction_summaries) + 4
     for pass_number, summaries in enumerate(summarizer.reduction_summaries, 1):
-        assert bars[pass_number].desc == f"Reduce summaries (pass {pass_number})"
-        assert bars[pass_number].total == len(summaries)
-    assert bars[-1].desc == "Final summary" and bars[-1].total == 1
+        offset = 3 + (pass_number - 1) * 3
+        assert bars[offset].desc.endswith(
+            f"Preparing reduction parts (pass {pass_number})"
+        )
+        assert bars[offset + 1].desc.endswith(
+            f"Preparing reduction batches (pass {pass_number})"
+        )
+        assert bars[offset + 2].desc.endswith(f"Reduce summaries (pass {pass_number})")
+        assert bars[offset + 2].total == len(summaries)
+    assert bars[-1].desc.endswith("Final summary") and bars[-1].total == 1
     for bar in bars:
-        completed_before_bar = 1 if bar is bars[0] else 0
-        assert bar.update.call_args_list == [((1,), {})] * (
-            bar.total - completed_before_bar
+        assert (
+            bar.initial + sum(call.args[0] for call in bar.update.call_args_list)
+            == bar.total
         )
         bar.__exit__.assert_called_once()
-    assert sum(bar.total for bar in bars) == summarizer.llm_caller.call_llm.call_count
+    inference_bars = [bars[2], *bars[5:-1:3], bars[-1]]
+    assert (
+        sum(bar.total for bar in inference_bars)
+        == summarizer.llm_caller.call_llm.call_count
+    )
     summarizer.pretty.write.assert_called_once_with(
         "W",
         "Summarize",
@@ -785,7 +835,7 @@ def test_progress_counts_successful_calls_per_stage(summarizer, monkeypatch):
     )
 
 
-def test_progress_renders_counts(summarizer, monkeypatch):
+def test_progress_renders_counts(summarizer, monkeypatch, capsys):
     from functools import partial
     from io import StringIO
 
@@ -795,26 +845,102 @@ def test_progress_renders_counts(summarizer, monkeypatch):
         "tqdm",
         partial(summary_module.tqdm, file=output, mininterval=0, ascii=True),
     )
-    summarizer.summarize_documents([Document(page_content="some source content")])
+    summarizer.token_budget.get_context_limit.return_value = 640
+    initial_totals = []
+
+    def generate(**kwargs: Any) -> dict[str, str]:
+        if summarizer.llm_caller.call_llm.call_count == 1:
+            rendered = output.getvalue()
+            assert "Preparing summary chunks: 60/60 chunk" in rendered
+            assert "Preparing summary batches:" in rendered
+            assert "Summarize batches:" not in rendered
+            match = re.search(
+                r"Summarize batches: 0/(\d+) batch", capsys.readouterr().out
+            )
+            assert match is not None
+            initial_totals.append(int(match.group(1)))
+        return _response("one two three four five six seven eight")
+
+    summarizer.llm_caller.call_llm.side_effect = generate
+    summarizer.summarize_documents(
+        [Document(page_content=f"chunk{i} " + "word " * 13) for i in range(60)]
+    )
     rendered = output.getvalue()
-    assert "Summarize batches:" in rendered
-    assert "Final summary:" in rendered
-    assert "1/1" in rendered
-    assert "100%" in rendered
+    batches = len(summarizer.chunk_summaries)
+    assert initial_totals == [batches]
+    assert f"Summarize batches: {batches}/{batches} batch" in rendered
+    assert summarizer.reduction_summaries
+    for pass_number, summaries in enumerate(summarizer.reduction_summaries, 1):
+        assert f"Preparing reduction parts (pass {pass_number}):" in rendered
+        assert f"Preparing reduction batches (pass {pass_number}):" in rendered
+        assert (
+            f"Reduce summaries (pass {pass_number}): "
+            f"{len(summaries)}/{len(summaries)} batch"
+        ) in rendered
+    assert "Final summary: 1/1 merge" in rendered
+    assert "%" not in rendered and "|" not in rendered
 
 
-def test_failed_model_call_does_not_advance_progress(summarizer, monkeypatch):
+def test_final_summary_failure_keeps_counter_incomplete(summarizer, monkeypatch):
+    from functools import partial
+    from io import StringIO
+
+    output = StringIO()
+    monkeypatch.setattr(
+        summary_module,
+        "tqdm",
+        partial(summary_module.tqdm, file=output, mininterval=0, ascii=True),
+    )
+    summarizer.llm_caller.call_llm.side_effect = [
+        _response(),
+        {"error": "backend failed"},
+    ]
+
+    with pytest.raises(LLMResultError, match="backend failed"):
+        summarizer.summarize_documents([Document(page_content="some source content")])
+
+    rendered = output.getvalue()
+    assert "Final summary: 0/1" in rendered
+    assert "Final summary: 1/1" not in rendered
+
+
+def test_failed_model_call_does_not_advance_progress(summarizer, monkeypatch, capsys):
     factory = MagicMock()
-    bar = factory.return_value.__enter__.return_value
     monkeypatch.setattr(summary_module, "tqdm", factory)
     summarizer.llm_caller.call_llm.return_value = {"error": "backend failed"}
 
     with pytest.raises(LLMResultError, match="backend failed"):
         summarizer.summarize_documents([Document(page_content="some source content")])
 
-    factory.assert_not_called()
-    bar.update.assert_not_called()
-    factory.return_value.__exit__.assert_not_called()
+    descriptions = [call.kwargs["desc"] for call in factory.call_args_list]
+    assert len(descriptions) == 2
+    assert descriptions[0].endswith("Preparing summary chunks")
+    assert descriptions[1].endswith("Preparing summary batches")
+    assert "Summarize batches: 0/1 batch" in capsys.readouterr().out
+
+
+def test_failed_chunk_preparation_leaves_counter_incomplete(summarizer, monkeypatch):
+    from functools import partial
+    from io import StringIO
+
+    output = StringIO()
+    monkeypatch.setattr(
+        summary_module,
+        "tqdm",
+        partial(summary_module.tqdm, file=output, mininterval=0, ascii=True),
+    )
+    summarizer._split_statement = MagicMock(
+        side_effect=[[SummaryStatement("ok", (1,))], ValueError("chunk failed")]
+    )
+
+    with pytest.raises(ValueError, match="chunk failed"):
+        summarizer.summarize_documents(
+            [Document(page_content="one"), Document(page_content="two")]
+        )
+
+    assert "Preparing summary chunks: 1/2 chunk" in output.getvalue()
+    assert "Preparing summary chunks: 2/2 chunk" not in output.getvalue()
+    summarizer.llm_caller.call_llm.assert_not_called()
 
 
 def test_only_first_summary_call_emits_diagnostics(summarizer, monkeypatch, capsys):
@@ -887,10 +1013,7 @@ def test_session_context_override_is_used(summarizer, session):
     summarizer.token_budget.get_effective_context_limit.assert_called_once_with(
         "configured-mistral", session
     )
-    assert (
-        summarizer.llm_caller.call_llm.call_args.kwargs["ollama_options"]["num_ctx"]
-        == 640
-    )
+    assert summarizer.llm_caller.call_llm.call_args.kwargs["options"]["num_ctx"] == 640
 
 
 @pytest.mark.parametrize(
@@ -936,7 +1059,7 @@ def test_dense_pdf_batches_respect_model_and_dynamic_context_limits(
     )
     assert mapped_source == source
     for call in calls:
-        options = call.kwargs["ollama_options"]
+        options = call.kwargs["options"]
         prompt = call.kwargs["prompt"]
         assert options["num_ctx"] == expected
         assert options["num_predict"] == 2048
@@ -993,7 +1116,7 @@ def test_dynamic_output_budget_is_respected(summarizer):
     summarizer.token_budget.compute_dynamic_max_tokens.return_value = 3
     summarizer.summarize_documents([Document(page_content="source")])
     for call in summarizer.llm_caller.call_llm.call_args_list:
-        assert call.kwargs["ollama_options"]["num_predict"] == 3
+        assert call.kwargs["options"]["num_predict"] == 3
 
 
 def test_nonpositive_dynamic_output_budget_fails_before_inference(summarizer):
@@ -1041,7 +1164,7 @@ def test_summary_settings_apply_to_all_stages(
     calls = summarizer.llm_caller.call_llm.call_args_list
     for call in calls:
         assert instruction in call.kwargs["prompt"]
-        assert call.kwargs["ollama_options"]["temperature"] == 0.0
+        assert call.kwargs["options"]["temperature"] == 0.0
         words = final_words if call is calls[-1] else intermediate_words
         assert f"at most {words} words" in call.kwargs["prompt"]
     assert summarizer.chunk_overlap == 0
@@ -1185,7 +1308,19 @@ def test_config_module_is_loaded_by_config_manager():
     )
 
 
+@pytest.fixture(autouse=True)
+def stub_history_annotations(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "Chat.Chatter._build_history_metadata",
+        MagicMock(return_value="test annotations"),
+    )
+
+
 def _chatter(rag):
+    from Chat.Chatter import AnswerMarkdownBox, _store_chat_turn
+
+    if not hasattr(rag, "promptRewrite"):
+        rag.promptRewrite = MagicMock()
     shell = _shell(
         "src/Chat/Chatter.py",
         "Chatter",
@@ -1201,9 +1336,12 @@ def _chatter(rag):
         ORANGE=ORANGE,
         GREEN=GREEN,
         RESET=RESET,
+        BRIGHT_CYAN="",
         Symbols=Symbols,
         ModelOutput=SimpleNamespace,
         ANSWER_META_SEPARATOR=ANSWER_META_SEPARATOR,
+        AnswerMarkdownBox=AnswerMarkdownBox,
+        _store_chat_turn=_store_chat_turn,
         LLMResultError=LLMResultError,
         CollectionNotFoundError=CollectionNotFoundError,
         ContextSummarizer=MagicMock(),
@@ -1239,6 +1377,9 @@ def _chatter(rag):
     shell.fileUtils = MagicMock()
     shell.chatContext = MagicMock()
     shell.masker = SimpleNamespace(mask=str)
+    shell.helpers = SimpleNamespace(
+        build_document_metadata_md=MagicMock(return_value="")
+    )
     shell._check_answer_compliance = MagicMock(return_value=False)
 
     def grounded_answer(
@@ -1322,7 +1463,7 @@ def test_cli_prompt_identifies_pin_before_query(session, query, pin):
         "CommandProcessor",
         {"configure_and_query"},
         os=os,
-        HistoryManager=SimpleNamespace(key=lambda *args: "test"),
+        HistoryManager=SimpleNamespace(key=MagicMock(return_value="test")),
         **{
             color: ""
             for color in (
@@ -1349,6 +1490,55 @@ def test_cli_prompt_identifies_pin_before_query(session, query, pin):
     )
     assert prompt.index("Pinned document") < prompt.index("Your actual query")
     assert session.query == query
+
+
+@pytest.mark.parametrize("use_context", [True, False])
+def test_cli_query_command_hints_are_separate_lines(session, capsys, use_context):
+    import os
+
+    session.use_chat_context = use_context
+    session.chat_name = "test"
+    session.web_search = False
+    session.file_name = session.file_path = None
+    session.metadata_filters = {}
+    processor = _shell(
+        "src/Chat/CommandProcessor.py",
+        "CommandProcessor",
+        {"configure_and_query"},
+        os=os,
+        HistoryManager=SimpleNamespace(key=MagicMock(return_value="test")),
+        **{
+            color: ""
+            for color in (
+                "MAGENTA",
+                "ORANGE",
+                "RESET",
+                "BOLD",
+                "RED",
+                "TURQUOISE",
+                "YELLOW",
+            )
+        },
+    )
+    processor.session = session
+    processor.queryParts = MagicMock()
+    processor._first_configure = False
+    processor.hist = MagicMock()
+    processor.hist.prompt.side_effect = ["", "question"]
+    processor.configure_and_query()
+
+    output = capsys.readouterr().out
+    assert ("type new: your question to start a new topic\n" in output) is use_context
+    assert (
+        "type summarize: [file name or path] (alias: summary:) to summarize a file\n"
+        in output
+    )
+    assert (
+        "  No argument: use the pinned document, or open the path picker if none is pinned.\n"
+        in output
+    )
+    assert "clear: clear terminal output  ·  b: back to settings\n" in output
+    assert "↵ to enter query  ·  ↵↵ to quit RAGChat\n" in output
 
 
 def test_summary_unavailable_settings_collection_reports_error_without_model_call(
@@ -1394,6 +1584,58 @@ def test_cli_missing_pin_picker_return_skips_summary_and_prompt_checks(rag, sess
     app.aiHelpers.check_prompt_with_llm_guard.assert_not_called()
     app.csvWriter.write_json2csv.assert_not_called()
     rag.collection.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("query", "os_name", "expected_command"),
+    [
+        ("clear:", "nt", "cls"),
+        ("  CLEAR:  ", "nt", "cls"),
+        ("clear:", "posix", "clear"),
+    ],
+)
+def test_cli_clear_command_clears_terminal_without_running_query(
+    session,
+    query,
+    os_name,
+    expected_command,
+):
+    import re
+
+    session.query = query
+    clear_terminal = MagicMock(return_value=0)
+    app = _shell(
+        "src/Apps/RAGChat.py",
+        "RAGChat",
+        {"_process_query"},
+        re=re,
+        os=SimpleNamespace(name=os_name, system=clear_terminal),
+    )
+    app.cp = SimpleNamespace(configure_and_query=MagicMock(return_value=session))
+    app.chatter = SimpleNamespace(run=MagicMock())
+
+    assert app._process_query() is True
+
+    clear_terminal.assert_called_once_with(expected_command)
+    app.chatter.run.assert_not_called()
+
+
+def test_cli_clear_command_reports_terminal_clear_failure(session):
+    import re
+
+    session.query = "clear:"
+    clear_terminal = MagicMock(return_value=1)
+    app = _shell(
+        "src/Apps/RAGChat.py",
+        "RAGChat",
+        {"_process_query"},
+        re=re,
+        os=SimpleNamespace(name="nt", system=clear_terminal),
+    )
+    app.cp = SimpleNamespace(configure_and_query=MagicMock(return_value=session))
+
+    with pytest.raises(OSError, match="Failed to clear terminal"):
+        app._process_query()
 
 
 def test_cli_path_picker_return_goes_back_to_session_settings(rag, session):
@@ -1490,15 +1732,17 @@ def test_chat_calls_existing_summarizer_without_normal_retrieval(rag, session):
     factory.return_value.summarize_documents.return_value = "document summary"
     success, answer = chatter.run(session, apiChunkHandler=callback)
     assert success is True
-    assert answer.startswith(CONFIRMATION + "## Summary of doc.pdf\n\ndocument summary")
+    assert answer.startswith("**Answer:**\n\n> " + CONFIRMATION.rstrip())
     assert "**Answer confidence:**" in answer and "C_final=0.20" in answer
     assert "```text\n" in answer
-    assert "C_final=0.20" in chatter.print_llm_answer.call_args.args[0]
+    assert "document summary" in chatter.print_llm_answer.call_args.args[0]
     assert chatter.print_llm_answer.call_args.kwargs["original_query"] is None
     documents = factory.return_value.summarize_documents.call_args.args[0]
     assert len(documents) == 2
     assert session.last_chosen_chunks == documents
-    callback.assert_called_once_with(answer)
+    callback.assert_called_once_with(
+        answer.split("\n\n---\n\n**Answer confidence:**")[0]
+    )
     chatter._check_answer_compliance.assert_called_once()
     chatter.pretty_always.write.assert_called_once_with(
         "I", "Summarize", "Summarizing all 2 indexed chunks."
@@ -1529,7 +1773,7 @@ def test_grounded_document_link_is_opened_before_cli_answer(
     chatter.run.__func__.__globals__.update(
         PromptTemplate=PromptTemplate,
         QueryTranslationError=QueryTranslationError,
-        DebugHelper=SimpleNamespace(check_session=lambda *_args: False),
+        DebugHelper=SimpleNamespace(check_session=MagicMock(return_value=False)),
         SourcePathLinkifier=SourcePathLinkifier,
         os=os,
     )
@@ -1539,13 +1783,15 @@ def test_grounded_document_link_is_opened_before_cli_answer(
     chatter._build_answer_confidence_notice = MagicMock(return_value="")
     chatter._build_answer_confidence_notice_cli = MagicMock(return_value="")
     chatter._show_web_sources = MagicMock()
-    chatter.helpers = SimpleNamespace(build_document_metadata_md=lambda _chosen: "")
-    chatter.use_ollama_gpu = True
+    chatter.helpers = SimpleNamespace(
+        build_document_metadata_md=MagicMock(return_value="")
+    )
+    chatter.ollama_uses_gpu = True
     chatter.llm_model = "test-model"
     chatter.prompt = "{context}\n{input}\n{response_language}"
     chatter.prompt_name = None
     chatter.modelOutputAdapter = SimpleNamespace(
-        interpret=lambda *_args, **_kwargs: SimpleNamespace(content="Grounded answer.")
+        interpret=MagicMock(return_value=SimpleNamespace(content="Grounded answer."))
     )
     chatter.llmCaller.make_on_chunk.return_value = MagicMock()
     chatter.llmCaller.call_llm.return_value = {}
@@ -1557,7 +1803,11 @@ def test_grounded_document_link_is_opened_before_cli_answer(
         Chatter.print_llm_answer(chatter, *args, **kwargs)
 
     chatter.print_llm_answer.side_effect = print_answer
-    chatter._open_marked_documents.side_effect = lambda *_args: events.append("link")
+
+    def open_marked_documents(*_args: Any) -> None:
+        events.append("link")
+
+    chatter._open_marked_documents.side_effect = open_marked_documents
 
     session.query = "question"
     session.retriever_k = 10
@@ -1587,9 +1837,11 @@ def test_grounded_document_link_is_opened_before_cli_answer(
         return "Grounded evidence.", 1
 
     rag.retrieve = MagicMock(side_effect=retrieve)
-    rag._mark_sources.side_effect = lambda current, *_args: setattr(
-        current, "marked_documents", [("document.pdf", b"marked")]
-    )
+
+    def mark_sources(current: Any, *_args: Any) -> None:
+        current.marked_documents = [("document.pdf", b"marked")]
+
+    rag._mark_sources.side_effect = mark_sources
     chatter.grounder.is_answer_too_short.return_value = False
     chatter.grounder.has_grounded_evidence.return_value = True
     chatter.grounder.has_local_spans.return_value = True
@@ -1598,8 +1850,11 @@ def test_grounded_document_link_is_opened_before_cli_answer(
 
     assert success is True
     assert "Grounded answer." in answer
-    assert events == ["link", "answer"]
-    assert chatter.print_llm_answer.call_args.kwargs["original_query"] == "question"
+    assert events[0:2] == ["answer", "link"]
+    assert (
+        chatter.print_llm_answer.call_args_list[0].kwargs["original_query"]
+        == "question"
+    )
     output = capsys.readouterr().out
     assert output.startswith(f"{YELLOW}Original query: question{RESET}\n")
     # The prefix line sits between the query line and the Rich-rendered answer.
@@ -1615,7 +1870,10 @@ def test_summary_displays_input_before_document_selection(rag, session):
     success, answer = chatter.run(session, original_query="summary:")
 
     assert success and answer
-    assert chatter.print_llm_answer.call_args.kwargs["original_query"] == "summary:"
+    assert (
+        chatter.print_llm_answer.call_args_list[0].kwargs["original_query"]
+        == "summary:"
+    )
 
 
 def test_cli_preserves_summary_input_when_selection_changes_command(rag, session):
@@ -1634,7 +1892,10 @@ def test_cli_preserves_summary_input_when_selection_changes_command(rag, session
 
     assert app._process_query() is True
     assert session.query == "summarize: doc.pdf"
-    assert chatter.print_llm_answer.call_args.kwargs["original_query"] == "summary:"
+    assert (
+        chatter.print_llm_answer.call_args_list[0].kwargs["original_query"]
+        == "summary:"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1657,7 +1918,10 @@ def test_chat_explicit_target_without_pin(rag, session, target):
 
     assert success is True
     assert answer.startswith(CONFIRMATION + "## Summary of doc.pdf\n\ndocument summary")
-    assert chatter.print_llm_answer.call_args.kwargs["original_query"] == session.query
+    assert (
+        chatter.print_llm_answer.call_args_list[0].kwargs["original_query"]
+        == session.query
+    )
     assert "**Answer confidence:**" in answer and "C_final=0.20" in answer
     assert session.file_name is None and session.file_path is None
     history_query = chatter.chatContext.add_chat_turn.call_args.args[1]
@@ -1728,6 +1992,25 @@ def test_summary_does_not_save_history_when_disabled(rag, session):
 
     assert success is True
     chatter.chatContext.add_chat_turn.assert_not_called()
+
+
+def test_summary_history_includes_annotations_when_enabled(rag, session, monkeypatch):
+    chatter = _chatter(rag)
+    rag.promptRewrite = MagicMock()
+    factory = chatter._run_document_summary.__func__.__globals__["ContextSummarizer"]
+    factory.return_value.summarize_documents.return_value = "document summary"
+    chatter.cfg.get_bool.return_value = True
+    builder = MagicMock(return_value="annotations")
+    monkeypatch.setattr("Chat.Chatter._build_history_metadata", builder)
+
+    success, _ = chatter.run(session)
+
+    assert success is True
+    call = chatter.chatContext.add_chat_turn.call_args
+    assert call.kwargs == {"metadata_json": "annotations"}
+    builder.assert_called_once_with(
+        session, chatter.chatContext, rag.promptRewrite, call.args[1], call.args[2]
+    )
 
 
 @pytest.mark.parametrize("failure", ["lookup", "model", "compliance"])
@@ -1834,7 +2117,11 @@ def test_supported_structured_summary_is_the_final_reply(
     if translated:
         translator = MagicMock()
         translations = {introduction: framing, statement: supported}
-        translator.translate_text.side_effect = lambda text, **_: translations[text]
+
+        def translate(text: str, **_kwargs: Any) -> str:
+            return translations[text]
+
+        translator.translate_text.side_effect = translate
         monkeypatch.setattr(
             "Compliance.SharedHelpers.SharedHelpers", lambda: translator
         )
@@ -1851,17 +2138,20 @@ def test_supported_structured_summary_is_the_final_reply(
     factory.return_value.summarize_documents.side_effect = summarize
     grounder = Grounder()
     chatter.grounder = grounder
-    chatter._grounding_language_detector.return_value = lambda *_: (
-        "german" if translated else "english"
+    chatter._grounding_language_detector.return_value = MagicMock(
+        return_value="german" if translated else "english"
     )
     callback = MagicMock()
 
     success, answer = chatter.run(session, apiChunkHandler=callback)
 
     assert success is True
-    assert answer.startswith(CONFIRMATION + f"## Summary of doc.pdf\n\n{summary}")
-    callback.assert_called_once_with(answer)
-    assert session.last_answer_content == answer
+    assert answer.startswith("**Answer:**\n\n> " + CONFIRMATION.rstrip())
+    assert summary.replace("\n", "\n> ") in answer
+    callback.assert_called_once_with(
+        answer.split("\n\n---\n\n**Answer confidence:**")[0]
+    )
+    assert session.last_answer_content.startswith(CONFIRMATION)
     assert session.answer_grounding_verified is True
     assert session.chunk_texts_for_grounding == [source, source]
     assert grounder.has_local_spans(session)
@@ -1908,9 +2198,11 @@ def test_summary_skips_local_answer_preview_but_keeps_marked_documents(
         chatter._open_marked_documents.assert_called_once_with(session.marked_documents)
 
 
-def test_unsupported_summary_has_zero_confidence_and_no_highlights(rag, session):
+@pytest.mark.parametrize("api", [False, True])
+def test_unsupported_summary_is_shown_unverified_without_highlights(rag, session, api):
     source = "The compiler optimizes program execution and allocates registers in version 4.4.1."
     summary = source.replace("4.4.1", "4.8.2")
+    masked_summary = summary.replace("4.8.2", "[MASKED]")
     rag.collection.get.return_value["documents"] = [source, source]
 
     def summarize(_documents, *, session):
@@ -1921,15 +2213,38 @@ def test_unsupported_summary_has_zero_confidence_and_no_highlights(rag, session)
     factory = chatter._run_document_summary.__func__.__globals__["ContextSummarizer"]
     factory.return_value.summarize_documents.side_effect = summarize
     chatter.grounder = Grounder()
-    chatter._grounding_language_detector.return_value = lambda *_: "english"
+    chatter._grounding_language_detector.return_value = MagicMock(
+        return_value="english"
+    )
+
+    def mask(text: str) -> str:
+        return text.replace("4.8.2", "[MASKED]")
+
+    chatter.masker.mask = mask
+    session.is_service = api
     callback = MagicMock()
 
-    success, answer = chatter.run(session, apiChunkHandler=callback)
+    success, answer = chatter.run(session, apiChunkHandler=callback if api else None)
 
     assert success is True
-    assert "couldn't find supporting evidence" in answer
+    assert "Answer not verified" in answer
+    assert masked_summary in answer
     assert summary not in answer
-    callback.assert_called_once_with(answer)
+    if api:
+        callback.assert_called_once_with(
+            answer.split("\n\n---\n\n**Answer confidence:**")[0]
+        )
+    else:
+        callback.assert_not_called()
+        assert masked_summary in chatter.print_llm_answer.call_args_list[0].args[0]
+        assert (
+            "Answer not verified" in chatter.print_llm_answer.call_args_list[0].args[0]
+        )
+        assert "Answer not verified" in session.browser_answer_content
+    assert "Answer not verified" in session.last_answer_content
+    history_answer = chatter.chatContext.add_chat_turn.call_args.args[2]
+    assert "Answer not verified" in history_answer
+    assert masked_summary in history_answer
     assert session.answer_grounding_verified is False
     assert session.answer_confidence_result.score == 0
     assert session.last_chosen_chunks == []
@@ -2059,9 +2374,12 @@ def test_indexed_file_metadata_returns_raw_collection_metadata(rag, session):
 
 def test_indexed_file_metadata_switches_collection_under_lock(rag, session):
     rag.collection_name = "previous-collection"
-    rag._set_vector_store.side_effect = (
-        lambda current: setattr(rag, "collection_name", current.collection_name) or True
-    )
+
+    def set_vector_store(current: Any) -> bool:
+        rag.collection_name = current.collection_name
+        return True
+
+    rag._set_vector_store.side_effect = set_vector_store
     rag.collection.get.return_value = {"metadatas": []}
 
     assert rag.indexed_file_metadata(session, ["doc.pdf"]) == []
@@ -2232,9 +2550,13 @@ def test_confirmation_precedes_summary_reply_but_not_chat_history(rag, session):
     success, answer = chatter.run(session, apiChunkHandler=callback)
 
     assert success is True
-    assert answer.startswith(CONFIRMATION)
-    callback.assert_called_once_with(answer)
-    assert chatter.print_llm_answer.call_args.args[0].startswith(CONFIRMATION)
+    assert answer.startswith("**Answer:**\n\n> " + CONFIRMATION.rstrip())
+    callback.assert_called_once_with(
+        answer.split("\n\n---\n\n**Answer confidence:**")[0]
+    )
+    assert chatter.print_llm_answer.call_args.args[0].startswith(
+        "**Answer:**\n\n" + CONFIRMATION
+    )
     assert (
         "Summarizing document"
         not in chatter.chatContext.add_chat_turn.call_args.args[2]

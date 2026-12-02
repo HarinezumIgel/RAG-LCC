@@ -48,17 +48,17 @@ class LLMCaller:
         return json.dumps(obj, default=str)
 
     def make_on_chunk(
-        self, ollama_options: dict[str, Any]
+        self, options: dict[str, Any]
     ) -> Callable[[Dict[str, str]], None]:
         """
         Create a callback that receives each parsed chunk and has access
-        to the Ollama options dict (temperature, num_predict, top_k, top_p, etc.).
+        to the options dict (temperature, num_predict, top_k, top_p, etc.).
         This factory allows binding request parameters into the callback closure.
         """
 
         def _on_chunk(chunk: Dict[str, str]) -> None:
             # Reference parameters in closure to prevent Python optimization
-            _ = (chunk, ollama_options)
+            _ = (chunk, options)
             # Users can override with custom callback
 
         return _on_chunk
@@ -184,7 +184,7 @@ class LLMCaller:
         self,
         model: str,
         prompt: str,
-        ollama_options: dict[str, Any],
+        options: dict[str, Any],
         *,
         answer_is_json: bool = True,
         template_name: str | None = None,
@@ -209,8 +209,8 @@ class LLMCaller:
 
         # Extract token-budget inputs from the options dict; _resolve_token_budget
         # will rewrite them with authoritative values.
-        max_output_tokens: int = int(ollama_options.pop("num_predict", 0))
-        context_size: int | None = ollama_options.pop("num_ctx", None)
+        max_output_tokens: int = int(options.pop("num_predict", 0))
+        context_size: int | None = options.pop("num_ctx", None)
         if context_size is not None:
             context_size = int(context_size)
 
@@ -224,14 +224,11 @@ class LLMCaller:
         )
 
         # Write resolved values back into options.
-        # Ollama expects sampling knobs inside "options", not at top level.
+        # Ollama expects sampling knobs inside "options"; vLLM maps them to its API.
         # num_predict = output tokens; num_ctx = KV-cache / context window size.
-        # Without num_ctx Ollama defaults to 2048 regardless of model capacity.
         # All other keys (temperature, top_k, top_p, seed, mirostat, …) pass through.
-        ollama_options["num_predict"] = max_output_tokens
-        ollama_options["num_ctx"] = resolved_ctx
-
-        options: dict[str, Any] = ollama_options
+        options["num_predict"] = max_output_tokens
+        options["num_ctx"] = resolved_ctx
 
         payload: dict[str, Any] = adapter.build_payload(
             model,
@@ -247,7 +244,7 @@ class LLMCaller:
 
         try:
             # Main request/streaming logic
-            if DebugHelper.check(self.cfg, 30):
+            if DebugHelper.check(self.cfg, 3000):
                 self.pretty.write(
                     "I",
                     "Call LLM",
@@ -274,7 +271,7 @@ class LLMCaller:
                 f"start inference model={model!r} stage={stage!r}",
             )
             # Log request details for debugging
-            if DebugHelper.check(self.cfg, 80):
+            if DebugHelper.check(self.cfg, 8000):
                 self.pretty.write("D", f"{provider_label} REQUEST URL", f"{base_url}")
                 self.pretty.write(
                     "D", f"{provider_label} REQUEST HEADERS", f"{self.redact(headers)}"
@@ -294,7 +291,7 @@ class LLMCaller:
                 stream=streaming,
                 timeout=timeout,
             )
-            if DebugHelper.check(self.cfg, 80):
+            if DebugHelper.check(self.cfg, 8000):
                 self.pretty.write("D", "LLM RESPONSE STATUS", f"{resp.status_code}")
                 self.pretty.write("D", "LLM RESPONSE HEADERS", f"{dict(resp.headers)}")
             resp.raise_for_status()
@@ -324,7 +321,7 @@ class LLMCaller:
                 raw_acc += raw_line + "\n"
                 if len(first_lines) < MAX_DEBUG_LINES:
                     first_lines.append(raw_line)
-                if DebugHelper.check(self.cfg, 100):
+                if DebugHelper.check(self.cfg, 10000):
                     if isinstance(chunk, str):
                         self.pretty.write(
                             "D", f"STREAM RAW LINE {len(raw_line)} bytes", f"{raw_line}"
@@ -376,7 +373,7 @@ class LLMCaller:
                         )
                         label_normalized = label.replace(" ", "")
                         candidate_label = label_normalized
-                        if DebugHelper.check(self.cfg, 80):
+                        if DebugHelper.check(self.cfg, 8000):
                             self.pretty.write(
                                 "D", "Detected classifier label", f"{candidate_label}"
                             )
@@ -384,14 +381,14 @@ class LLMCaller:
                         break
 
                     if chunk_dict.get("done") is True:
-                        if DebugHelper.check(self.cfg, 80):
+                        if DebugHelper.check(self.cfg, 8000):
                             self.pretty.write(
                                 "D", "Stream signaled done", f"{repr(content_acc)}"
                             )
                         break
 
             # Log first few raw lines for debugging
-            if DebugHelper.check(self.cfg, 80):
+            if DebugHelper.check(self.cfg, 8000):
                 self.pretty.write(
                     "D",
                     "First few lines",

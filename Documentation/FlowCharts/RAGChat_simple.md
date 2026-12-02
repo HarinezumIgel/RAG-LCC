@@ -6,7 +6,7 @@ flowchart LR
     B -- Yes --> S["Select and summarize document"]
     B -- No --> C{"Prompt checks pass?"}
     C -- No --> X["Reject"]
-    C -- Yes --> D["Normalize and optionally rewrite query"]
+    C -- Yes --> D["Resolve references; optionally split<br/>and normalize retrieval queries"]
     D --> E{"Retrieval gates pass?"}
     E -- No --> Y["Clarification / no results"]
     E -- Yes --> F["Retrieve enabled local and web sources"]

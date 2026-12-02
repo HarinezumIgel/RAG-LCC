@@ -10,6 +10,7 @@ from chromadb.api import Collection  # type: ignore[attr-defined]
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
 
+from AI.AIHelpers import AIHelpers
 from AI.ModelsCache import ModelsCache
 from AI.TokenBudget import TokenBudget
 from Chat.ChatContext import ChatContext
@@ -17,8 +18,8 @@ from Chat.ConfidenceEvaluator import ConfidenceEvaluator
 from Chat.DocumentMarkingService import DocumentMarkingService
 from Chat.FileSelector import FileSelector
 from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
-from Chat.PromptRewrite import PromptRewrite
-from Chat.QueryNormalizer import QueryNormalizer
+from Chat.Query.PromptRewrite import PromptRewrite
+from Chat.Query.QueryNormalizer import QueryNormalizer
 from Chat.RetrievalContextBuilder import RetrievalContextBuilder
 from Chat.RetrievalGate import RetrievalGate
 from Chat.RetrievalReranker import RetrievalReranker
@@ -86,6 +87,7 @@ class RAGChatImpl(
         self.helperInstance: Helpers = helpers or Helpers()
         self.chromaDBHelper: ChromaDBHelper = ChromaDBHelper()
         self.chatContext: ChatContext = ChatContext()
+        self.aiHelpers: AIHelpers = AIHelpers()
         self.promptRewrite: PromptRewrite = PromptRewrite()
         self.retrievalGate: RetrievalGate = RetrievalGate()
         self.models_cache: ModelsCache = ModelsCache()
@@ -203,7 +205,7 @@ class RAGChatImpl(
         # Load Chroma client and collection from persisted directory
         self.client, self.collection = (
             self.chromaDBHelper.get_chroma_client_and_collection(
-                self.persist_directory, self.collection_name
+                self.persist_directory, self.collection_name, create_if_missing=False
             )
         )
         # Initialize vector store with cosine similarity metric
@@ -523,7 +525,7 @@ class RAGChatImpl(
         )
 
     def _print_graph_debug(self, docs: list[Any]) -> None:
-        """Print graph retrieval debug table (shown at debug_level >= 30)."""
+        """Print graph retrieval debug table (shown at debug_level >= 3000)."""
         self._print_single_score_retriever_debug(
             docs,
             channel="Graph",
@@ -566,7 +568,7 @@ class RAGChatImpl(
             )
 
     def _print_regex_debug(self, docs: list[Any]) -> None:
-        """Print regex retrieval debug table (shown at debug_level >= 30)."""
+        """Print regex retrieval debug table (shown at debug_level >= 3000)."""
         header = "{:>6}  {:>12}  {:>8}  {:>8}  {:>24}   {}"
         row = "{:>6}  {:>12.4f}  {:>8}  {:>8}  {:>24}   {}"
         self.pretty.write(
@@ -622,7 +624,7 @@ class RAGChatImpl(
             self.pretty.write("D", tag, row.format("DROP", i, score, url, snip))
 
     def _print_web_debug(self, docs: list[Any]) -> None:
-        """Print web retrieval debug table (shown at debug_level >= 10)."""
+        """Print web retrieval debug table (shown at debug_level >= 1000)."""
         self._print_single_score_retriever_debug(
             docs,
             channel="Web",

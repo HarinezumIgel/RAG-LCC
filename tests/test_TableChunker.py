@@ -3,7 +3,7 @@
 
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from docx import Document as WordDocument
@@ -15,7 +15,10 @@ from transformers import PreTrainedTokenizerFast
 
 from Algos.Masker import Masker
 from Algos.UnicodeNormalizer import UnicodeNormalizer
-from Commons.Exceptions import DataProcessingError
+from Commons.Exceptions import DataProcessingError, DocumentsDirError
+from Gui.Colors import BRIGHT_BLUE, RESET
+from Gui.Symbols import Symbols
+from Helpers.Helpers import Helpers
 from Pipeline.LoadAndClassifyProcessor import LoadAndClassifyProcessor
 from Strategies.Chunkers.HeadingChunker import HeadingChunker
 from Strategies.Chunkers.PdfPageChunker import PdfPageChunker
@@ -26,6 +29,29 @@ from Strategies.Chunkers.SlidingWindowChunker import SlidingWindowChunker
 from Strategies.Chunkers.TableChunker import DocumentBlock, TableChunker
 from Strategies.DocumentIngestionStrategy import DocumentIngestionStrategy
 from Strategies.StrategyType import StrategyType
+from OCR import PictureOCRBlock
+from langchain_core.documents import Document
+
+
+def test_document_root_rejects_home_shorthand_before_processing(monkeypatch, capsys):
+    from Commons.StartupCommons import StartupCommons
+
+    cfg = MagicMock()
+    cfg.get_str.return_value = "~/documents"
+    processor = object.__new__(LoadAndClassifyProcessor)
+    with pytest.raises(DocumentsDirError, match="Home shorthand") as caught:
+        LoadAndClassifyProcessor.__init__(processor, MagicMock(), cfg=cfg)
+    assert not processor._initialized
+    assert isinstance(caught.value.__cause__, ValueError)
+
+    def die():
+        raise SystemExit(1)
+
+    monkeypatch.setattr(StartupCommons, "_die", die)
+    with pytest.raises(SystemExit):
+        StartupCommons._handle_top_level_exception(caught.value)
+    output = capsys.readouterr().out
+    assert "DOC_DIR" in output and "~/documents" in output and "explicit path" in output
 
 
 @pytest.fixture
@@ -134,6 +160,56 @@ def _pdf_fixture(path: Path, pages=1, merged=False):
         writer.write(stream)
 
 
+def _borderless_text_table_pdf_fixture(
+    path: Path,
+    rows: list[tuple[str, ...]] | None = None,
+    column_xs: tuple[int, ...] = (40, 180),
+):
+    """Write selectable text in aligned columns without drawing table borders."""
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=600, height=800)
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    page[NameObject("/Resources")] = DictionaryObject(
+        {
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
+        }
+    )
+    commands = ["BT /F1 11 Tf 1 0 0 1 40 750 Tm (Follow the procedure below.) Tj ET"]
+    if rows is None:
+        rows = [
+            ("Memory modules", "Installation order"),
+            ("one", "Slot 7"),
+            ("two", "Slot 7 and slot 8"),
+            ("Three", "Slot 7, slot 8, and slot 2"),
+            ("Four", "Slot 7, slot 8, slot 2, and slot 1"),
+            ("Five", "Slot 7, slot 8, slot 2, slot 1, and slot 5"),
+            ("Six", "Slot 7, slot 8, slot 2, slot 1, slot 5, and slot 6"),
+            ("Seven", "Slot 7, slot 8, slot 2, slot 1, slot 5, slot 6, and slot 4"),
+            ("Eight", "Slot 1 to slot 8"),
+        ]
+    for index, row in enumerate(rows):
+        y = 700 - index * 20
+        for x, value in zip(column_xs, row):
+            commands.append(f"BT /F1 11 Tf 1 0 0 1 {x} {y} Tm ({value}) Tj ET")
+    commands.extend(
+        [
+            "BT /F1 11 Tf 1 0 0 1 40 480 Tm (Replacement procedure) Tj ET",
+            "BT /F1 11 Tf 1 0 0 1 40 460 Tm (1. Remove the computer.) Tj ET",
+        ]
+    )
+    stream = DecodedStreamObject()
+    stream.set_data("\n".join(commands).encode("ascii"))
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    with path.open("wb") as output:
+        writer.write(output)
+
+
 def test_real_word_order_identity_headers_and_caption(tmp_path, tokenizer):
     blocks = TableChunker.extract_word(_word_fixture(tmp_path / "tables.docx"))
     tables = [block for block in blocks if block.table_index]
@@ -225,6 +301,76 @@ def test_real_pdf_tables_prose_order_pages_and_no_duplicate_cells(tmp_path, toke
             assert f"PDF page {block.page_number}" in doc.page_content
             assert "Columns: name | birth_date" in doc.page_content
             assert chunker.fits(doc.page_content)
+
+
+def test_real_pdf_borderless_aligned_table_infers_headers(tmp_path, tokenizer):
+    path = tmp_path / "borderless.pdf"
+    _borderless_text_table_pdf_fixture(path)
+
+    blocks = TableChunker.extract_pdf(str(path), MagicMock())
+    tables = [block for block in blocks if block.table_index]
+
+    assert len(tables) == 1
+    table = tables[0]
+    assert table.header_rows == 1
+    assert table.header_source == "inferred"
+    assert table.rows[0] == ("Memory modules", "Installation order")
+    assert len(table.rows) == 9
+    assert "Follow the procedure below." in next(
+        block.text for block in blocks if not block.table_index
+    )
+    after = next(block.text for block in reversed(blocks) if not block.table_index)
+    assert "Replacement procedure" in after
+    assert "Remove the computer" in after
+
+    chunks = TableChunker(tokenizer, 240).chunk_table(table, {})
+    assert all(
+        "Columns: Memory modules | Installation order" in chunk.page_content
+        for chunk in chunks
+    )
+    assert all(chunk.metadata["TableHeaderSource"] == "inferred" for chunk in chunks)
+
+
+@pytest.mark.parametrize(
+    ("column_xs", "rows"),
+    [
+        (
+            (40, 150, 260),
+            [
+                ("Memory modules", "Memory type", "Installation order"),
+                ("one", "DDR5", "Slot 7"),
+                ("two", "DDR5", "Slot 7 and slot 8"),
+            ],
+        ),
+        (
+            (40, 190, 340, 490),
+            [
+                ("Memory modules", "Memory type", "Voltage", "Installation order"),
+                ("one", "DDR5", "12V", "Slot 7"),
+                ("two", "DDR5", "12V", "Slot 7 and slot 8"),
+            ],
+        ),
+    ],
+)
+def test_real_pdf_borderless_tables_support_multiple_columns(
+    tmp_path, tokenizer, column_xs, rows
+):
+    path = tmp_path / "multicolumn.pdf"
+    _borderless_text_table_pdf_fixture(path, rows, column_xs)
+
+    tables = [
+        block
+        for block in TableChunker.extract_pdf(str(path), MagicMock())
+        if block.table_index
+    ]
+
+    assert len(tables) == 1
+    table = tables[0]
+    assert table.rows == tuple(rows)
+    assert table.header_rows == 1
+    expected_header = "Columns: " + " | ".join(rows[0])
+    chunks = TableChunker(tokenizer, 240).chunk_table(table, {})
+    assert all(expected_header in chunk.page_content for chunk in chunks)
 
 
 def test_real_pdf_merged_multirow_header(tmp_path, tokenizer):
@@ -357,6 +503,39 @@ def test_normalization_and_masking_apply_to_cells_and_context(tokenizer):
     assert "ALICE" not in text and "alice" not in text
     assert "[MASKED]" in text
     assert blocks[0].text == "[MASKED]"
+
+
+def test_normalization_message_is_logged_once_per_document():
+    processor = object.__new__(LoadAndClassifyProcessor)
+    processor.pretty = MagicMock()
+    processor.unicode_normalizer = UnicodeNormalizer()
+    processor.masker = MagicMock()
+    processor.masker.mask.side_effect = lambda text: text
+    processor._document_blocks = [
+        DocumentBlock(
+            text="Body",
+            rows=(("Header one", "Header two"), ("Value one", "Value two")),
+            table_index=1,
+            header_rows=1,
+            heading_path="Section",
+            caption="Caption",
+        )
+    ]
+    processor._picture_ocr_blocks = []
+    processor._chunker_preserves_newlines = MagicMock(return_value=False)
+    processor._make_doc = MagicMock(return_value={})
+    processor.strategy = MagicMock()
+    processor.processed_countInstance = MagicMock()
+
+    processor._normalize_and_route_current_doc("First document")
+    processor._normalize_and_route_current_doc("Second document")
+
+    log_entry = call(
+        "I",
+        "UnicodeNormalizer",
+        "NFKC: Compatibility Decomposition + Canonical Composition",
+    )
+    assert processor.pretty.write.call_args_list == [log_entry, log_entry]
 
 
 def test_oversized_row_continuations_preserve_every_character(tokenizer):
@@ -494,6 +673,23 @@ def test_pdf_text_progress_preserves_pdfminer_output(tmp_path):
     progress.return_value.__exit__.assert_called_once()
 
 
+@pytest.mark.parametrize("emoji", [True, False])
+def test_pdf_text_progress_uses_pretty_writer_prefix(
+    tmp_path, capsys, monkeypatch, emoji
+):
+    path = tmp_path / "text-progress.pdf"
+    _pdf_fixture(path, pages=2)
+    monkeypatch.setattr(Symbols, "_use_emoji", lambda: emoji)
+
+    LoadAndClassifyProcessor._extract_pdf_text(str(path))
+
+    icon = "🔵 " if emoji else f"{BRIGHT_BLUE}●{RESET}  "
+    assert (
+        f"{icon}Progress                       PDF text extraction: 2 page(s) ["
+        in capsys.readouterr().err
+    )
+
+
 def test_pdf_text_progress_closes_on_extraction_failure(tmp_path):
     path = tmp_path / "failed-text.pdf"
     _pdf_fixture(path)
@@ -512,7 +708,8 @@ def test_pdf_text_progress_closes_on_extraction_failure(tmp_path):
     converter.return_value.close.assert_called_once()
 
 
-def test_pdf_ocr_progress_keeps_fallback_and_closes_images():
+def test_pdf_ocr_progress_keeps_fallback_and_closes_images(capsys, monkeypatch):
+    monkeypatch.setattr(Symbols, "_use_emoji", lambda: True)
     obj = object.__new__(LoadAndClassifyProcessor)
     obj.fileName = "scanned.pdf"
     obj.escapedFilePath = "scanned.pdf"
@@ -520,15 +717,15 @@ def test_pdf_ocr_progress_keeps_fallback_and_closes_images():
     obj.strategy.strategy_type = StrategyType.CLASSIFY
     obj.valid_extsInstance = MagicMock()
     obj.valid_extsInstance.check.return_value = True
+    obj.ocr = MagicMock()
+    obj.ocr.extract_text.side_effect = ["First page", "Second page"]
+    obj.pdf_picture_ocr = MagicMock()
+    obj.pdf_picture_ocr.extract.return_value = []
     pages = [MagicMock(), MagicMock()]
     with (
         patch.object(LoadAndClassifyProcessor, "_extract_pdf_text", return_value=""),
         patch(
             "Pipeline.LoadAndClassifyProcessor.convert_from_path", return_value=pages
-        ),
-        patch(
-            "Pipeline.LoadAndClassifyProcessor.pytesseract.image_to_string",
-            side_effect=["First page", "Second page"],
         ),
     ):
         content, disabled = obj._extract_content_for_current_file()
@@ -536,9 +733,110 @@ def test_pdf_ocr_progress_keeps_fallback_and_closes_images():
     assert disabled == ""
     for page in pages:
         page.close.assert_called_once()
+    assert (
+        "🔵 Progress                       PDF OCR: 2 page(s) ["
+        in capsys.readouterr().err
+    )
 
 
-def test_pdf_table_progress_reports_detection_and_assembly(tmp_path, capsys):
+def test_pdf_picture_ocr_only_content_routes_to_image_evidence():
+    obj = object.__new__(LoadAndClassifyProcessor)
+    obj.fileName = "picture-only.pdf"
+    obj.escapedFilePath = "picture-only.pdf"
+    obj.strategy = MagicMock()
+    obj.strategy.strategy_type = StrategyType.DOCUMENT_INGESTION
+    obj.valid_extsInstance = MagicMock()
+    obj.valid_extsInstance.check.return_value = True
+    obj.ocr = MagicMock()
+    obj.pdf_picture_ocr = MagicMock()
+    obj.pdf_picture_ocr.extract.return_value = [
+        PictureOCRBlock(
+            text="Part number ZX-24",
+            metadata={
+                "PageNumber": 1,
+                "ImageOCR": True,
+                "ImageX0": 10.0,
+                "ImageTop": 20.0,
+                "ImageX1": 100.0,
+                "ImageBottom": 80.0,
+            },
+        )
+    ]
+    obj.cfg = MagicMock()
+    obj.cfg.get_bool.return_value = True
+    obj.pretty = MagicMock()
+    with (
+        patch.object(LoadAndClassifyProcessor, "_extract_pdf_text", return_value=""),
+        patch("Pipeline.LoadAndClassifyProcessor.convert_from_path", return_value=[]),
+        patch.object(TableChunker, "extract_pdf", return_value=[]),
+    ):
+        content, disabled = obj._extract_content_for_current_file()
+
+    assert content == "Part number ZX-24"
+    assert disabled == ""
+    assert obj._picture_ocr_only_content is True
+    assert obj._picture_ocr_blocks[0].metadata["ImageOCR"] is True
+
+
+def test_markdown_picture_ocr_is_separate_ingestion_evidence(tmp_path):
+    markdown_path = tmp_path / "guide.md"
+    markdown_path.write_text("# Guide\n![diagram](diagram.png)", encoding="utf-8")
+    obj = object.__new__(LoadAndClassifyProcessor)
+    obj.fileName = "guide.md"
+    obj.escapedFilePath = str(markdown_path)
+    obj.strategy = MagicMock()
+    obj.strategy.strategy_type = StrategyType.DOCUMENT_INGESTION
+    obj.valid_extsInstance = MagicMock()
+    obj.valid_extsInstance.check.side_effect = (
+        lambda _name, extensions: "md" in extensions
+    )
+    obj.consider_as_text_file = ["md"]
+    obj.markdown_picture_ocr = MagicMock()
+    block = PictureOCRBlock(
+        text="Serial ZX-24",
+        metadata={"ImageOCR": True, "ImageLine": 2},
+    )
+    obj.markdown_picture_ocr.extract.return_value = [block]
+
+    content, disabled = obj._extract_content_for_current_file()
+
+    assert content == "# Guide\n![diagram](diagram.png)"
+    assert disabled == ""
+    assert obj._picture_ocr_blocks == [block]
+    obj.markdown_picture_ocr.extract.assert_called_once_with(str(markdown_path))
+
+
+def test_markdown_picture_ocr_text_is_added_for_classification(tmp_path):
+    markdown_path = tmp_path / "guide.md"
+    markdown_path.write_text("![diagram](diagram.png)", encoding="utf-8")
+    obj = object.__new__(LoadAndClassifyProcessor)
+    obj.fileName = "guide.md"
+    obj.escapedFilePath = str(markdown_path)
+    obj.strategy = MagicMock()
+    obj.strategy.strategy_type = StrategyType.CLASSIFY
+    obj.valid_extsInstance = MagicMock()
+    obj.valid_extsInstance.check.side_effect = (
+        lambda _name, extensions: "md" in extensions
+    )
+    obj.consider_as_text_file = ["md"]
+    obj.markdown_picture_ocr = MagicMock()
+    obj.markdown_picture_ocr.extract.return_value = [
+        PictureOCRBlock(
+            text="Serial ZX-24",
+            metadata={"ImageOCR": True, "ImageLine": 1},
+        )
+    ]
+
+    content, disabled = obj._extract_content_for_current_file()
+
+    assert content == "![diagram](diagram.png)\nSerial ZX-24"
+    assert disabled == ""
+
+
+def test_pdf_table_progress_reports_detection_and_assembly(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(Symbols, "_use_emoji", lambda: True)
     path = tmp_path / "table-progress.pdf"
     _pdf_fixture(path, pages=2)
     blocks = TableChunker.extract_pdf(str(path), MagicMock())
@@ -546,8 +844,13 @@ def test_pdf_table_progress_reports_detection_and_assembly(tmp_path, capsys):
     output = capsys.readouterr().err
     assert "PDF table detection" in output
     assert "PDF block assembly" in output
-    assert "PDF table detection: 2 page [" in output
-    assert "PDF block assembly: 2 page [" in output
+    assert "PDF table detection: 2 page(s) [" in output
+    assert "PDF block assembly: 2 page(s) [" in output
+    assert (
+        "🔵 Progress                       PDF table detection: 2 page(s) [" in output
+    )
+    assert "🔵 Progress                       PDF block assembly: 2 page(s) [" in output
+    assert "tables=4" in output
     assert "%" not in output
     assert "|" not in output
 
@@ -565,23 +868,15 @@ def test_table_free_pdf_skips_discarded_text_and_word_assembly(tmp_path):
         assert TableChunker.extract_pdf(str(path), MagicMock()) == []
     assert detect.call_count == 2
     text.assert_not_called()
-    words.assert_not_called()
+    assert words.call_count == 2
 
 
-def test_table_free_pages_in_mixed_pdf_keep_original_prose(tmp_path):
+def test_borderless_tables_are_detected_when_geometric_detection_fails(tmp_path):
     import pdfplumber
     import pdfplumber.page
 
     path = tmp_path / "mixed.pdf"
     _pdf_fixture(path, pages=2)
-    with pdfplumber.open(path) as pdf:
-        expected = " ".join(
-            word["text"]
-            for word in sorted(
-                pdf.pages[0].extract_words(),
-                key=lambda word: (word["top"], word["x0"]),
-            )
-        )
     original = pdfplumber.page.Page.find_tables
 
     def find_tables(page, *args, **kwargs):
@@ -589,10 +884,19 @@ def test_table_free_pages_in_mixed_pdf_keep_original_prose(tmp_path):
 
     with patch.object(pdfplumber.page.Page, "find_tables", find_tables):
         blocks = TableChunker.extract_pdf(str(path), MagicMock())
-    assert blocks[0].text == expected
-    assert blocks[0].page_number == 1
-    assert [block.table_index for block in blocks if block.table_index] == [1, 2]
-    assert [block.page_number for block in blocks if block.table_index] == [2, 2]
+    tables = [block for block in blocks if block.table_index]
+    assert [block.page_number for block in tables] == [1, 1, 2, 2]
+    page_one_tables = [block for block in tables if block.page_number == 1]
+    assert page_one_tables[0].rows[0] == ("name", "birth_date")
+    page_one_prose = "\n".join(
+        block.text
+        for block in blocks
+        if not block.table_index and block.page_number == 1
+    )
+    assert "Before tables" in page_one_prose
+    assert "After tables" in page_one_prose
+    assert "Alice" not in page_one_prose
+    assert "birth_date" not in page_one_prose
 
 
 def test_pdf_page_detection_failure_keeps_page_text(tmp_path):
@@ -607,9 +911,10 @@ def test_pdf_page_detection_failure_keeps_page_text(tmp_path):
         side_effect=[ValueError("bad geometry"), []],
     ):
         pretty = MagicMock()
-        # With no surviving tables, ingestion deliberately uses the old path.
-        assert TableChunker.extract_pdf(str(path), pretty) == []
-        pretty.write.assert_called_once()
+        blocks = TableChunker.extract_pdf(str(path), pretty)
+    assert any(block.text and block.page_number == 1 for block in blocks)
+    assert [block.page_number for block in blocks if block.table_index] == [2, 2]
+    pretty.write.assert_called_once()
 
 
 def test_pdf_failed_page_preserved_alongside_successful_tables(tmp_path):
@@ -634,6 +939,8 @@ def test_pdf_failed_page_preserved_alongside_successful_tables(tmp_path):
 def _strategy(tokenizer, chunker, blocks):
     obj = object.__new__(DocumentIngestionStrategy)
     obj._document_blocks = blocks
+    obj._picture_ocr_blocks = []
+    obj._picture_ocr_only_content = False
     obj._chunk_map = {"DEFAULT": "RECURSIVE"}
     obj.chunker = chunker
     obj.content = "Content"
@@ -668,13 +975,27 @@ def test_final_text_reaches_embedding_storage_and_all_secondary_indexes(tokenize
         rows=(("name", "birth_date"), ("Alice", "1980-01-01")),
         table_index=1,
         header_rows=1,
+        heading_path="Employees",
+        page_number=2,
+        page_label="ii",
     )
     prose_chunker = _chunker(RecursiveChunker)
     obj = _strategy(tokenizer, prose_chunker, [block])
+    debug_cfg = MagicMock()
+    debug_cfg.get_str.return_value = "ge 3000"
+    debug_cfg.get_int.return_value = 512
+    obj.cfg = debug_cfg
+    pretty = MagicMock()
+    obj.pretty = pretty
     with patch.object(
         DocumentIngestionStrategy, "_make_chunker", return_value=prose_chunker
     ):
         docs, vectors = obj._chunk_current_document()
+    pretty.write.assert_any_call(
+        "D",
+        "Chunking",
+        "Chunked table 1 into 1 chunk(s); page=2 (label=ii); heading=Employees",
+    )
     assert isinstance(obj.chromaDBHelper, MagicMock)
     obj.chromaDBHelper.clean_metadata.return_value = docs[0].metadata
     texts, metas, persisted, embeddings = obj._prepare_vectors_for_chunks(docs, vectors)
@@ -687,6 +1008,103 @@ def test_final_text_reaches_embedding_storage_and_all_secondary_indexes(tokenize
     assert obj.collection.add.call_args.kwargs["documents"] == persisted
     for retriever in [obj.bm25_retriever, obj.graph_retriever, obj.regex_retriever]:
         assert retriever.ingest_file.call_args.args[4] == persisted
+
+
+def test_picture_ocr_becomes_separate_page_located_chunk():
+    obj = _strategy(None, _chunker(RecursiveChunker), [])
+    obj._picture_ocr_blocks = [
+        PictureOCRBlock(
+            text="Serial number ZX-24",
+            metadata={
+                "PageNumber": 3,
+                "ImageOCR": True,
+                "ImageX0": 10.0,
+                "ImageTop": 20.0,
+                "ImageX1": 110.0,
+                "ImageBottom": 80.0,
+                "HeadingPath": "Technical details",
+            },
+        )
+    ]
+    debug_cfg = MagicMock()
+    debug_cfg.get_str.return_value = "ge 3000"
+    obj.cfg = debug_cfg
+    pretty = MagicMock()
+    obj.pretty = pretty
+    assert obj.doc is not None
+    obj.doc["meta"] = {"FileType": "pdf", "FilePath": "source.pdf"}
+    chunker = MagicMock()
+    normal_chunk = Document(page_content="Native PDF text", metadata={})
+    picture_chunk = Document(page_content="OCR text", metadata={})
+    chunker.chunk_document.return_value = ([normal_chunk], None)
+    chunker.chunk_prose.return_value = ([picture_chunk], None)
+    with patch.object(DocumentIngestionStrategy, "_make_chunker", return_value=chunker):
+        chunks, embeddings = obj._chunk_current_document()
+
+    assert embeddings is None
+    assert chunks == [normal_chunk, picture_chunk]
+    assert chunker.chunk_prose.call_args.args == (
+        "Serial number ZX-24",
+        {
+            "FileType": "pdf",
+            "FilePath": "source.pdf",
+            "PageNumber": 3,
+            "ImageOCR": True,
+            "ImageX0": 10.0,
+            "ImageTop": 20.0,
+            "ImageX1": 110.0,
+            "ImageBottom": 80.0,
+            "HeadingPath": "Technical details",
+        },
+    )
+    pretty.write.assert_any_call(
+        "D",
+        "Chunking",
+        "Chunked picture 1 into 1 chunk(s); page=3; heading=Technical details",
+    )
+    assert [chunk.metadata["MyChunk"] for chunk in chunks] == [0, 1]
+
+
+def test_pdf_picture_chunks_reuse_printed_labels_and_keep_physical_pages():
+    chunker = _chunker(PdfPageChunker)
+    obj = _strategy(None, chunker, [])
+    obj.fileType = "pdf"
+    debug_cfg = MagicMock()
+    debug_cfg.get_str.return_value = "none"
+    obj.cfg = debug_cfg
+    obj.doc = {"meta": {"FileType": "pdf", "FileName": "guide.pdf"}}
+    obj._picture_ocr_blocks = [
+        PictureOCRBlock(
+            text=f"Image on PDF page {page}",
+            metadata={"PageNumber": page, "ImageOCR": True},
+        )
+        for page in (21, 22, 23)
+    ]
+    native_chunks = [
+        Document(
+            page_content="Native text", metadata={"PageNumber": 21, "PageLabel": "17"}
+        ),
+        Document(
+            page_content="Native text", metadata={"PageNumber": 22, "PageLabel": "18"}
+        ),
+    ]
+    with patch.object(DocumentIngestionStrategy, "_make_chunker", return_value=chunker):
+        with patch.object(
+            chunker, "chunk_document", return_value=(native_chunks, None)
+        ):
+            chunks, _ = obj._chunk_current_document()
+
+    pictures = chunks[2:]
+    assert [doc.metadata["PageNumber"] for doc in pictures] == [21, 22, 23]
+    assert [doc.metadata["PageLabel"] for doc in pictures] == ["17", "18", ""]
+    assert [doc.page_content.splitlines()[0] for doc in pictures] == [
+        "Page 17",
+        "Page 18",
+        "PDF page 23",
+    ]
+    helper = object.__new__(Helpers)
+    assert "(Source: guide.pdf | Page 17)" in helper.format_document(pictures[0])
+    assert "(Source: guide.pdf | Page 18)" in helper.format_document(pictures[1])
 
 
 @pytest.mark.parametrize(

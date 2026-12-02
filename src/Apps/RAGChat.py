@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import os
 import sys
-from datetime import datetime
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -34,7 +33,6 @@ from typing import Any, Dict, cast
 
 import colorama
 
-from AI.AIHelpers import AIHelpers
 from AI.LLMCaller import LLMCaller
 from AI.ModelOutputAdapter import ModelOutputAdapter
 from AI.TokenBudget import TokenBudget
@@ -42,8 +40,8 @@ from Chat.Chatter import Chatter
 from Chat.CommandProcessor import CommandProcessor
 from Chat.FileSelector import CliFileSelector
 from Chat.LocalDocsServer import LocalDocsServer
+from Chat.MarkedDocsViewer import sweep_marked_documents
 from Chat.QueryParts import QueryParts
-from Compliance.BannedPhraseCollector import BannedPhraseCollector
 from Compliance.HFDownloader import HFDownloader
 from Config.Config import Config
 from Globals.Globals import Globals
@@ -51,7 +49,6 @@ from Globals.Session import Session
 from Gui.Colors import CYAN, GREEN, RESET, TURQUOISE
 from Gui.Informer import Informer
 from Gui.PrettyWriter import PrettyWriter
-from Helpers.CSVWriter import CSVWriter
 from Helpers.DebugHelper import DebugHelper
 from Helpers.FileUtils import FileUtils
 from Helpers.Helpers import Helpers
@@ -70,15 +67,15 @@ class RAGChat:
         self.hf_downloader.download("_MODELS._CROSS")
         self.inf: Informer = Informer()
         self.helpers: Helpers = Helpers()
-        self.aiHelpers: AIHelpers = AIHelpers()
         self.fileUtils: FileUtils = FileUtils()
 
         self.logger: Any = self.helpers.setup_logger()
         self.globalsInstance.set_logger(self.logger)
         self.pretty: PrettyWriter = PrettyWriter()
+        sweep_marked_documents(
+            self.cfg.get_str("_ABSOLUTE_PATH"), self.fileUtils, self.pretty
+        )
         self.queryParts: QueryParts = QueryParts()
-        self.csvWriter: CSVWriter = CSVWriter()
-        self.bannedPhraseCollector: BannedPhraseCollector = BannedPhraseCollector()
         self.llmCaller: LLMCaller = LLMCaller()
         self.modelOutputAdapter: ModelOutputAdapter = ModelOutputAdapter()
 
@@ -114,8 +111,8 @@ class RAGChat:
         )
 
         self.chunk_size: int = self.helpers.get_chunker_max_size()
-        self.use_ollama_gpu: bool = self.helpers.get_active_endpoint_args().get(
-            "USE_GPU", True
+        self.ollama_uses_gpu: bool = self.helpers.get_active_endpoint_args().get(
+            "OLLAMA_USES_GPU", True
         )
 
         self.prompt: str
@@ -130,7 +127,7 @@ class RAGChat:
         self._show_clean_prompt()
 
     def _show_clean_prompt(self):
-        if DebugHelper.check_session(self.session, 60):
+        if DebugHelper.check_session(self.session, 6000):
             self.pretty.write("D", "Prompt template:", f"{self.prompt_name}")
             raw = self.prompt
             clean = " ".join(raw.replace("\\n", " ").split())
@@ -149,6 +146,12 @@ class RAGChat:
 
         if not self.session.query.strip():
             return False
+
+        if self.session.query.strip().lower() == "clear:":
+            clear_command = "cls" if os.name == "nt" else "clear"
+            if os.system(clear_command) != 0:
+                raise OSError(f"Failed to clear terminal using {clear_command!r}")
+            return True
 
         original_query = self.session.query
         command, target = self.chatter.rag.parse_chat_command(self.session.query)
@@ -228,53 +231,7 @@ class RAGChat:
                 for k, v in active_filter.items()
             )
             self.pretty.write("I", "Active filter", filter_desc, color=TURQUOISE)
-        stage = "PROMPT_CHECK"
-        # Check user provided prompt
-        assert self.session.query is not None
-        human_review, phrase_table = self.aiHelpers.check_user_prompt_with_filter_chain(
-            self.session.query, stage
-        )
-        status = "NOT_OK" if human_review is True else "OK"
-
-        doc: Dict[str, Dict[str, Any]] = {}
-        doc["meta"] = {
-            "Stage": stage,
-            "Time": datetime.now(),
-            "Status": status,
-        }
-        rows = self.bannedPhraseCollector.prepare_for_csv_print(
-            phrase_table,
-            doc["meta"],
-        )
-        if not rows:
-            rows = self.bannedPhraseCollector.prepare_print_for_chat(doc["meta"])
-        self.csvWriter.write_json2csv(
-            rows,
-            "HUMAN_REVIEW",
-        )
-
-        if human_review is True:
-            return True
-
-        # Now check user query against LLM
-
-        human_review, _ = self.aiHelpers.check_prompt_with_llm_guard(self.session.query)
-
-        status = "NOT_OK" if human_review is True else "OK"
-
-        doc: Dict[str, Dict[str, Any]] = {}
-        doc["meta"] = {
-            "Stage": stage,
-            "Time": datetime.now(),
-            "Status": status,
-        }
-        self.csvWriter.write_json2csv(
-            self.bannedPhraseCollector.prepare_print_for_chat(doc["meta"]),
-            "HUMAN_REVIEW",
-        )
-        if human_review is False:
-            # Will issue user query and check
-            self.chatter.run(self.session, original_query=original_query)
+        self.chatter.run(self.session, original_query=original_query)
         return True
 
     def _run_query(self):
@@ -286,14 +243,7 @@ class RAGChat:
                 break
 
     def _show_results(self):
-        # Failed (level "O" if zero else "W")
-        self.inf.write_counter_and_csv(
-            label="RAG_CHAT_QUERIES:  ",
-            count=0,
-            csv_key="HUMAN_REVIEW",
-            log_message="Have a look at RAG_CHAT_QUERIES .xlsx / .csv file",
-            failure_indication=True,
-        )
+        self.inf.show_chat_results()
 
     def _run(self):
         local_docs: LocalDocsServer | None = None

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any, Sequence
@@ -97,8 +98,9 @@ class PdfVisualMarker(VisualMarker):
             ) from exc
         try:
             from pypdf import PdfReader, PdfWriter
-            from pypdf.annotations import Highlight
-            from pypdf.generic import ArrayObject, FloatObject
+            from pypdf.annotations import Highlight, Rectangle
+            from pypdf.generic import (ArrayObject, DictionaryObject,
+                                       FloatObject, NameObject)
         except ImportError as exc:
             raise RuntimeError(
                 "pypdf is required for PDF visual marking. "
@@ -117,6 +119,7 @@ class PdfVisualMarker(VisualMarker):
             _pypdf_logger.setLevel(_prior_level)
         hex_color = _parse_color(highlight_color)
         highlights = 0
+        image_highlights = 0
         highlighted_pages: set[int] = set()
         unmatched = 0
 
@@ -171,6 +174,9 @@ class PdfVisualMarker(VisualMarker):
                     _parse_color(snippet.color) if snippet.color else hex_color
                 )
 
+                if snippet.image_bbox is not None and not _has_page(snippet):
+                    unmatched += 1
+                    continue
                 if snippet.page_number is not None and _has_page(snippet):
                     page_indices = [snippet.page_number - 1]
                 else:
@@ -181,6 +187,48 @@ class PdfVisualMarker(VisualMarker):
                     ]
 
                 for page_idx in page_indices:
+                    if snippet.image_bbox is not None:
+                        x0, top, x1, bottom = snippet.image_bbox
+                        image_page = plumber_doc.pages[page_idx]
+                        page_height = float(image_page.height)
+                        page_width = float(image_page.width)
+                        if (
+                            not all(
+                                math.isfinite(value) for value in (x0, top, x1, bottom)
+                            )
+                            or x0 < 0
+                            or top < 0
+                            or x1 <= x0
+                            or bottom <= top
+                            or x1 > page_width
+                            or bottom > page_height
+                        ):
+                            unmatched += 1
+                            continue
+                        border_color = ArrayObject(
+                            [
+                                FloatObject(int(snippet_color[i : i + 2], 16) / 255)
+                                for i in (0, 2, 4)
+                            ]
+                        )
+                        annotation = Rectangle(
+                            rect=(x0, page_height - bottom, x1, page_height - top)
+                        )
+                        annotation[NameObject("/C")] = border_color
+                        annotation[NameObject("/BS")] = DictionaryObject(
+                            {
+                                NameObject("/W"): FloatObject(2),
+                                NameObject("/S"): NameObject("/S"),
+                            }
+                        )
+                        writer.add_annotation(
+                            page_number=page_idx,
+                            annotation=annotation,
+                        )
+                        highlights += 1
+                        image_highlights += 1
+                        highlighted_pages.add(page_idx + 1)
+                        break
                     page_height, words, flat, first_index = _page_data(page_idx)
                     rects = _find_rects(words, page_height, text, flat, first_index)
                     if rects:
@@ -238,6 +286,7 @@ class PdfVisualMarker(VisualMarker):
                 "/RAGHighlightPages": ", ".join(
                     str(page) for page in sorted(highlighted_pages)
                 ),
+                "/RAGImageHighlightCount": str(image_highlights),
             }
         )
         buf = io.BytesIO()

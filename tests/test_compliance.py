@@ -581,9 +581,9 @@ class TestActiveModelSelection:
             judge = c.models[key]
             assert judge["LICENSE"] == "Apache-2.0"
             assert judge["LICENSE_URL"] == (
-                "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct/resolve/main/LICENSE"
+                "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/resolve/main/LICENSE"
             )
-            assert judge["SOURCE"] == "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct"
+            assert judge["SOURCE"] == "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct"
 
 
 # ===================================================================

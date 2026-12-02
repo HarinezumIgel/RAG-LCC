@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from Commons.SingletonMixin import SingletonMixin
@@ -39,6 +40,7 @@ class ConfidenceLogger(SingletonMixin):
         self.enabled: bool = bool(settings.get("enabled", True))
         self.emit_pretty: bool = bool(settings.get("emit_pretty", True))
         self.csv_enabled: bool = bool(settings.get("csv_enabled", True))
+        self._written_csv_path: str | None = None
 
     @staticmethod
     def _sanitize_step_name(name: str) -> str:
@@ -185,6 +187,12 @@ class ConfidenceLogger(SingletonMixin):
         friendly_name = self.cfg.get_str("_FRIENDLY_NAME", "RAGChat")
         stamp = self.globals.get_date()
         return build_csv_path(friendly_name, "CONFIDENCE_FLAT", stamp, log_dir)
+
+    def written_csv_path(self) -> str | None:
+        """Return the confidence CSV only if this process successfully wrote it."""
+        if self._written_csv_path and Path(self._written_csv_path).is_file():
+            return self._written_csv_path
+        return None
 
     def _flatten_columns(self, prefix: str, value: Any) -> dict[str, str]:
         """Expand nested values into scalar columns without truncating results."""
@@ -363,6 +371,7 @@ class ConfidenceLogger(SingletonMixin):
 
             path = self._confidence_csv_path()
             self.csvWriter.append_dynamic_row(path, row)
+            self._written_csv_path = path
         except Exception as exc:
             self.pretty.write(
                 "W",

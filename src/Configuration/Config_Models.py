@@ -137,9 +137,13 @@
 from typing import Any
 
 _ACTIVE_LLM_CHK = "llama_guard"  # mistral llama_guard
-_ACTIVE_LLM = "qwen2_5_7b_instruct"  # mistral llama qwen2_5_7b_instruct
+# If system resources are limited, use the smaller Qwen2.5-7B-Instruct model.
+_ACTIVE_LLM = (
+    "qwen2_5_14b_instruct"  # mistral llama qwen2_5_7b_instruct qwen2_5_14b_instruct
+)
 _ACTIVE_LLM_REWRITE_PROMPT = "qwen2_5_7b_instruct"  # mistral llama qwen2_5_7b_instruct
-_ACTIVE_LLM_JUDGE = "qwen2_5_14b_instruct"
+# Must differ from _ACTIVE_LLM so answers are not reviewed by their own generator.
+_ACTIVE_LLM_JUDGE = "qwen2_5_7b_instruct"  # qwen2_5_7b_instruct qwen2_5_14b_instruct qwen2_5_1_5b_instruct
 _ACTIVE_EMBED = "bge_m3"  # bge_m3 snowflake
 _ACTIVE_CROSS = "bge_reranker"  # bge_reranker mmarco
 # For configuration-driven orchestration of models, LLMs, embedders, and
@@ -282,6 +286,7 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "TAG": "LLM: Mistral 7B is a 7.3B parameter model",
             "MODEL_CARD": "https://huggingface.co/mistralai/Mistral-7B-v0.1",
             "PROMPT_TOPIC_DETECT": "_PROMPT_TOPIC_DETECT",
+            "PROMPT_SUBJECT_QUERY_RESOLUTION": "_PROMPT_SUBJECT_QUERY_RESOLUTION",
             "PROMPT_QUERY_EXPAND": "_PROMPT_QUERY_EXPAND",
             # Token budget — hardware/policy cap for this model
             "TOKEN_BUDGET_CONTEXT_CAP": 32768,  # cap Ollama-reported context window
@@ -341,6 +346,7 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "TAG": "LLM: Qwen2.5 7B Instruct",
             "MODEL_CARD": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct",
             "PROMPT_TOPIC_DETECT": "_PROMPT_TOPIC_DETECT",
+            "PROMPT_SUBJECT_QUERY_RESOLUTION": "_PROMPT_SUBJECT_QUERY_RESOLUTION",
             "PROMPT_QUERY_EXPAND": "_PROMPT_QUERY_EXPAND",
             "TOKEN_BUDGET_CONTEXT_CAP": 32768,
             "TOKEN_BUDGET_RESERVED_OUTPUT": 2048,
@@ -364,6 +370,21 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "TOKEN_BUDGET_RESERVED_OUTPUT": 2048,
             "TOKEN_BUDGET_RESERVED_SYSTEM": 1024,
             "USED_BY": ["RAGChat", "RAGChatService", "DocClassify"],
+        },
+        "_LLM_JUDGE": {
+            "OLLAMA": {"MODEL": "qwen2.5:7b"},
+            "VLLM": {"MODEL": "openai/qwen2_5_7b_instruct"},
+            "FRIENDLY_NAME": "Qwen2.5 7B Instruct",
+            "SOURCE": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct",
+            "HF_API_KEY": "",
+            "LICENSE": "Apache-2.0",
+            "LICENSE_URL": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/resolve/main/LICENSE",
+            "COMPLIANCE_MSG": "Judge: Qwen2.5-7B-Instruct is licensed under the Apache License, Version 2.0.",
+            "MODEL_CARD": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct",
+            "TOKEN_BUDGET_CONTEXT_CAP": 32768,
+            "TOKEN_BUDGET_RESERVED_OUTPUT": 256,
+            "TOKEN_BUDGET_RESERVED_SYSTEM": 1024,
+            "USED_BY": ["RAGChat", "RAGChatService"],
         },
     },
     "llama": {
@@ -400,6 +421,7 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "TAG": "Built with Meta Llama 3.",
             "MODEL_CARD": "https://github.com/meta-llama/llama-models/blob/main/models/llama3_1/MODEL_CARD.md",
             "PROMPT_TOPIC_DETECT": "_PROMPT_TOPIC_DETECT",
+            "PROMPT_SUBJECT_QUERY_RESOLUTION": "_PROMPT_SUBJECT_QUERY_RESOLUTION",
             "PROMPT_QUERY_EXPAND": "_PROMPT_QUERY_EXPAND",
             # Token budget — hardware/policy cap for this model
             "TOKEN_BUDGET_CONTEXT_CAP": 32768,  # cap Ollama-reported context window
@@ -452,6 +474,24 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
         },
     },
     "qwen2_5_14b_instruct": {
+        "_LLM": {
+            "OLLAMA": {"MODEL": "qwen2.5:14b"},
+            "VLLM": {"MODEL": "openai/qwen2_5_14b_instruct"},
+            "FRIENDLY_NAME": "Qwen2.5 14B Instruct",
+            "SOURCE": "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct",
+            "HF_API_KEY": "",
+            "LICENSE": "Apache-2.0",
+            "LICENSE_URL": "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct/resolve/main/LICENSE",
+            "COMPLIANCE_MSG": "LLM: Qwen2.5-14B-Instruct is licensed under the Apache License, Version 2.0.",
+            "TAG": "LLM: Qwen2.5 14B Instruct",
+            "MODEL_CARD": "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct",
+            "PROMPT_CHAT": "_PROMPT_CHAT",
+            "PROMPT_CLASSIFY": "_PROMPT_CLASSIFY_MISTRAL",
+            "TOKEN_BUDGET_CONTEXT_CAP": 32768,
+            "TOKEN_BUDGET_RESERVED_OUTPUT": 2048,
+            "TOKEN_BUDGET_RESERVED_SYSTEM": 1024,
+            "USED_BY": ["RAGChat", "RAGChatService", "DocClassify"],
+        },
         "_LLM_JUDGE": {
             "OLLAMA": {"MODEL": "qwen2.5:14b"},
             "VLLM": {"MODEL": "openai/qwen2_5_14b_instruct"},
@@ -495,8 +535,12 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "API_KEY": "",
             "STREAMING_REQ": False,
             "TRY_FALLBACK_URLS": True,  # True: try localhost/docker fallbacks on failure  False: only probe BASE_URL
-            "USE_GPU": True,
-            "REQUEST_TIMEOUT": 120.0,
+            # Central GPU switch for ALL Ollama LLM calls:
+            #   True  — let Ollama decide (normally GPU when available)
+            #   False — force CPU-only inference (num_gpu=0 on every call)
+            # vLLM ignores this: its GPU use is fixed by the server deployment.
+            "OLLAMA_USES_GPU": True,
+            "REQUEST_TIMEOUT": 600.0,
             "LICENSE": "MIT",
             "LICENSE_URL": "https://raw.githubusercontent.com/ollama/ollama/main/LICENSE",
             "MODEL_LICENSES_NOTE": "Each model has its own license—see `ollama list`",
@@ -518,7 +562,6 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "API_KEY": "",
             "STREAMING_REQ": False,
             "TRY_FALLBACK_URLS": True,  # True: try localhost/docker fallbacks on failure  False: only probe BASE_URL
-            "USE_GPU": True,
             "REQUEST_TIMEOUT": 600.0,
             "LICENSE": "Apache-2.0",
             "LICENSE_URL": "https://raw.githubusercontent.com/vllm-project/vllm/main/LICENSE",

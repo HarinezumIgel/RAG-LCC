@@ -1,14 +1,14 @@
 """Marked-document viewer helpers for the RAGChat CLI.
 
-Deliberately kept lightweight (stdlib + Commons.DriveRootGuard, which is also
-stdlib-only) so it can be imported and tested without heavy RAG-pipeline
-dependencies.
+Deliberately kept lightweight so it can be imported and tested without heavy
+RAG-pipeline dependencies.
 """
 
 from __future__ import annotations
 
 import atexit
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,6 +24,31 @@ if TYPE_CHECKING:
 
 class _Pretty(Protocol):
     def write(self, *args: Any, **kwargs: Any) -> Any: ...
+
+
+def _store_dir(project_root: str, file_utils: FileUtils) -> Path:
+    if not project_root.strip():
+        raise ValueError("RAGChat temp cleanup requires a project root.")
+    store = Path(project_root) / "tmp" / "ragchat"
+    if not file_utils.is_safe_path(str(store)):
+        raise RuntimeError(f"Unsafe RAGChat temp store: '{store}'.")
+    return Path(resolve_guard_path(str(store)))
+
+
+def sweep_marked_documents(
+    project_root: str, file_utils: FileUtils, pretty: _Pretty
+) -> None:
+    """Remove marked-document directories left in the RAGChat temp store."""
+    store = _store_dir(project_root, file_utils)
+    if not store.exists():
+        return
+    for directory in store.iterdir():
+        if not re.fullmatch(r"rag_marked_[a-z0-9_]{8}", directory.name):
+            continue
+        if not directory.is_dir():
+            continue
+        if not file_utils.delete_file_or_dir(str(directory)):
+            pretty.write("W", "Marked sources", f"Could not remove '{directory}'.")
 
 
 def supports_osc8() -> bool:
@@ -55,6 +80,14 @@ def supports_osc8() -> bool:
     except ValueError:
         pass
     return False
+
+
+def print_browser_link(url: str) -> None:
+    if sys.stdout.isatty() and supports_osc8():
+        visible_url = url.partition("?")[0]
+        print(f"   \033]8;;{url}\033\\{visible_url}\033]8;;\033\\")
+    else:
+        print(f"   {url}")
 
 
 def open_marked_documents(
@@ -132,7 +165,7 @@ def open_marked_documents(
                     "W", "Marked sources", f"Could not serve {source.name}: {exc}"
                 )
                 continue
-            print(f"   {source.name} (highlighted): {url}")
+            print(f"{cyan}   {source.name} (highlighted): {url}\033[0m")
 
     marked = file_marked
     if not marked:
@@ -151,15 +184,19 @@ def open_marked_documents(
                     "RAGChat temp files require a project root and delete guard "
                     "when process-exit cleanup is enabled."
                 )
-            if _tmp_base is not None:
-                _tmp_base.mkdir(parents=True, exist_ok=True)
-            d = Path(tempfile.mkdtemp(prefix="rag_marked_", dir=_tmp_base))
+            tmp_base = _tmp_base
+            if _register_cleanup:
+                assert project_root is not None and _file_utils is not None
+                tmp_base = _store_dir(project_root, _file_utils)
+            if tmp_base is not None:
+                tmp_base.mkdir(parents=True, exist_ok=True)
+            d = Path(tempfile.mkdtemp(prefix="rag_marked_", dir=tmp_base))
             if _register_cleanup:
                 atexit.register(
                     _cleanup_dir,
                     str(d),
                     project_root or "",
-                    str(_tmp_base or tempfile.gettempdir()),
+                    str(tmp_base or tempfile.gettempdir()),
                     _file_utils,
                 )
             tmp_dir_holder.append(d)
@@ -170,7 +207,22 @@ def open_marked_documents(
         return ".txt.md" if s == ".txt" else s
 
     def _write_one(src_path: str, doc_bytes: bytes) -> "Path | None":
-        out = _get_tmp_dir() / f"{Path(src_path).stem}_marked{_out_suffix(src_path)}"
+        source = Path(src_path)
+        if source.suffix.lower() in {
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".bmp",
+            ".webp",
+            ".tif",
+            ".tiff",
+        }:
+            from VisualMarkers.ImageVisualMarker import marked_image_filename
+
+            name = marked_image_filename(source)
+        else:
+            name = f"{source.stem}_marked{_out_suffix(src_path)}"
+        out = _get_tmp_dir() / name
         try:
             out.write_bytes(doc_bytes)
             return out
@@ -191,7 +243,7 @@ def open_marked_documents(
                 items.append((src_path, out))
         if not items:
             return
-        link_green: str = "\033[32m"
+        link_green: str = cyan
         reset: str = "\033[0m"
         pretty.write(
             "I",
@@ -215,7 +267,7 @@ def open_marked_documents(
     )
     for idx, (src_path, _) in enumerate(marked, start=1):
         note = " (opens as .txt.md)" if _out_suffix(src_path) == ".txt.md" else ""
-        print(f"   [{idx}] {Path(src_path).name}{note}")
+        print(f"{cyan}   [{idx}] {Path(src_path).name}{note}\033[0m")
 
     n = len(marked)
     prompt = (
@@ -287,7 +339,7 @@ def open_grounded_answer_html(
         f"{local_server.store.ttl_seconds} s or at shutdown):",
         color=cyan,
     )
-    print(f"   {url}")
+    print_browser_link(url)
     return url
 
 
@@ -315,8 +367,6 @@ def _cleanup_dir(
     store_root: str = "",
     file_utils: "FileUtils | None" = None,
 ) -> None:
-    import shutil
-
     normalized_path = resolve_guard_path(path)
     if not project_root and not store_root:
         raise RuntimeError(
@@ -334,12 +384,6 @@ def _cleanup_dir(
     if normalized_store_root != expected_store_root:
         raise RuntimeError(
             f"_cleanup_dir: refusing unexpected temp store '{normalized_store_root}'."
-        )
-
-    if file_utils is None or not file_utils.is_safe_delete_path(normalized_path):
-        raise RuntimeError(
-            f"_cleanup_dir: FileUtils.is_safe_delete_path rejected "
-            f"'{normalized_path}'; refusing to delete."
         )
 
     if normalized_path == normalized_store_root:
@@ -360,4 +404,5 @@ def _cleanup_dir(
             f"_cleanup_dir: '{normalized_path}' does not exist; refusing to delete."
         )
 
-    shutil.rmtree(normalized_path)
+    if file_utils is None or not file_utils.delete_file_or_dir(path):
+        raise RuntimeError(f"_cleanup_dir: deletion failed for '{path}'.")

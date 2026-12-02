@@ -43,6 +43,12 @@ if os.environ.get("SERVE_OPENWEBUI_CHAT", "0") != "1":
         color=RED,
     )
     StartupCommons._die()  # pyright: ignore[reportPrivateUsage]
+
+ctx = StartupCommons.common_start(
+    "RAGChatService",
+    "RAGChatService – OpenWebUI-compatible REST API for RAGChat",
+)
+
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -68,10 +74,7 @@ from Helpers.Helpers import Helpers
 
 class RAGChatService:
     def __init__(self):
-        self.ctx = StartupCommons.common_start(
-            "RAGChatService",
-            "RAGChatService – OpenWebUI-compatible REST API for RAGChat",
-        )
+        self.ctx = ctx
         self.cfg = self.ctx.cfg
         self.serviceCfgDebugLevel: int = DebugHelper.level(self.cfg)
         self.executor: ThreadPoolExecutor | None = None
@@ -208,13 +211,7 @@ class RAGChatService:
         # ---- shutdown ----
         PrettyWriter().write("I", "RAGChatService", "Shutting down …")
 
-        self.inf.write_counter_and_csv(
-            label="RAG_CHAT_QUERIES:  ",
-            count=0,
-            csv_key="HUMAN_REVIEW",
-            log_message="Have a look at RAG_CHAT_QUERIES .xlsx / .csv file",
-            failure_indication=True,
-        )
+        self.inf.show_chat_results()
 
         self.executor.shutdown(wait=False)
         if os.environ.get("RAG_LCC_NW_TRACE", "0") == "1":
@@ -240,7 +237,7 @@ class RAGChatService:
                 stream = bool(body.get("stream", stream))
             except Exception:
                 pass
-            if self.serviceCfgDebugLevel >= 5:
+            if self.serviceCfgDebugLevel >= 500:
                 body_text = (
                     raw.decode("utf-8", errors="replace") if raw else "<unreadable>"
                 )

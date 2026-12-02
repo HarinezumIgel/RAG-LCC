@@ -135,7 +135,7 @@ def test_classification_invalid_json_is_reported_and_recorded():
         "E",
         "Classification",
         "Response from test-model was not a JSON object; document marked NOT_OK. "
-        "Enable DEBUG_LEVEL ge 80 to inspect the response.",
+        "Enable DEBUG_LEVEL ge 8000 to inspect the response.",
     )
 
 

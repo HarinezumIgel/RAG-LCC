@@ -133,6 +133,7 @@ class OrchestratorOverrides:
             ),
             rerank_query_source=rerank_source,
             retrieval_language_mode=language_mode,
+            explanation=profile_raw.get("explanation", ""),
             **switch_defaults,
         )
 
@@ -233,10 +234,14 @@ class OrchestratorOverrides:
         if source == "TRANSLATED_QUERY":
             candidate = plan.orig_translated_query_en
         elif source == "ORIGINAL_QUERY":
-            candidate = (
-                getattr(mySession, "user_query_original", None)
-                or plan.user_query_original
-            )
+            if getattr(mySession, "keyword_action_split", None) is not None:
+                candidate = getattr(mySession, "resolved_subject_query", None)
+            else:
+                candidate = (
+                    getattr(mySession, "referent_expanded_query", None)
+                    or getattr(mySession, "user_query_original", None)
+                    or plan.user_query_original
+                )
         else:
             candidate = plan.bm25_query
 

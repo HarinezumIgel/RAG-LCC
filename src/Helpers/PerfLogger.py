@@ -121,6 +121,16 @@ class PerfLogger(SingletonMixin):
     # Public API
     # ------------------------------------------------------------------
 
+    def written_log_path(self) -> str | None:
+        """Return the active file path without creating a performance log."""
+        if self._file_logger is not None:
+            for handler in self._file_logger.handlers:
+                if isinstance(handler, logging.FileHandler) and os.path.isfile(
+                    handler.baseFilename
+                ):
+                    return handler.baseFilename
+        return None
+
     def log(self, caller: str, group: Optional[str], detail: str) -> None:
         """Emit a timestamped performance event to ``logs/Performance/<AppName>_Performance_<stamp>.log``.
 

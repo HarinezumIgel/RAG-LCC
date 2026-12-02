@@ -5,6 +5,20 @@ from typing import Any
 from Orchestrator import FlowConfig
 
 COMMAND_SPECS: dict[str, dict[str, Any]] = {
+    "referent_confidence_threshold": {
+        "section": "Chat settings",
+        "prompt": "Minimum referent score (exclusive), from 0 to 1; unset inherits configuration.",
+        "mode": "normal",
+        "type": "float",
+        "attr": "referent_confidence_threshold",
+    },
+    "referent_ambiguity_margin": {
+        "section": "Chat settings",
+        "prompt": "Minimum lead over the next candidate, from 0 to 1; unset inherits configuration.",
+        "mode": "normal",
+        "type": "float",
+        "attr": "referent_ambiguity_margin",
+    },
     "summary_length": {
         "section": "Summarize settings",
         "prompt": "Summary detail: short, medium, long, very_long. Applies to every summary stage.",
@@ -415,9 +429,9 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
     "history_keep": {
         "section": "Chat Context",
         "prompt": (
-            "Pruning threshold: maximum number of context entries kept per chat. "
+            "Pruning threshold per chat, file filter and query language. "
             "When the count exceeds this value, the oldest `history_prune` entries "
-            "are summarized into one entry and removed."
+            "are joined into one entry before the next turn is added."
         ),
         "mode": "normal",
         "type": "int",
@@ -426,9 +440,8 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
     "history_prune": {
         "section": "Chat Context",
         "prompt": (
-            "Pruning granularity: number of oldest entries compressed into a "
-            "single summary per pruning pass. Smaller values preserve more "
-            "fine-grained history; larger values compress more aggressively."
+            "Pruning granularity: number of oldest entries joined into one "
+            "entry per pruning pass. The original text is retained."
         ),
         "mode": "normal",
         "type": "int",
@@ -437,35 +450,21 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
     "rewrite_context": {
         "section": "Chat Context",
         "prompt": (
-            "Number of most recent chat turns sent to the query rewriter. "
-            "Lower values keep the rewrite focused on the latest exchange; "
-            "higher values give the rewriter more conversational context. "
-            "0 disables the limit (all fetched turns are used)."
+            "Number of most recent chat turns considered for salient referent "
+            "analysis. 0 uses all fetched turns. Latest-answer rewriting uses "
+            "only the newest compatible answer regardless of this setting."
         ),
         "mode": "normal",
         "type": "int",
         "attr": "max_history_turns",
     },
-    "topic_summary": {
-        "section": "Chat Context",
-        "prompt": (
-            "Rolling topic summary mode for the query rewriter. "
-            "'last' = use only the most recent ASSISTANT response as topic context; "
-            "'all' = concatenate all ASSISTANT responses in the history window. "
-            "'last' is lower cost and avoids stale context; 'all' gives the rewriter "
-            "the full topic arc across multiple turns."
-        ),
-        "mode": "normal",
-        "type": "str",
-        "attr": "topic_summary_mode",
-    },
     "debug_level": {
         "section": "Chat Context",
         "prompt": (
             "Sets the verbosity of debug output. "
-            "Accepts a plain level number (e.g. '30') for <= mode, "
-            "'ge 30' for explicit >= mode, 'is 30' for exact-match mode, "
-            "or 'le 30' for <= mode (this level and all below). "
+            "Accepts a plain level number (e.g. '3000') for <= mode, "
+            "'ge 3000' for explicit >= mode, 'is 3000' for exact-match mode, "
+            "or 'le 3000' for <= mode (this level and all below). "
             "Higher levels show internal decisions, scoring, and filtering steps. "
             "Useful for diagnosing retrieval behavior or teaching how the pipeline works."
         ),
@@ -538,6 +537,8 @@ _PARSER_ONLY_TOKENS: list[str] = ["show"]
 EXTRA_TOKENS: list[str] = ["context"]
 
 _ASK_DIRECT_VALUE_TOKENS: set[str] = {
+    "referent_confidence_threshold",
+    "referent_ambiguity_margin",
     "summary_temperature",
     "chunk_overlap",
     "confidence_evaluation",
@@ -571,6 +572,8 @@ _ASK_DIRECT_VALUE_TOKENS: set[str] = {
 }
 
 _SET_DIRECT_VALUE_TOKENS: set[str] = {
+    "referent_confidence_threshold",
+    "referent_ambiguity_margin",
     "summary_length",
     "summary_temperature",
     "chunk_overlap",
@@ -615,8 +618,14 @@ _SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
             "use_chat_context",
             "history_keep",
             "history_prune",
+        ),
+        "Query Rewrite": (
+            "query_rewrite",
             "rewrite_context",
-            "topic_summary",
+        ),
+        "Referent Resolution": (
+            "referent_confidence_threshold",
+            "referent_ambiguity_margin",
         ),
         "Talk with": ("collection", "chat_name"),
         "File Input": ("file", "path", "metadata", "file_cap"),
@@ -645,7 +654,6 @@ _SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
             "history_keep",
             "history_prune",
             "rewrite_context",
-            "topic_summary",
         ),
         "Output": ("max_output_tokens", "context_size", "terminal_line_size"),
         "API passthrough": ("extra_ollama_options", "ollama_top_level_params"),

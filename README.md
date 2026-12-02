@@ -49,6 +49,7 @@ Service & optional integrations:
 - [Project status](#project-status) · [Citation](#citation) · [Disclaimer](#disclaimer)
 
 <a id="who-this-is-for"></a>
+
 ## 🎯 Who this is for
 
 - 🔬 Researchers and practitioners exploring *why* RAG pipelines succeed or fail
@@ -79,6 +80,7 @@ It provides a quick visual overview of the architecture, the four applications, 
 ---
 
 <a id="what-it-does"></a>
+
 ## 🧠 What it does — and why it exists
 
 Short: If you want to understand *why* your RAG fails, RAG-LCC gives you a playground to experiment with the parameters that matter. You can tune settings, compare alternatives on a small test corpus, and carry those insights back into your own RAG. You also get explicit confidence metrics per turn (`C_final`, `C_top`, `C_mean_top3`, `C_coverage`, `C_local`, `C_fallback_penalty`), so ingestion and retrieval changes can be evaluated with measurable signals instead of intuition. In other words, RAG-LCC is an insight tool with reusable ideas, not an everyday production RAG.
@@ -142,6 +144,7 @@ RAGChat summarizes documents.
 ---
 
 <a id="docclassify-overview"></a>
+
 ### 🏷️ DocClassify — Know your corpus before you index it
 
 Before indexing, `DocClassify` runs LLM‑powered keyword extraction and batch classification over eligible documents. Successfully classified files receive structured metadata — topic, category, language, and any custom fields you define — in a CSV.
@@ -158,6 +161,7 @@ Documents that fail the criteria are not processed for indexing in that run. Exi
 ---
 
 <a id="ragload-overview"></a>
+
 ### 📥 RAGLoad — Index with intent, filter at the gate
 
 `RAGLoad` ingests the documents you selected and builds four parallel indexes simultaneously:
@@ -176,16 +180,17 @@ Files unchanged since the last run are skipped. Files flagged by prior complianc
 ---
 
 <a id="ragchat-overview"></a>
+
 ### 💬 RAGChat — Retrieval that fights context failures
 
 `RAGChat` is a multi‑turn chat interface backed by the indexes built by RAGLoad. It is designed around the observation that **most RAG failures are not retrieval failures** — they are context assembly failures: semantically similar chunks that reinforce each other’s errors, pronoun references that resolved to the wrong entity two turns ago, or factually contradictory passages delivered side‑by‑side without scoping. See [Query Output Example](QUERY_OUTPUT_EXAMPLE.md) for an annotated full-pipeline run.
 
 Each query runs through a staged pipeline:
 
-1. **[Compliance](LEGAL.md) pre‑check** — configured checks evaluate the query and may block it; detection is not guaranteed
+1. **Question/action splitting** — enabled by default; separate information needs from answer actions before any rewrite. Preserve references for the history-aware rewrite, and keep the action unchanged for generation. Invalid or empty decomposition stops with clarification. Debug level 3000 shows queries and the action
 2. **Query language** — the selected orchestrator flow keeps the user's language or normalises the query to English via Argos Translate
 3. **Query rewriting** — pronouns and referents from prior turns resolved by a dedicated rewrite LLM; prefix with `new:` to start a new topic and reset the conversation
-4. **Retrieval gates and query splitting** — after normalization and approved history-aware rewriting, retrieval gates can stop underspecified or disallowed requests. Keyword/action splitting is **enabled by default**: a separate LLM call extracts information needs, keywords, and the operation to perform on retrieved evidence. Successful splitting replaces MultiQuery paraphrases; disabled or failed splitting uses the existing MultiQuery path
+4. **[Compliance](LEGAL.md) and retrieval gates** — check each resolved information question before retrieval; underspecified or disallowed questions stop the turn. Detection is not guaranteed. Splitting replaces MultiQuery paraphrases; disabling it restores the existing MultiQuery path
 5. **Hybrid retrieval** — enabled Vector + BM25 + Graph + Regex retrievers search each information need; BM25 additionally searches the combined keywords when enabled with nonzero weight. Existing language routing, metadata filters, guardrail/original-language legs, and weighted Reciprocal Rank Fusion remain in place. The optional DuckDuckGo web leg keeps its existing query
 6. **Near‑duplicate removal** — chunks sharing ≥ 85% token overlap collapsed before reranking
 7. **Cross‑encoder reranking** — with a split, score local chunks against their associated, language-shaped needs and keep each chunk's best raw score; keyword-only hits are scored against all needs. Retain the best local language and independently scored web candidates for the existing selector
@@ -222,6 +227,7 @@ grounding highlights and do not verify factual accuracy.
 ---
 
 <a id="ragchatservice-overview"></a>
+
 ### 🌐 RAGChatService — OpenAI‑compatible RAG as a service
 
 `RAGChatService` exposes a **limited subset of the OpenAI‑compatible REST API** (`POST /v1/chat/completions`). It can be used with [OpenWebUI](https://github.com/open-webui/open-webui) and other clients that support that subset; full OpenAI API compatibility is not provided.
@@ -233,6 +239,7 @@ Supports optional Bearer‑token authentication for `/v1/` routes, streaming, an
 ---
 
 <a id="quick-mental-model"></a>
+
 ## 🧭 Quick mental model
 
 ```text
@@ -281,15 +288,17 @@ Raw documents
 │  │  user query                                                 │    │
 │  │    │  orchestrator flow resolve (Config_Orchestrator)       │    │
 │  │    │      stage gates + confidence-step handoff             │    │
-│  │    │  ① compliance pre-check  (banned-phrase filter chain)  │    │
-│  │    │  ② query language: native or English (flow-defined)    │    │
-│  │    │  ③ query rewrite  (coreference resolution via LLM)     │    │
+│  │    ▼                                                        │    │
+│  │  keyword/action split LLM (default ON; separate call)       │    │
+│  │    valid: needs + keywords; preserve answer/action tasks    │    │
+│  │    off: MultiQuery; error/empty: stop with clarification    │    │
+│  │    │  ① query language: native or English (flow-defined)    │    │
+│  │    │  ② query rewrite  (coreference resolution via LLM)     │    │
+│  │    │  ③ compliance pre-check on final normalized query      │    │
 │  │    ▼                                                        │    │
 │  │  retrieval gates: clarification/refusal can stop the turn   │    │
 │  │    ▼                                                        │    │
-│  │  keyword/action split LLM (default ON; separate call)       │    │
-│  │    valid: needs + keywords; retain answer/action tasks      │    │
-│  │    off/error: existing MultiQuery alternate phrasings       │    │
+│  │  all resolved needs approved before any search begins       │    │
 │  │    │  needs OR primary + alternates → language query matrix │    │
 │  │    │  translation failure: skip language or stop (config)   │    │
 │  │    ▼                                                        │    │
@@ -361,7 +370,7 @@ Raw documents
 
 A few refinements to keep in mind when reading the pipeline above:
 
-- **Separate retrieval from the requested operation** — ask, for example, "Where do hedgehogs live and what do they eat? Create a list of foods." The split retrieves habitat and diet separately, adds a keyword BM25 leg, and asks the final LLM to answer both questions and produce the list. No intermediate keyword-entry turn is required; the existing manual keyword-then-action workflow remains available. The splitter consumes the original request, its translation, and the accepted rewrite; it does not independently reinterpret conversation history.
+- **Separate retrieval from the requested operation** — ask, for example, "Where do hedgehogs live and what do they eat? Create a list of foods." The split retrieves habitat and diet separately, adds a keyword BM25 leg, and asks the final LLM to answer both questions and produce the list. No intermediate keyword-entry turn is required; the existing manual keyword-then-action workflow remains available. The splitter consumes the original request and preserves references; only its information questions subsequently enter history-aware rewriting and normalization.
 - **Bounded evidence, not an agent loop** — comparisons and classifications reuse ordinary retrieval and answer generation. Missing evidence must be identified, not inferred from absence; splitting does not ensure every subject survives context selection. Standalone actions with no retrieval topic are unsupported. `summarize:` / `summary:` bypass splitting and use the full-document summary path.
 - **Context-window warning** — choosing a strategy in the CLI checks the active session `context_chunks`, not the configured preset count or candidate `fetch_k`. An approximate warning suggests fewer chunks, a narrower strategy, or a larger context window supported by the actual model/backend. It neither changes settings nor guarantees that a later prompt fits.
 - **Two rerank fallback guards (ordered)** — Guard A `run_low_score_fallback` runs first; when no local chunk clears threshold, strict rerank filtering is skipped and retrieval (RRF) order is used (`Rerank skipped`). Guard B `run_low_recall_rescue` runs only when Guard A does not fire; it re-adds query-overlap local misses from files already represented among the hits when strict thresholding leaves too few local hits in a large pool. If no table survived thresholding, one rescue slot is reserved for the best retrieval-ranked table fragment from those files, even without query-word overlap. The log identifies the retained table and its retrieval score. Rescue remains bounded by the retrieval/context settings; retaining a table does not guarantee the LLM will use or cite it.
@@ -377,7 +386,7 @@ The goal is **not** to feed the model *more* text — but to feed it **better, s
 
 ### 🧩 Orchestrator (retrieval control layer)
 
-[`Orchestrator`](src/Orchestrator/Orchestrator.py) is the internal control layer that runs one retrieval turn end-to-end while keeping concrete retrievers decoupled. It is instantiated in `RAGChatImpl` and coordinates the pipeline through a stage model (`prepare/normalize → gate → split or legacy expansion → local/web retrieve → merge/context build`). In practice, this means the orchestrator defines the per-turn pipeline flow and can include the additional confidence-evaluation step that emits operator-facing confidence signals.
+[`Orchestrator`](src/Orchestrator/Orchestrator.py) is the internal control layer that runs one retrieval turn end-to-end while keeping concrete retrievers decoupled. It is instantiated in `RAGChatImpl` and coordinates the pipeline through a stage model (`prepare → split question/action → rewrite and normalize questions → gate each question → local/web retrieve → merge/context build`). In practice, this means the orchestrator defines the per-turn pipeline flow and can include the additional confidence-evaluation step that emits operator-facing confidence signals.
 
 The [Orchestrator package](src/Orchestrator/) separates pipeline execution from its supporting responsibilities: `self.orchestratorMessages` owns traces, confidence-event emission, diagnostic notices, and buffered query reports; `self.orchestratorOverrides` resolves flow profiles and applies session/CLI overrides; `self.orchestratorHelper` owns candidate identity, native-leg merging, and best-rank merging across query variants. Shared pipeline records live in `OrchestratorTypes.py`. Pipeline methods separately handle required/optional query shaping, native indexed retrieval, flow setup, local retrieval, and web retrieval.
 
@@ -386,7 +395,7 @@ What it does today:
 - Resolves session/query inputs, including normalized query text and either split information needs or legacy multi-query alternates.
 - Defines the active turn flow profile and the confidence-evaluation handoff used by the answer-confidence output/logging path.
 - Applies retrieval gates before expensive retrieval legs run.
-- Runs and validates keyword/action decomposition after gates; successful splitting replaces local main-query fan-out, not the stored query or web query.
+- Runs keyword/action decomposition before normalization; only information questions are rewritten using the previous answer and checked before retrieval.
 - Plans and runs local retrieval stages (Vector, BM25, Graph, Regex), including guardrail dual-query execution and multilingual language-bucket routing.
 - Runs the optional web leg with administrator gating and optional pre-filtering.
 - Aggregates stage outputs, merges candidates, and builds final LLM context.
@@ -402,6 +411,7 @@ The orchestrator is an architectural component designed for extension. For examp
 ---
 
 <a id="feature-highlights"></a>
+
 ## 🔑 Feature Highlights
 
 Key capabilities organized by application. Full configuration details, defaults, and code examples in [CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md).
@@ -419,6 +429,7 @@ Key capabilities organized by application. Full configuration details, defaults,
 
 - **7 chunking strategies** with per-format routing: PDF→PDF_PAGE, DOCX/MD→heading, PPTX→slide, plain text→sliding window, sentences→sentence window, code/CSV→recursive, default→semantic boundary detection
 - **Four parallel indexes built simultaneously**: ChromaDB HNSW dense vectors, Okapi BM25 keyword index, spaCy entity co-occurrence graph, and a regex verb/noun lemma index (with language-aware BM25/Graph/Regex retrieval at query time)
+- **OCR text extration** in .pdf and .md files
 - **Compliance filter chain + masking** — configured patterns mask matches in extracted text; separate threshold-based checks may reject chunks before storage
 - **Obfuscation hardening** — leet-speak decoding (`1→i`, `3→e`, …) and Unicode confusable normalisation (Cyrillic lookalikes, `ß→ss`, …) run before detection
 - **Incremental processing** — SHA-256 hash check skips unchanged files; exclusion CSVs automatically drop previously-flagged documents
@@ -435,8 +446,8 @@ Key capabilities organized by application. Full configuration details, defaults,
 - **Cross-encoder reranking** — the selected cross-encoder (BGE reranker by default) rescores candidates; a per-strategy sigmoid threshold drops weak matches. If low-score fallback is enabled and no local chunk clears the threshold, selection falls back to retrieval order.
 - **Flow-profile orchestration with contradiction-aware overrides** — retrieval turns are governed by named flow profiles; when session CLI knobs override flow intent, orchestration lines attribute the exact overriding knob (for example `force_retrieve_mode=WEB`, `mark_text=false`, `rerank=0`). Flow profiles also gate both rerank fallback actions (`run_low_score_fallback`, `run_low_recall_rescue`), with deterministic order: low-score fallback first, then low-recall rescue only if the first did not short-circuit. For a plain-language guide to every flow and how to compare them, see [ORCHESTRATION_FLOWS.md](ORCHESTRATION_FLOWS.md); internals in [Orchestration Flows and CLI Override Precedence](ARCHITECTURE.md#orchestration-flows-and-cli-override-precedence) and [ENGLISH_ALL_MULTILEG Orchestration Flow](Documentation/FlowCharts/THOROUGH_QUERY_REWRITE.md).
 - **Confidence evaluation signals** — per-stage execution events, final retrieval confidence, and answer quality scores are recorded each turn. Dedicated `CONFIDENCE_FLAT` CSV files expose scalar metrics and `step.<name>.<occurrence>.<field>` columns without JSON blobs or duplicate session result fields. See [Confidence Evaluation and Signals](ARCHITECTURE.md#confidence-evaluation-and-signals).
-- **Answer grounding** — when enabled, matching answer/source spans may be highlighted in the CLI. `SERVE_RAGCHAT_GROUNDED_DOCS="1"` starts a loopback HTTP listener for HTML sources and answer pages (default port `11436`); other document formats retain file links/picker. Overlap does not establish factual accuracy.
-- **PDF page identity** — ingestion stores the physical PDF index in `PageNumber` for highlighting and the printed label in `PageLabel`. LLM context and citations show only the printed page (for example `Page 6`); when the label is unknown, they explicitly identify the physical index as `PDF page 12`. Physical page metadata is hidden from LLM context when a printed label is available. Re-ingest existing collections to replace older page prefixes; there is no compatibility conversion.
+- **Answer grounding** — when enabled, matching answer/source spans may be highlighted in the CLI. `SERVE_RAGCHAT_GROUNDED_DOCS="1"` starts a loopback HTTP listener for HTML sources and answer pages (default port `11436`); other document formats retain file links/picker. On supported terminals the answer-page link hides its token in the clickable target; other terminals and redirected output show the full URL. Anyone with the complete link can access the page while it is available. Overlap does not establish factual accuracy.
+- **PDF page identity** — page-located chunks retain the physical PDF index in `PageNumber` for highlighting and use `PageLabel` for the printed label when known. Embedded-picture OCR chunks reuse available labels from prose or tables on the same page. LLM context and citations show the printed page (for example `Page 6`), or `PDF page 12` when no label is available. Re-ingest affected PDFs to update existing chunks; there is no compatibility conversion.
 - **Compliance checks** can block queries and generated responses; streaming may emit tokens before the final response check
 - **Multi-turn conversational memory** — rolling topic summary, configurable turn window, batch pruning; `new:` starts a new topic and resets the conversation
 - **Translation** — Argos Translate normalises non-English queries to English before retrieval and rewriting; the same Argos runtime translates banlists for document-language compliance checks
@@ -447,14 +458,14 @@ Key capabilities organized by application. Full configuration details, defaults,
 
 - **Limited OpenAI-compatible REST API** (`POST /v1/chat/completions`) — supports clients using the implemented subset; see [API limitations](LEGAL.md#-no-openai--openwebui-feature-parity)
 - **OpenWebUI integration** — ChromaDB collections appear as selectable models in the dropdown; retrieval knobs (`strategy`, `retriever_k`, `threshold`, `web_search`, `web_weight`, `web_fetch_k`) surface as Advanced Parameters
-- **In-memory document cache** — `SERVE_RAGCHATSERVICE_GROUNDED_DOCS="1"` enables highlighted documents and grounded-answer HTML at `GET /marked/<document-token>.<ext>?token=<session-token>` on the existing API listener; configurable TTL, total size cap, and CORS origins. Anyone with a complete link can fetch the document while available; the `/v1/` API key does not protect `/marked`.
+- **In-memory document cache** — `SERVE_RAGCHATSERVICE_GROUNDED_DOCS="1"` enables highlighted documents and grounded-answer HTML at `GET /marked/<document-token>.<ext>?token=<session-token>` on the existing API listener; configurable TTL, total size cap, and CORS origins. Service terminal links hide the session token in the clickable target on supported terminals; other terminals and redirected output show the full URL. Anyone with a complete link can fetch the document while available; the `/v1/` API key does not protect `/marked`.
 - **Optional Bearer-token authentication for `/v1/`**, configurable host/port, optional streaming, automatic streaming downgrade when document grounding is active; marked-document links use separate access tokens
 - **`_OPENWEB_UI_WEBSEARCH`** — when `True` (and `WEB_SEARCH_MODE="1"`), the web leg is auto-enabled for every incoming OpenWebUI request that doesn't supply an explicit parameter
 
 ### 🔧 Cross-App
 
 - **Compliance pipeline is identical across all apps** — same algorithms (Regex+Levenshtein, Jaccard, BM25, KeyBERT), same banlist, per-app consensus thresholds
-- **15 named debug levels** (0–100, including `None`) — `Standard 30` shows pipeline flow; `Chunk Content 32` dumps full retrieved text; `Chat Prompt 60` shows the LLM input; changeable live in-chat.
+- **18 named debug levels** (0–15000, including `None`) — `Standard 3000` shows pipeline flow; `Chat History Metadata 3010` shows conversation annotations; `Chunk Content 3200` dumps full retrieved text; `Chat Prompt 6000` shows the LLM input; changeable live in-chat.
 - **Config hash verification** — startup rejects runs where any hash-pinned config file was edited without updating `_CRITICAL_CONFIG_HASHES` (`python src/Scripts/RecalcConfigHashes.py` to update). This includes `Config_Models.py`, `Config_Banned_Detection.py`, `Config_Banned_Content.py`, `Config_Banned_Prompts.py`, `Config_Load_Retrievers.py`, `Config_Load_Chunkers.py`, `Config_WebSearch.py`, and `Config_Internet_Env.py`.
 - **Offline configuration** — use local endpoints and available local models, disable web search, and set appropriate offline flags. Deployment disables the web-search master switch; other settings and development configurations may differ. Review [internet settings](INSTALL.md#-internet-access).
 - **License consent workflows** — RAG‑LCC does not bundle any model; consent is recorded per-model in `ModelGovernance/licenses/` before first use. Only the models selected by the `_ACTIVE_*` slots are checked. Switching to an unconsented model, or changing an active model's config, asks for consent again
@@ -462,6 +473,7 @@ Key capabilities organized by application. Full configuration details, defaults,
 ---
 
 <a id="configuration-at-a-glance"></a>
+
 ## 🎛️ Configuration at a Glance
 
 RAG‑LCC exposes every significant architectural decision as a configuration slot. Nothing is hardwired — chunking boundaries, retrieval algorithm mix, scoring thresholds, model roles, compliance rules, and answer grounding sensitivity are all independently tunable.
@@ -492,13 +504,14 @@ deployments. Use it to serve the LLMs, embedder, and reranker required by RAG-LC
 | **Web search** | DuckDuckGo integration; 3-stage pre-filter (BM25 + cosine + rerank); intent blocking; per-session weight | Augment local retrieval with live web results; configure filtering aggressively enough to suppress noise |
 | **Answer grounding** | Sentence-level overlap detection; configurable match strictness; color markers per output mode | Inspect matching evidence; overlap does not establish accuracy |
 | **Integration** | Ollama or vLLM backend; `RAGChatService` (limited OpenAI-compatible REST); OpenWebUI integration | Explore the pipeline through CLI or supported API clients |
-| **Observability** | Named debug levels (`None 0` → `Streaming 100`); in-chat toggle; performance event log | Trace retrieval scores, merged chunk pool, prompt text, grounding markers and raw token stream |
+| **Observability** | Named debug levels (`None 0` → `Markdown 15000`); in-chat toggle; performance event log | Trace retrieval scores, merged chunk pool, prompt text, grounding markers and raw token stream |
 
 Find settings by task in the [configuration reference](CONFIGURATION_REFERENCE.md#configuration-by-task), or by file and field in the [architecture inventory](ARCHITECTURE.md#configuration-field-inventory).
 
 ---
 
 <a id="documentation"></a>
+
 ## ❓ Documentation
 
 | Document | What's inside |
@@ -508,6 +521,7 @@ Find settings by task in the [configuration reference](CONFIGURATION_REFERENCE.m
 | 📚 [CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md) | Task-oriented settings · CLI overrides · translation config · troubleshooting |
 | 🏗️ [ARCHITECTURE.md](ARCHITECTURE.md) | Pipeline internals · [configuration field inventory](ARCHITECTURE.md#configuration-field-inventory) · compliance · chunking · query rewrite |
 | 🧭 [HANDS_ON_TOUR.md](HANDS_ON_TOUR.md) | Curated hands-on session and suggested experiments |
+| 🔀 [ORCHESTRATOR.md](ORCHESTRATOR.md) | Orchestration concepts · query sources · retrieval legs · flow controls |
 | 🔀 [ORCHESTRATION_FLOWS.md](ORCHESTRATION_FLOWS.md) | Retrieval flows explained: query versions · legs · every shipped flow · experiment recipes · multilingual runs |
 | 🔐 [SECURITY.md](SECURITY.md) | Security policy · threat model · limitations · web search risks |
 | ⚖️ [LEGAL.md](LEGAL.md) | This document — definitions, governance, disclaimers |
@@ -550,11 +564,16 @@ Some design decisions in RAG‑LCC are motivated by concrete failure analyses:
 - **15 Months Building a RAG System in Retirement: Lessons Learned and What Actually Worked**
   Reddit write‑up on lessons learned building RAG‑LCC from the ground up — architectural decisions, what worked, what didn't, and practical insights from extended experimentation
   [https://www.reddit.com/r/Rag/comments/1valvk6/15_months_building_a_rag_system_in_retirement/](https://www.reddit.com/r/Rag/comments/1valvk6/15_months_building_a_rag_system_in_retirement/)
+- **Query rewrite - I struggle**
+  Reddit discussion on query rewriting
+  [https://www.reddit.com/r/Rag/comments/1y7hlne/query_rewrite_i_struggle/](https://www.reddit.com/r/Rag/comments/1y7hlne/query_rewrite_i_struggle/)
+
 These are not tutorials — they document *observed failure modes* that this lab explores programmatically.
 
 ---
 
 <a id="project-status"></a>
+
 ## ⚠️ Project status
 
 🧪 **Experimental / lab software**
@@ -570,6 +589,7 @@ It is **not** a plug‑and‑play production framework.
 ---
 
 <a id="citation"></a>
+
 ## ⭐ Citation & visibility
 
 If this project helps you reason about **retrieval, chunking, and context assembly failures** in RAG systems, a ⭐ helps other practitioners find it.
@@ -579,6 +599,7 @@ A `CITATION.cff` file is included for academic or technical reference.
 ---
 
 <a id="quick-start"></a>
+
 ### TL;DR — try it locally
 
 Read [INSTALL.md](INSTALL.md#-0-guided-setup-first) before running anything. You get information what will be done during setup.
@@ -601,6 +622,7 @@ Read [INSTALL.md](INSTALL.md#-required-model-license-consent) before running any
 accepted on first start.
 
 <a id="disclaimer"></a>
+
 ## RAG‑LCC — Disclaimer
 
 ### ⚠️ Experimental Research Framework

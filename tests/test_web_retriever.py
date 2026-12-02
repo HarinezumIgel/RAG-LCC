@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from langchain_core.documents.base import Document as LangchainDocument
 
+from Gui.Colors import YELLOW
 from Retrievers.WebRetriever import WebRetriever
 
 # ---------------------------------------------------------------------------
@@ -93,6 +94,28 @@ def _patch_ai_clean():
     ai_stub.check_user_prompt_with_filter_chain.return_value = (False, {})
     ai_stub.check_prompt_with_llm_guard.return_value = (False, "")
     return patch("AI.AIHelpers.AIHelpers", return_value=ai_stub)
+
+
+def test_web_search_displays_sanitized_query_before_backend(monkeypatch):
+    retriever = _make_retriever()
+    pretty = MagicMock()
+    retriever.pretty = pretty
+    monkeypatch.setattr(
+        retriever, "_sanitize_query", lambda _query: ("sanitized", False, "", "NONE")
+    )
+
+    def search(query: str, _k: int) -> list[dict[str, Any]]:
+        pretty.write.assert_called_with(
+            "I",
+            "Web",
+            "Internet search started — backend: 'duckduckgo'  query: 'sanitized'",
+            color=YELLOW,
+        )
+        assert query == "sanitized"
+        return []
+
+    monkeypatch.setattr(retriever, "_search_duckduckgo", search)
+    assert retriever.query("original") == []
 
 
 # ===========================================================================

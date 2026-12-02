@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, NoReturn, cast
 
 import requests
+import wcwidth  # type: ignore[reportMissingTypeStubs]
 
 from Commons.Exceptions import (ArgosConsentMissingError, ArgosPermissionError,
                                 BackendUnavailableError,
@@ -33,13 +34,14 @@ from Commons.Exceptions import (ArgosConsentMissingError, ArgosPermissionError,
                                 DocumentsDirError, EmbedModelMismatch,
                                 ExclusionsError, HFDownloaderError,
                                 InternetConnectionDisabledError,
-                                InvalidCollectionName, LLMComplianceCheckError,
-                                LLMResultError, LocalLLMEndpointNotAvailable,
-                                ModelLoadError, NLTKStopwordsMissingError,
-                                NoVirtualEnvError, PersistDirError,
-                                PromptComplianceError, RerankError,
-                                SpacyConsentMissingError, TesseractPathError,
-                                UserNoDownLoadAccept)
+                                InvalidCollectionName,
+                                InvalidDocumentsDirError,
+                                LLMComplianceCheckError, LLMResultError,
+                                LocalLLMEndpointNotAvailable, ModelLoadError,
+                                NLTKStopwordsMissingError, NoVirtualEnvError,
+                                PersistDirError, PromptComplianceError,
+                                RerankError, SpacyConsentMissingError,
+                                TesseractPathError, UserNoDownLoadAccept)
 from Config.AddConstantsFromConfigFile import AddConstantsFromConfigFile
 from Config.Config import Config
 from Gui.Banner import Banner
@@ -58,7 +60,7 @@ def suppress_argos_logging(debug_level: int = 0) -> None:
     blingfire sentence splitting. Argos may still emit warnings from its
     utils logger. Silence them unless DEBUG_LEVEL is very high.
     """
-    if debug_level < 55:
+    if debug_level < 5500:
         logging.getLogger("argostranslate.utils").setLevel(logging.ERROR)
 
 
@@ -66,19 +68,9 @@ class StartupCommons:
     @staticmethod
     def _resolve_expected_stopwords_dir(cfg: Config) -> Path | None:
         """Resolve expected stopwords directory from configured _CACHE_PATH."""
-        configured_cache_path = cfg.get_str(
-            "_CACHE_PATH", ".caches", silent=True
-        ).strip()
-        if not configured_cache_path:
-            configured_cache_path = ".caches"
+        from Helpers.FileUtils import resolve_cache_root_absolute
 
-        cache_root = Path(configured_cache_path).expanduser()
-        if not cache_root.is_absolute():
-            project_root = cfg.get_str("_ABSOLUTE_PATH", "", silent=True).strip()
-            if project_root:
-                cache_root = Path(project_root).expanduser() / cache_root
-
-        return cache_root.resolve() / "nltk" / "corpora" / "stopwords"
+        return resolve_cache_root_absolute(cfg) / "nltk" / "corpora" / "stopwords"
 
     @staticmethod
     def _ensure_nltk_stopwords_installed(cfg: Config) -> None:
@@ -217,11 +209,33 @@ class StartupCommons:
     @staticmethod
     def _validate_config_path_slots(cfg: Config) -> None:
         """Fail fast on root-path config slots and print presence for each path."""
-        from Commons.DriveRootGuard import is_drive_root, resolve_guard_path
+        from Commons.DriveRootGuard import (HomeShorthandPathError,
+                                            is_drive_root, resolve_guard_path)
 
         pretty = PrettyWriter(always_on=True)
         project_root = StartupCommons._resolve_project_root(cfg)
         path_slots = StartupCommons._collect_path_slots(cfg)
+        resolved_slots: list[tuple[str, str, str]] = []
+        for slot, raw in path_slots:
+            try:
+                resolved = resolve_guard_path(raw, base_dir=str(project_root))
+            except HomeShorthandPathError as exc:
+                raise ConfigurationError(
+                    f"Invalid configuration path {slot}: {exc} "
+                    f"Update {slot} to use an explicit path."
+                ) from exc
+            resolved_slots.append((slot, raw, resolved))
+
+        def display_width(text: str) -> int:
+            width = wcwidth.wcswidth(text)
+            return width if width >= 0 else len(text)
+
+        slot_width = max(
+            (display_width(slot) for slot, _, _ in resolved_slots), default=0
+        )
+        path_width = max(
+            (display_width(path) for _, _, path in resolved_slots), default=0
+        )
 
         pretty.write(
             "I",
@@ -236,8 +250,7 @@ class StartupCommons:
             color=BRIGHT_BLUE,
         )
 
-        for slot_name, raw_path in path_slots:
-            resolved = resolve_guard_path(raw_path, base_dir=str(project_root))
+        for slot_name, raw_path, resolved in resolved_slots:
             if is_drive_root(resolved):
                 raise ConfigurationError(
                     "Invalid root path in configuration: "
@@ -258,8 +271,11 @@ class StartupCommons:
             pretty.write(
                 "I",
                 "Config path",
-                f"{slot_name} -> {resolved} present{presence_detail}: {present}",
+                f"{slot_name}{' ' * (slot_width - display_width(slot_name))} -> "
+                f"{resolved}{' ' * (path_width - display_width(resolved))} "
+                f"{'present' + presence_detail:<24}: {present}",
                 color=(BRIGHT_BLUE if present == "YES" else WHITE),
+                max_line_length=max(999, slot_width + path_width + 100),
             )
 
     @staticmethod
@@ -278,9 +294,17 @@ class StartupCommons:
 
     @staticmethod
     def _resolve_project_root(cfg: Config) -> Path:
+        from Commons.DriveRootGuard import (HomeShorthandPathError,
+                                            require_direct_path)
+
         configured_root = cfg.get("_ABSOLUTE_PATH", None)
         if configured_root:
-            return Path(str(configured_root)).expanduser().resolve()
+            try:
+                return Path(require_direct_path(str(configured_root))).resolve()
+            except HomeShorthandPathError as exc:
+                raise ConfigurationError(
+                    f"Invalid _ABSOLUTE_PATH: {exc} Update the configured project root."
+                ) from exc
         return Path(__file__).resolve().parents[2]
 
     @staticmethod
@@ -665,6 +689,16 @@ class StartupCommons:
             StartupCommons._ensure_safe_startup_root(cfg)
             StartupCommons._validate_collection_config(cfg)
             StartupCommons._validate_config_path_slots(cfg)
+            if app_name in ("RAGChat", "RAGChatService"):
+                from Helpers.ChromaDBHelper import ChromaDBHelper
+
+                chroma = ChromaDBHelper(cfg=cfg, pretty=PrettyWriter(always_on=True))
+                collection_name, directory = chroma.change_chroma_collection()
+                chroma.get_chroma_client_and_collection(
+                    directory,
+                    collection_name,
+                    create_if_missing=False,
+                )
             StartupCommons._validate_all_stage_check_requirements(cfg)
 
             banner = Banner(cfg)
@@ -803,6 +837,10 @@ class StartupCommons:
 
         if isinstance(exc, FileNotFoundError):
             pretty.write("W", "FILE NOT FOUND", str(exc), color=ORANGE)
+            StartupCommons._die()
+
+        if isinstance(exc, InvalidDocumentsDirError):
+            pretty.write("E", "Documents directory", str(exc), color=RED)
             StartupCommons._die()
 
         if isinstance(

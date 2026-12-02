@@ -4,6 +4,7 @@ title: RAG-LCC
 description: Your local RAG experimentation lab. Identify where RAG fails
 ---
 
+<!-- markdownlint-disable-next-line MD033 -->
 <style>
 body {
   background-color: #000;
@@ -34,6 +35,7 @@ img[alt="RAG-LCC hedgehog icon"] {
 }
 </style>
 
+<!-- markdownlint-disable-next-line MD025 -->
 # 🧪 RAG‑LCC Your local RAG experimentation lab. Identify where RAG fails
 
 <p align="center">
@@ -110,6 +112,7 @@ The presentation also highlights tabular answers, document summarization, and th
 ## What you get
 
 - [Hybrid retrieval pipeline](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#retrieval-chunk-selection) with Vector, BM25, Graph, and Regex retrieval
+- [OCR text extraction](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#️-picture-ocr) in .pdf and .md files
 - [Multi-turn chat support](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#-chat-context) with [query rewriting and topic switching](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#query-rewrite-coreference-resolution)
 - [Document summarization](https://github.com/HarinezumIgel/RAG-LCC/blob/main/HANDS_ON_TOUR.md#summarize-an-indexed-document) across all indexed chunks of a selected document
 - Optional web retrieval to augment local results with live web content
@@ -219,6 +222,8 @@ accuracy.
   [CONFIGURATION_REFERENCE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/CONFIGURATION_REFERENCE.md)
 - Architecture deep dive
   [ARCHITECTURE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md)
+- Retrieval orchestration guide
+  [ORCHESTRATOR.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ORCHESTRATOR.md)
 - Query output walkthrough
   [QUERY_OUTPUT_EXAMPLE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/QUERY_OUTPUT_EXAMPLE.md)
 - Hands-on tour

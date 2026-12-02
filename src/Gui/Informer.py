@@ -27,9 +27,11 @@ from Globals.Session import Session
 from Gui.Colors import GREEN, ORANGE, RED, YELLOW
 from Gui.PrettyWriter import PrettyWriter
 from Helpers.ChromaDBHelper import ChromaDBHelper
+from Helpers.ConfidenceLogger import ConfidenceLogger
 from Helpers.CSVWriter import CSVWriter
 from Helpers.DebugHelper import DebugHelper
 from Helpers.Helpers import Helpers
+from Helpers.PerfLogger import PerfLogger
 from Helpers.PipelineSettingsSummarizer import PipelineSettingsSummarizer
 
 
@@ -213,9 +215,9 @@ class Informer:
         if self.friendly_name == "RAGLoad":
             self._delete_collection()
         show_config = (
-            DebugHelper.check_session(session, 40)
+            DebugHelper.check_session(session, 4000)
             if session is not None and session.debug_level is not None
-            else DebugHelper.check(self.cfg, 40)
+            else DebugHelper.check(self.cfg, 4000)
         )
         if show_config:
             self.pretty.write(
@@ -288,7 +290,7 @@ class Informer:
             self.pretty.write(
                 "W",
                 "Chroma DB collection",
-                f"Chroma DB collection: {collection} is deleted.\n"
+                f"Chroma DB collection: {collection} is scheduled for deletion.\n"
                 f"Key: Configuration/Config_Global.py RETRIEVAL_STORES_KEEP: {keepIndexes}",
             )
             self.chromaDBHelper.chroma_coll_name_and_mkdir_or_del("delete", collection)
@@ -373,10 +375,7 @@ class Informer:
                 raise CollectionNotFoundError(msg)
 
     def show_results(self) -> None:
-        """
-        Print counters and convert provided CSVs to XLSX (strip .csv and replace with .xlsx).
-        Returns a dict with created xlsx paths (or None).
-        """
+        """Print processing counters and paths to the generated logs."""
         # Good (always level "O" in original)
         self.write_counter_and_csv(
             label="Good:    ",
@@ -419,6 +418,28 @@ class Informer:
             "Not processed: ",
             f"Files: {self.ignoredCounter.get()} Reason: Unchanged file hash",
         )
+        self.report_diagnostic_logs()
+
+    def show_chat_results(self) -> None:
+        """Print chat log paths using the same reporting as other applications."""
+        self.write_counter_and_csv(
+            label="RAG_CHAT_QUERIES:  ",
+            count=0,
+            csv_key="HUMAN_REVIEW",
+            log_message="Have a look at RAG_CHAT_QUERIES .xlsx / .csv file",
+            failure_indication=True,
+        )
+        self.report_diagnostic_logs(include_confidence=True)
+
+    def report_diagnostic_logs(self, *, include_confidence: bool = False) -> None:
+        """Report existing diagnostic files without creating new logs."""
+        if include_confidence:
+            confidence_path = ConfidenceLogger().written_csv_path()
+            if confidence_path:
+                self.pretty.write("I", "Logs", f"Confidence log CSV: {confidence_path}")
+        performance_path = PerfLogger().written_log_path()
+        if performance_path:
+            self.pretty.write("I", "Logs", f"Performance log: {performance_path}")
 
     def write_counter_and_csv(
         self,

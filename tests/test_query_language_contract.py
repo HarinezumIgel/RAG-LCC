@@ -8,7 +8,7 @@
 Covers:
 - _normalize_query tracks user_language vs retrieval_language and
     orig/post-rewrite English retrieval queries
-- post-rewrite non-English handling (strict retry and translation fallback)
+- post-rewrite language handling (direct English translation and native retry)
 - _fetch_local_docs runs both post-rewrite and orig-translated retrieval legs
     and fuses them
 """
@@ -18,13 +18,18 @@ import re
 import sys
 import textwrap
 import time
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from Orchestrator.Orchestrator import Orchestrator
+from Orchestrator.OrchestratorMessages import OrchestratorMessages
+from Chat.Query.QueryNormalizer import QueryNormalizer
+from Chat.Query.SubjectQuery import analyze_subject_query
 from Commons.Exceptions import QueryTranslationError
 from Orchestrator import FlowConfig
 
@@ -78,6 +83,195 @@ class StubSession:
         self.base_kwargs: dict[str, Any] | None = None
         self.debug_level: int | None = 0
         self.debug_mode: str = "ge"
+
+
+@pytest.mark.parametrize("service", [False, True])
+def test_final_query_checks_run_once_before_retrieval(service: bool) -> None:
+    final = "compliance filters"
+    session = SimpleNamespace(
+        query="create a diagram of it",
+        is_service=service,
+        final_prompt_check_md="",
+        final_query_compliance_blocked=False,
+    )
+    ai = SimpleNamespace(
+        accumulator=Mock(),
+        check_user_prompt_with_filter_chain=Mock(return_value=(False, [])),
+        check_prompt_with_llm_guard=Mock(return_value=(False, "")),
+    )
+    host = SimpleNamespace(
+        aiHelpers=ai,
+        cfg=SimpleNamespace(get_bool=Mock(return_value=False)),
+        pretty=Mock(),
+        _log_final_query_check=Mock(),
+        retrievalGate=SimpleNamespace(check_pronouns_resolved=Mock(return_value=False)),
+        intent_filter=SimpleNamespace(score_query=Mock(return_value=(0, "ALLOW", []))),
+    )
+    assert QueryNormalizer._check_gates(host, session, final) is False
+    ai.check_user_prompt_with_filter_chain.assert_called_once_with(
+        final, "PROMPT_CHECK"
+    )
+    ai.check_prompt_with_llm_guard.assert_called_once_with(final)
+    assert host._log_final_query_check.call_count == 2
+    paths = [
+        call.kwargs["path"] for call in host.intent_filter.score_query.call_args_list
+    ]
+    assert paths == (["service", "local"] if service else ["local"])
+    assert all(
+        call.args[0] == final for call in host.intent_filter.score_query.call_args_list
+    )
+
+
+@pytest.mark.parametrize("stage", ["filter", "guard", "service"])
+def test_final_query_rejection_blocks_retrieval(stage: str) -> None:
+    session = SimpleNamespace(
+        query="original action",
+        is_service=True,
+        final_prompt_check_md="",
+        final_query_compliance_blocked=False,
+        clarification_response=None,
+    )
+    ai = SimpleNamespace(
+        check_user_prompt_with_filter_chain=Mock(return_value=(stage == "filter", [])),
+        check_prompt_with_llm_guard=Mock(return_value=(stage == "guard", "reason")),
+    )
+    host = SimpleNamespace(
+        aiHelpers=ai,
+        cfg=SimpleNamespace(get_bool=Mock(return_value=False)),
+        pretty=Mock(),
+        _log_final_query_check=Mock(),
+        retrievalGate=SimpleNamespace(check_pronouns_resolved=Mock(return_value=False)),
+        intent_filter=SimpleNamespace(
+            score_query=Mock(return_value=(9, "REFUSE", ["test"]))
+        ),
+    )
+    assert QueryNormalizer._check_gates(host, session, "resolved subject") is True
+    assert session.final_query_compliance_blocked
+    assert "can't help" in session.clarification_response
+    host.retrievalGate.check_pronouns_resolved.assert_not_called()
+    if stage == "filter":
+        ai.check_prompt_with_llm_guard.assert_not_called()
+    if stage != "service":
+        host.intent_filter.score_query.assert_not_called()
+
+
+@pytest.mark.parametrize("service", [False, True])
+def test_prompt_guard_refusal_has_red_exclamation_in_cli_and_service(
+    service: bool,
+) -> None:
+    from Chat.Chatter import Chatter
+
+    session = SimpleNamespace(
+        is_service=service,
+        final_prompt_check_md="",
+        final_query_compliance_blocked=False,
+        clarification_response=None,
+    )
+    accumulator = Mock()
+    accumulator.format_results_as_md.return_value = "query check"
+    host = SimpleNamespace(
+        aiHelpers=SimpleNamespace(
+            accumulator=accumulator,
+            check_user_prompt_with_filter_chain=Mock(return_value=(False, [])),
+            check_prompt_with_llm_guard=Mock(return_value=(True, "unsafe")),
+        ),
+        cfg=SimpleNamespace(get_bool=Mock(return_value=False)),
+        pretty=Mock(),
+        _log_final_query_check=Mock(),
+        terminal_line_size=100,
+        print_llm_answer=Mock(),
+    )
+    assert QueryNormalizer._check_gates(host, session, "resolved subject")
+    delivered: list[str] = []
+    success, message = Chatter._handle_no_results(
+        host,
+        session,
+        "resolved subject",
+        "",
+        delivered.append if service else None,
+        "original",
+    )
+    assert success and message is not None
+    assert "❗ **Guard:** unsafe" in message
+    assert "❗ **Guard:** unsafe" in host.print_llm_answer.call_args_list[0].args[0]
+    if service:
+        assert "".join(delivered) == message
+
+
+def test_final_guard_failure_is_not_treated_as_success() -> None:
+    session = SimpleNamespace(
+        query="original",
+        is_service=False,
+        final_prompt_check_md="",
+        final_query_compliance_blocked=False,
+    )
+    ai = SimpleNamespace(
+        accumulator=Mock(),
+        check_user_prompt_with_filter_chain=Mock(return_value=(False, [])),
+        check_prompt_with_llm_guard=Mock(side_effect=RuntimeError("guard unavailable")),
+    )
+    host = SimpleNamespace(
+        aiHelpers=ai,
+        cfg=SimpleNamespace(get_bool=Mock(return_value=False)),
+        pretty=Mock(),
+        _log_final_query_check=Mock(),
+    )
+    with pytest.raises(RuntimeError, match="guard unavailable"):
+        QueryNormalizer._check_gates(host, session, "resolved subject")
+
+
+def test_final_query_checks_write_audit_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+
+    module = importlib.import_module("Chat.Query.QueryValidation")
+    collector = Mock()
+    collector.prepare_for_csv_print.return_value = ["filter-row"]
+    collector.prepare_print_for_chat.return_value = ["guard-row"]
+    writer = Mock()
+    monkeypatch.setattr(module, "BannedPhraseCollector", lambda: collector)
+    monkeypatch.setattr(module, "CSVWriter", lambda: writer)
+    host = SimpleNamespace()
+    QueryNormalizer._log_final_query_check(host, True, [SimpleNamespace(phrase="test")])
+    QueryNormalizer._log_final_query_check(host, False, [])
+    assert collector.prepare_for_csv_print.call_args.args[1]["Status"] == "NOT_OK"
+    assert collector.prepare_print_for_chat.call_args.args[0]["Status"] == "OK"
+    assert writer.write_json2csv.call_args_list[0].args == (
+        ["filter-row"],
+        "HUMAN_REVIEW",
+    )
+    assert writer.write_json2csv.call_args_list[1].args == (
+        ["guard-row"],
+        "HUMAN_REVIEW",
+    )
+
+
+def test_guard_model_failure_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+    from AI.AIHelpers import AIHelpers
+    from Commons.Exceptions import LLMComplianceCheckError
+
+    budget = SimpleNamespace(
+        compute_dynamic_max_tokens=Mock(return_value=100),
+        get_context_limit=Mock(return_value=1000),
+    )
+    monkeypatch.setattr(
+        importlib.import_module("AI.TokenBudget"), "TokenBudget", lambda: budget
+    )
+    helper: Any = object.__new__(AIHelpers)
+    helper.helpers = SimpleNamespace(
+        get_compliance_config_slot=Mock(return_value="slot"),
+        get_model_args=Mock(return_value={"MODEL": "guard", "PROMPT_CHAT": "prompt"}),
+        get_active_endpoint_args=Mock(return_value={}),
+    )
+    helper.cfg = SimpleNamespace(
+        get_bool=Mock(return_value=True),
+        get_float=Mock(return_value=0.1),
+        get_int=Mock(return_value=1),
+        indirect_get=Mock(return_value=("{USER_MESSAGE}", "prompt")),
+    )
+    helper.check_provided_prompt = Mock(side_effect=LLMComplianceCheckError("failed"))
+    with pytest.raises(LLMComplianceCheckError, match="failed"):
+        helper.check_prompt_with_llm_guard("resolved subject")
 
 
 class StubFileUtils:
@@ -251,7 +445,7 @@ class StubPerfLogger:
 def _extract_method(method_name: str) -> str:
     for filename in (
         "RAGChatImpl.py",
-        "QueryNormalizer.py",
+        os.path.join("Query", "QueryNormalizer.py"),
         "LocalRetrieverExecutor.py",
     ):
         path = os.path.join(os.path.dirname(_RAG_IMPL_SRC), filename)
@@ -269,17 +463,32 @@ def _extract_method(method_name: str) -> str:
     )
 
 
+from Chat.Query.QueryRewriteMode import (  # noqa: E402
+    RewriteFailureState,
+    can_use_rewrite_history,
+    mark_rewrite_failure,
+)
+
+
 def _load_method(name: str) -> Any:
     ns: dict[str, Any] = {
         "Any": Any,
         "cast": cast,
         "Session": StubSession,
         "CYAN": "CYAN",
+        "BROWN": "BROWN",
+        "BRIGHT_BROWN": "BRIGHT_BROWN",
+        "YELLOW": "YELLOW",
         "time": time,
         "DebugHelper": _DebugHelperStub,
         "BM25Retriever": StubBM25RetrieverClass,
         "QueryTranslationError": QueryTranslationError,
         "FlowConfig": FlowConfig,
+        "OrchestratorMessages": OrchestratorMessages,
+        "analyze_subject_query": analyze_subject_query,
+        "RewriteFailureState": RewriteFailureState,
+        "can_use_rewrite_history": can_use_rewrite_history,
+        "mark_rewrite_failure": mark_rewrite_failure,
     }
     exec(compile(_extract_method(name), _RAG_IMPL_SRC, "exec"), ns)
     return ns[name]
@@ -303,7 +512,8 @@ _indexed_retriever_specs = _load_method("_indexed_retriever_specs")
 _run_indexed_local_retrievers = _load_method("_run_indexed_local_retrievers")
 _store_guardrail_retrieval_topk = _load_method("_store_guardrail_retrieval_topk")
 _apply_post_rewrite_translation = _load_method("_apply_post_rewrite_translation")
-_rewrite_query_with_strict_retry = _load_method("_rewrite_query_with_strict_retry")
+_rewrite_query = _load_method("_rewrite_query")
+_retry_native_rewrite_language = _load_method("_retry_native_rewrite_language")
 _log_query_language_drift = _load_method("_log_query_language_drift")
 _set_effective_query_metadata = _load_method("_set_effective_query_metadata")
 _translate_query_to_english = _load_method("_translate_query_to_english")
@@ -317,7 +527,10 @@ class NormalizeShell:
     _resolve_turn_translation_backend = _resolve_turn_translation_backend
     _detect_raw_query_language = _detect_raw_query_language
     _apply_post_rewrite_translation = _apply_post_rewrite_translation
-    _rewrite_query_with_strict_retry = _rewrite_query_with_strict_retry
+    _rewrite_query = _rewrite_query
+    _rewrite_latest_answer = QueryNormalizer._rewrite_latest_answer
+    _retry_native_rewrite_language = _retry_native_rewrite_language
+    _rewrite_subject_query = QueryNormalizer._rewrite_subject_query
     _log_query_language_drift = _log_query_language_drift
     _set_effective_query_metadata = _set_effective_query_metadata
     _translate_query_to_english = _translate_query_to_english
@@ -349,6 +562,141 @@ class NormalizeShell:
         self, _query: str, _session: StubSession
     ) -> list[str]:
         return []
+
+
+def test_deterministic_resolution_does_not_invoke_rewriter_or_llm_alternates():
+    shell = NormalizeShell(
+        language_map={},
+        translations={},
+        rewrite_normal="wrong",
+        rewrite_strict="wrong",
+    )
+    shell.promptRewrite.rewrite = Mock(side_effect=AssertionError("unexpected rewrite"))
+    shell._generate_alternate_queries = Mock(
+        side_effect=AssertionError("unexpected expansion")
+    )
+    session = StubSession("Are hedgehogs mammals?")
+    session.referent_resolution = {"decisions": [{"pronoun": "they"}]}
+
+    final, alternatives = shell._normalize_query(session, "Are they mammals?")
+
+    assert final == "Are hedgehogs mammals?"
+    assert alternatives == []
+    assert session.effective_query_reason == "rewritten"
+    shell.promptRewrite.rewrite.assert_not_called()
+    shell._generate_alternate_queries.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "strict_candidate,expected_reason",
+    [
+        ("nonenglish retry", "initial failure"),
+        ("", "initial failure"),
+        ("english retry", "retry failure"),
+    ],
+)
+def test_native_retry_keeps_reason_of_selected_rewrite(
+    strict_candidate, expected_reason
+):
+    shell = NormalizeShell(
+        language_map={
+            "nonenglish": "german",
+            "nonenglish retry": "german",
+            "english retry": "english",
+        },
+        translations={},
+        rewrite_normal="",
+        rewrite_strict="",
+    )
+    session = StubSession("original")
+    session.retrieval_language_mode = "NATIVE"
+
+    def rewrite(s, *, strict_language=None):
+        s.rewrite_was_underspecified = True
+        s.rewrite_underspecified_reason = (
+            "retry failure" if strict_language else "initial failure"
+        )
+        return strict_candidate if strict_language else "nonenglish"
+
+    shell.promptRewrite.rewrite = rewrite
+    shell._normalize_query(session, "original")
+    assert session.rewrite_was_underspecified
+    assert session.rewrite_underspecified_reason == expected_reason
+
+
+@pytest.mark.parametrize("mode", ["ENGLISH", "NATIVE"])
+@pytest.mark.parametrize("failure_kind", ["ambiguous_reference", "missing_referent"])
+def test_unresolved_reference_is_not_guessed_again_during_language_enforcement(
+    mode, failure_kind
+):
+    shell = NormalizeShell(
+        language_map={"Hat es RAM?": "german"},
+        translations={},
+        rewrite_normal="",
+        rewrite_strict="",
+    )
+    session = StubSession("Does it have RAM?")
+    session.retrieval_language_mode = mode
+    calls = []
+
+    def rewrite(s, *, strict_language=None):
+        calls.append(strict_language)
+        s.rewrite_was_underspecified = True
+        s.rewrite_failure_kind = failure_kind
+        s.rewrite_underspecified_reason = 'the reference "es" could not be resolved'
+        return "Hat es RAM?"
+
+    shell.promptRewrite.rewrite = rewrite
+    shell._normalize_query(session, "Does it have RAM?")
+    assert calls == [None]
+    assert session.rewrite_failure_kind == failure_kind
+    assert (
+        session.rewrite_underspecified_reason
+        == 'the reference "es" could not be resolved'
+    )
+
+
+def test_inherited_subject_uses_its_own_language_and_skips_rewriting():
+    subject = "compliance filters"
+    command = "Mach ein Diagramm."
+    shell = NormalizeShell(
+        language_map={command: "german", subject: "english"},
+        translations={(subject, "german"): "incorrect translation"},
+        rewrite_normal="unwanted rewrite",
+        rewrite_strict="unwanted retry",
+    )
+    session = StubSession(subject)
+    session.user_query_input = command
+    session.keyword_action_split = SimpleNamespace(subject_query=subject)
+    session.subject_reuse_eligible = True
+
+    final, _ = shell._normalize_query(session, command)
+
+    assert final == subject
+    assert session.user_language == "german"
+    assert session.effective_query_reason == "rewritten"
+    assert shell.promptRewrite.calls == []
+    assert shell._translator.calls == []
+
+
+def test_self_contained_split_does_not_retry_history_for_native_language_drift():
+    query = "Welche Tiere werden beschrieben?"
+    shell = NormalizeShell(
+        language_map={query: "german"},
+        translations={},
+        rewrite_normal="Camel diet",
+        rewrite_strict="Camel diet",
+    )
+    session = StubSession(query)
+    session.user_query_input = "Find all animals and classify them."
+    session.keyword_action_split = SimpleNamespace(subject_query=query)
+    session.split_request_needs_context = False
+    session.retrieval_language_mode = "NATIVE"
+
+    final, _ = shell._normalize_query(session, session.user_query_input)
+
+    assert final == query
+    assert shell.promptRewrite.calls == []
 
 
 class FetchShell:
@@ -414,7 +762,7 @@ class FetchShell:
 
 
 class TestNormalizeQueryContract:
-    @pytest.mark.parametrize("debug", [0, 30])
+    @pytest.mark.parametrize("debug", [0, 3000])
     def test_native_rewrite_precedes_alternative_generation(
         self, monkeypatch, debug
     ) -> None:
@@ -422,7 +770,7 @@ class TestNormalizeQueryContract:
             _DebugHelperStub,
             "check_session",
             staticmethod(
-                lambda session, level: level == 30 and session.debug_level == 30
+                lambda session, level: level == 3000 and session.debug_level == 3000
             ),
         )
         shell = NormalizeShell(
@@ -450,12 +798,18 @@ class TestNormalizeQueryContract:
         shell._normalize_query(session, "raw")
         assert events == ["rewrite", ("alternatives", "resolved")]
         steps = [args[2] for args, _ in shell.pretty.calls if args[1] == "QueryPlan"]
-        if debug == 30:
+        if debug == 3000:
             assert [message.split(":")[0] for message in steps] == [
                 "Step 1",
                 "Step 2",
                 "Step 3",
             ]
+            assert any(
+                args[1] == "QueryPlan"
+                and "Step 2: rewrite completed" in args[2]
+                and kwargs.get("color") == "BROWN"
+                for args, kwargs in shell.pretty.calls
+            )
         else:
             assert steps == []
 
@@ -493,7 +847,10 @@ class TestNormalizeQueryContract:
                 rewritten_non_en: "german",
                 rewritten_strict_en: "english",
             },
-            translations={(raw, "german"): orig_translated_query_en},
+            translations={
+                (raw, "german"): orig_translated_query_en,
+                (rewritten_non_en, "german"): rewritten_strict_en,
+            },
             rewrite_normal=rewritten_non_en,
             rewrite_strict=rewritten_strict_en,
         )
@@ -508,15 +865,18 @@ class TestNormalizeQueryContract:
         assert session.retrieval_language == "english"
         assert session.orig_translated_query_en == orig_translated_query_en
         assert session.t1_query == orig_translated_query_en
-        assert session.rewritten_query == rewritten_strict_en
-        assert session.rewrite_language == "english"
+        assert session.rewritten_query == rewritten_non_en
+        assert session.rewrite_language == "german"
         assert session.post_rewrite_query_en == rewritten_strict_en
         assert session.t2_query == rewritten_strict_en
         assert session.effective_query_reason == "translated+rewritten"
-        assert shell.promptRewrite.calls == [False, True]
-        assert shell._translator.calls == [(raw, "en", "german")]
+        assert shell.promptRewrite.calls == [False]
+        assert shell._translator.calls == [
+            (raw, "en", "german"),
+            (rewritten_non_en, "en", "german"),
+        ]
 
-    def test_translates_rewrite_when_strict_retry_is_still_non_english(self) -> None:
+    def test_translates_rewrite_without_retrying_resolution(self) -> None:
         raw = "was essen igel"
         orig_translated_query_en = "what do hedgehogs eat"
         rewritten_non_en = "was essen igel im winter"
@@ -544,11 +904,74 @@ class TestNormalizeQueryContract:
         assert session.rewrite_language == "german"
         assert session.post_rewrite_query_en == post_rewrite_query_en
         assert session.t2_query == post_rewrite_query_en
-        assert shell.promptRewrite.calls == [False, True]
+        assert shell.promptRewrite.calls == [False]
         assert shell._translator.calls == [
             (raw, "en", "german"),
             (rewritten_non_en, "en", "german"),
         ]
+
+    def test_native_language_drift_still_retries_without_translation(self) -> None:
+        raw = "Was essen sie?"
+        drifted = "What do hedgehogs eat?"
+        resolved = "Was essen Igel?"
+        shell = NormalizeShell(
+            language_map={raw: "german", drifted: "english", resolved: "german"},
+            translations={},
+            rewrite_normal=drifted,
+            rewrite_strict=resolved,
+        )
+        session = StubSession(raw)
+        session.retrieval_language_mode = "NATIVE"
+
+        final, _ = shell._normalize_query(session, raw)
+
+        assert final == resolved
+        assert session.rewritten_query == resolved
+        assert session.rewrite_language == session.retrieval_language == "german"
+        assert session.effective_query_reason == "rewritten"
+        assert shell.promptRewrite.calls == [False, True]
+        assert shell._translator.calls == []
+
+    def test_missing_translator_warns_without_another_rewrite(self) -> None:
+        rewritten = "Was essen Igel?"
+        shell = NormalizeShell(
+            language_map={rewritten: "german"},
+            translations={},
+            rewrite_normal=rewritten,
+            rewrite_strict="unwanted retry",
+        )
+        shell._get_translator = Mock(return_value=None)
+        session = StubSession("What do they eat?")
+
+        final, _ = shell._normalize_query(session, "What do they eat?")
+
+        assert final == rewritten
+        assert shell.promptRewrite.calls == [False]
+        assert any(
+            args[0] == "W" and "no translator is active" in args[2]
+            for args, _ in shell.pretty.calls
+        )
+
+    def test_post_rewrite_translation_failure_propagates_without_retry(self) -> None:
+        rewritten = "Was essen Igel?"
+        shell = NormalizeShell(
+            language_map={rewritten: "german"},
+            translations={},
+            rewrite_normal=rewritten,
+            rewrite_strict="unwanted retry",
+        )
+        shell._translator.translate_text = Mock(
+            side_effect=QueryTranslationError("translation unavailable")
+        )
+        session = StubSession("What do they eat?")
+
+        with pytest.raises(QueryTranslationError, match="translation unavailable"):
+            shell._normalize_query(session, "What do they eat?")
+
+        assert shell.promptRewrite.calls == [False]
+        shell._translator.translate_text.assert_called_once_with(
+            rewritten, target_lang="en", source_lang="german"
+        )
 
 
 class TestDualQueryFusion:

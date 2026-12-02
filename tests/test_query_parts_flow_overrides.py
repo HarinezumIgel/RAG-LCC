@@ -94,6 +94,44 @@ def test_keyword_action_splitter_alias_set_clear_and_help(query_parts, capsys):
     assert query_parts.session.enable_keyword_action_splitter is None
 
 
+def test_flow_synonym_switch_sets_session_default(query_parts):
+    flows = {"CUSTOM": {"expand_indexed_queries_with_synonyms": False}}
+    query_parts.cfg.get_dict.side_effect = lambda name, default=None: (
+        flows if name == "_ORCHESTRATION_FLOWS" else default
+    )
+    query_parts.allowed_orchestration_flows = ["CUSTOM"]
+    query_parts.applyOrchestrationFlowDefaults("CUSTOM")
+    assert query_parts.session.enable_indexed_query_wordnet_expansion is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [Cmd("orchestrator_flow", "!"), Cmd("orchestrator_flow", "*", "")],
+)
+def test_orchestration_flow_pickers_include_explanations(
+    query_parts,
+    monkeypatch: pytest.MonkeyPatch,
+    command: Cmd,
+) -> None:
+    import Chat.QueryParts as module
+
+    flow_name = query_parts.allowed_orchestration_flows[0]
+    explanation = query_parts.cfg.get_dict("_ORCHESTRATION_FLOWS")[flow_name][
+        "explanation"
+    ]
+    picker = Mock(return_value=flow_name)
+    monkeypatch.setattr(module, "pick_value", picker)
+    query_parts.applyOrchestrationFlowDefaults = Mock(return_value=flow_name)
+    query_parts.print_values = Mock()
+
+    query_parts.apply(command)
+
+    choices = picker.call_args.kwargs["choices"]
+    flow_choice = next(choice for choice in choices if choice.value == flow_name)
+    assert explanation in flow_choice.name
+    assert flow_choice.name.startswith(f"{flow_name} — ")
+
+
 def test_help_matches_startup_sections_and_keeps_all_commands(query_parts, capsys):
     query_parts.help()
     output = capsys.readouterr().out
@@ -171,6 +209,42 @@ def test_shared_settings_layout_preserves_values_and_deduplicates_help(
     help_output = capsys.readouterr().out
     assert help_output.count("      ▶ file_cap:") == 1
     assert help_output.count("      ▶ use_chat_context:") == 1
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_query_rewrite_settings_have_separate_group(query_parts, capsys, enabled):
+    query_parts.session.use_chat_context = True
+    query_parts.session.turns = 10
+    query_parts.session.prune_batch = 5
+    query_parts.session.max_history_turns = 3
+    query_parts.split_regex = Mock()
+    query_parts.split_regex.split.return_value = [
+        f"query_rewrite={str(enabled).lower()}"
+    ]
+    query_parts.compiled_regex = Mock()
+    match = query_parts.compiled_regex.match.return_value
+    match.group.side_effect = lambda index: (
+        "query_rewrite",
+        "=",
+        str(enabled).lower(),
+    )[index - 1]
+    query_parts.apply(query_parts.handle(f"query_rewrite={str(enabled).lower()}")[0])
+    assert query_parts.session.enable_query_rewrite is enabled
+
+    query_parts.print_values()
+    output = capsys.readouterr().out
+    chat_line = next(
+        line for line in output.splitlines() if "use_chat_context=True" in line
+    )
+    rewrite_line = next(
+        line for line in output.splitlines() if "rewrite_context=3" in line
+    )
+    assert "history_keep=10" in chat_line and "history_prune=5" in chat_line
+    expected_mode = "salient_fallback" if enabled else "off"
+    assert f"query_rewrite='{expected_mode}'" in rewrite_line
+    assert "topic_summary" not in output
+    assert "rewrite_context" not in chat_line
+    assert "Query Rewrite" in rewrite_line
 
 
 @pytest.mark.parametrize(
@@ -297,6 +371,184 @@ def test_summarize_section_shows_effective_defaults(
     assert "summary_length='medium'" in output
     assert "summary_temperature=0.3" in output
     assert "chunk_overlap=5" in output
+
+
+@pytest.mark.parametrize(
+    "name,attr,raw,expected",
+    [
+        ("referent_confidence_threshold", "referent_confidence_threshold", "0", 0.0),
+        ("referent_ambiguity_margin", "referent_ambiguity_margin", "1", 1.0),
+    ],
+)
+def test_referent_settings_set_show_clear(
+    query_parts, capsys, name, attr, raw, expected
+):
+    query_parts.cfg.get_dict.side_effect = lambda key, default=None: (
+        {"confidence_threshold": 0.75, "ambiguity_margin": 0.05}
+        if key == "_REFERENT_RESOLUTION"
+        else default
+    )
+    initial = query_parts.session_values()[name]
+    query_parts.apply(Cmd(name, "=", raw))
+    assert getattr(query_parts.session, attr) == expected
+    query_parts.apply(Cmd(name, "?"))
+    assert f"[{name}] {expected}" in capsys.readouterr().out
+    query_parts.session.reset_turn_state()
+    assert getattr(query_parts.session, attr) == expected
+    query_parts.apply(Cmd(name, "-"))
+    assert getattr(query_parts.session, attr) is None
+    query_parts.apply(Cmd(name, "?"))
+    assert f"[{name}] {initial}" in capsys.readouterr().out
+    assert getattr(Session(), attr) is None
+
+
+@pytest.mark.parametrize(
+    "name,raw",
+    [
+        ("referent_confidence_threshold", "nan"),
+        ("referent_confidence_threshold", "inf"),
+        ("referent_confidence_threshold", "-0.1"),
+        ("referent_ambiguity_margin", "1.1"),
+        ("referent_ambiguity_margin", "bad"),
+    ],
+)
+def test_invalid_referent_settings_keep_previous(query_parts, capsys, name, raw):
+    attr = query_parts.COMMAND_SPECS[name]["attr"]
+    previous = 0.4
+    setattr(query_parts.session, attr, previous)
+    query_parts.apply(Cmd(name, "=", raw))
+    assert getattr(query_parts.session, attr) == previous
+    assert capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "name,selection,expected",
+    [
+        ("referent_confidence_threshold", "0.3", 0.3),
+        ("referent_ambiguity_margin", "0.2", 0.2),
+    ],
+)
+def test_referent_setting_pickers(query_parts, monkeypatch, name, selection, expected):
+    import Chat.QueryParts as module
+
+    picker = MagicMock()
+    picker.select.return_value.execute.return_value = selection
+    picker.text.return_value.execute.return_value = selection
+    monkeypatch.setattr(module, "inquirer", picker)
+    query_parts.apply(Cmd(name, "!"))
+    assert (
+        getattr(query_parts.session, query_parts.COMMAND_SPECS[name]["attr"])
+        == expected
+    )
+    from InquirerPy.validator import ValidationError
+
+    validator = picker.text.call_args.kwargs["validate"]
+    with pytest.raises(ValidationError):
+        validator("nan")
+
+
+def test_referent_commands_are_parsed_and_applied(query_parts, monkeypatch):
+    import Chat.QueryParts as module
+
+    for dependency in (
+        "HistoryManager",
+        "CollectionPicker",
+        "RAGChatImpl",
+        "FileList",
+        "MetadataPicker",
+        "TokenBudget",
+    ):
+        monkeypatch.setattr(module, dependency, Mock())
+    monkeypatch.setattr(module.FlowConfig, "validate_flow_config", Mock())
+    monkeypatch.setattr(module.FlowConfig, "allowed_flow_names", Mock(return_value=[]))
+    monkeypatch.setattr(query_parts, "_defaults", Mock())
+    monkeypatch.setattr(query_parts, "applyOrchestrationFlowDefaults", Mock())
+    monkeypatch.setattr(
+        query_parts, "_default_orchestration_flow", Mock(return_value="")
+    )
+    query_parts._initialized = False
+    QueryParts.__init__(query_parts, cfg=query_parts.cfg, pretty=Mock(), helpers=Mock())
+    commands = query_parts.handle(
+        "query_rewrite=salient referent_confidence_threshold=0.25 referent_ambiguity_margin=0.1"
+    )
+    for command in commands:
+        query_parts.apply(command)
+    assert len(commands) == 3
+    assert query_parts.session.query_rewrite_mode == "salient"
+    assert query_parts.session.referent_confidence_threshold == 0.25
+    assert query_parts.session.referent_ambiguity_margin == 0.1
+
+
+def test_referent_settings_group_and_defaults(query_parts, capsys):
+    query_parts.cfg.get_dict.side_effect = lambda key, default=None: (
+        {"confidence_threshold": 0.75, "ambiguity_margin": 0.05}
+        if key == "_REFERENT_RESOLUTION"
+        else default
+    )
+    query_parts.print_values()
+    output = capsys.readouterr().out
+    line = next(line for line in output.splitlines() if "Referent Resolution" in line)
+    assert "referent_resolution=" not in line
+    assert "referent_confidence_threshold=0.75" in line
+    assert "referent_ambiguity_margin=0.05" in line
+    query_parts.help()
+    output = capsys.readouterr().out
+    assert output.index("Referent Resolution") < output.index("Summarize settings")
+
+
+@pytest.mark.parametrize("mode", ["salient", "salient_fallback", "last_answer", "off"])
+def test_query_rewrite_mode_set_show_clear_and_session_isolation(
+    query_parts, capsys, mode
+):
+    query_parts.cfg.get_dict.side_effect = lambda key, default=None: (
+        {"mode": "salient_fallback"} if key == "_QUERY_REWRITE" else default
+    )
+    query_parts.apply(Cmd("enable_query_rewrite", "=", mode))
+    assert query_parts.session.query_rewrite_mode == mode
+    assert query_parts.session.enable_query_rewrite is (mode != "off")
+    query_parts.session.reset_turn_state()
+    query_parts.apply(Cmd("enable_query_rewrite", "?"))
+    assert f"[query_rewrite] {mode}" in capsys.readouterr().out
+    assert query_parts.session_values()["query_rewrite"] == mode
+    assert Session().query_rewrite_mode is None
+    query_parts.apply(Cmd("enable_query_rewrite", "=", "invalid"))
+    assert query_parts.session.query_rewrite_mode == mode
+    assert "query_rewrite must be one of" in capsys.readouterr().out
+    query_parts.apply(Cmd("enable_query_rewrite", "-"))
+    assert query_parts.session.query_rewrite_mode is None
+    assert query_parts.session_values()["query_rewrite"] == "salient_fallback"
+
+
+def test_query_rewrite_picker_choices_and_default(query_parts, monkeypatch):
+    import Chat.QueryParts as module
+
+    query_parts.cfg.get_dict.side_effect = lambda key, default=None: (
+        {"mode": "salient_fallback"} if key == "_QUERY_REWRITE" else default
+    )
+    picker = MagicMock()
+    picker.select.return_value.execute.return_value = "last_answer"
+    monkeypatch.setattr(module, "inquirer", picker)
+    query_parts.apply(Cmd("enable_query_rewrite", "!"))
+    assert query_parts.session.query_rewrite_mode == "last_answer"
+    kwargs = picker.select.call_args.kwargs
+    assert kwargs["default"] == "salient_fallback"
+    assert [choice.value for choice in kwargs["choices"]] == [
+        "salient",
+        "salient_fallback",
+        "off",
+        "last_answer",
+        None,
+    ]
+
+
+def test_query_rewrite_boolean_can_reenable_a_disabled_config(query_parts):
+    query_parts.cfg.get_dict.side_effect = lambda key, default=None: (
+        {"mode": "off"} if key == "_QUERY_REWRITE" else default
+    )
+    query_parts.apply(Cmd("enable_query_rewrite", "=", "true"))
+    assert query_parts.session_values()["query_rewrite"] == "salient_fallback"
+    query_parts.apply(Cmd("enable_query_rewrite", "=", "false"))
+    assert query_parts.session_values()["query_rewrite"] == "off"
 
 
 def test_retriever_tuning_values_stay_on_one_line(
@@ -431,8 +683,8 @@ def test_return_from_setting_picker_preserves_session_and_config(
     import Chat.QueryParts as module
 
     query_parts.allowed_strategies = ["DEFAULT"]
-    query_parts.allowed_debug_levels = {"off": 0, "normal": 30, "verbose": 40}
-    query_parts.session.debug_level = 30
+    query_parts.allowed_debug_levels = {"off": 0, "normal": 3000, "verbose": 4000}
+    query_parts.session.debug_level = 3000
     query_parts.session.debug_mode = "ge"
     query_parts.session.enable_rerank = True
     config_set = Mock()
@@ -465,18 +717,18 @@ def test_return_from_debug_comparison_rolls_back_level_choice(
 ) -> None:
     import Chat.QueryParts as module
 
-    query_parts.allowed_debug_levels = {"normal": 30, "verbose": 40}
-    query_parts.session.debug_level = 30
+    query_parts.allowed_debug_levels = {"normal": 3000, "verbose": 4000}
+    query_parts.session.debug_level = 3000
     query_parts.session.debug_mode = "ge"
     config_set = Mock()
     monkeypatch.setattr(query_parts.cfg, "set", config_set)
     picker = MagicMock()
-    picker.select.return_value.execute.side_effect = [40, None]
+    picker.select.return_value.execute.side_effect = [4000, None]
     monkeypatch.setattr(module, "inquirer", picker)
 
     query_parts.apply(Cmd("debug_level", "!"))
 
-    assert query_parts.session.debug_level == 30
+    assert query_parts.session.debug_level == 3000
     assert query_parts.session.debug_mode == "ge"
     config_set.assert_not_called()
 
@@ -485,9 +737,9 @@ def test_return_from_debug_comparison_rolls_back_level_choice(
     "level, mode, combined",
     [
         (0, "ge", "none"),
-        (30, "ge", "ge 30"),
-        (30, "le", "le 30"),
-        (40, "is", "is 40"),
+        (3000, "ge", "ge 3000"),
+        (3000, "le", "le 3000"),
+        (4000, "is", "is 4000"),
     ],
 )
 def test_debug_picker_applies_level_and_mode_together(
@@ -499,7 +751,7 @@ def test_debug_picker_applies_level_and_mode_together(
 ) -> None:
     import Chat.QueryParts as module
 
-    query_parts.allowed_debug_levels = {"off": 0, "normal": 30, "verbose": 40}
+    query_parts.allowed_debug_levels = {"off": 0, "normal": 3000, "verbose": 4000}
     config_set = Mock()
     monkeypatch.setattr(query_parts.cfg, "set", config_set)
     picker = MagicMock()
@@ -519,41 +771,67 @@ def test_debug_picker_labels_and_filters_selected_level(
 ) -> None:
     import Chat.QueryParts as module
 
-    query_parts.allowed_debug_levels = {"Standard": 30}
+    query_parts.allowed_debug_levels = {"Standard": 3000}
     config_set = Mock()
     monkeypatch.setattr(query_parts.cfg, "set", config_set)
     picker = MagicMock()
-    picker.select.return_value.execute.side_effect = [30, "le"]
+    picker.select.return_value.execute.side_effect = [3000, "le"]
     monkeypatch.setattr(module, "inquirer", picker)
 
     query_parts.apply(Cmd("debug_level", "!"))
 
     choices = picker.select.call_args_list[1].kwargs["choices"]
     labels = {choice.value: choice.name for choice in choices}
-    assert "<= 30" in labels["le"]
-    assert ">= 30" in labels["ge"]
-    assert "== 30" in labels["is"]
-    assert DebugHelper.check_session(query_parts.session, 29)
-    assert DebugHelper.check_session(query_parts.session, 30)
-    assert not DebugHelper.check_session(query_parts.session, 31)
-    config_set.assert_called_once_with("DEBUG_LEVEL", "le 30", force=True)
+    assert "<= 3000" in labels["le"]
+    assert ">= 3000" in labels["ge"]
+    assert "== 3000" in labels["is"]
+    assert DebugHelper.check_session(query_parts.session, 2900)
+    assert DebugHelper.check_session(query_parts.session, 3000)
+    assert not DebugHelper.check_session(query_parts.session, 3100)
+    config_set.assert_called_once_with("DEBUG_LEVEL", "le 3000", force=True)
+
+
+def test_debug_picker_exposes_and_selects_chat_history_metadata(
+    query_parts: QueryParts,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import Chat.QueryParts as module
+    from Configuration.Config_Global import _ALLOWED_DEBUG_LEVELS
+
+    query_parts.allowed_debug_levels = _ALLOWED_DEBUG_LEVELS
+    config_set = Mock()
+    monkeypatch.setattr(query_parts.cfg, "set", config_set)
+    picker = MagicMock()
+    picker.select.return_value.execute.side_effect = [3010, "is"]
+    monkeypatch.setattr(module, "inquirer", picker)
+
+    query_parts.apply(Cmd("debug_level", "!"))
+
+    choices = picker.select.call_args_list[0].kwargs["choices"]
+    assert any(
+        choice.name == "Chat History Metadata" and choice.value == 3010
+        for choice in choices
+    )
+    assert query_parts.session.debug_level == 3010
+    assert query_parts.session.debug_mode == "is"
+    config_set.assert_called_once_with("DEBUG_LEVEL", "is 3010", force=True)
 
 
 def test_bare_debug_command_selects_le(
     query_parts: QueryParts,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    query_parts.allowed_debug_levels = {"Standard": 30}
+    query_parts.allowed_debug_levels = {"Standard": 3000}
     query_parts.session.debug_mode = "ge"
     config_set = Mock()
     monkeypatch.setattr(query_parts.cfg, "set", config_set)
 
-    query_parts.apply(Cmd("debug_level", "=", "30"))
+    query_parts.apply(Cmd("debug_level", "=", "3000"))
 
     assert query_parts.session.debug_mode == "le"
-    assert DebugHelper.check_session(query_parts.session, 30)
-    assert not DebugHelper.check_session(query_parts.session, 40)
-    config_set.assert_called_once_with("DEBUG_LEVEL", "le 30", force=True)
+    assert DebugHelper.check_session(query_parts.session, 3000)
+    assert not DebugHelper.check_session(query_parts.session, 4000)
+    config_set.assert_called_once_with("DEBUG_LEVEL", "le 3000", force=True)
 
 
 def test_debug_picker_updates_network_logger_live(
@@ -563,9 +841,9 @@ def test_debug_picker_updates_network_logger_live(
 ) -> None:
     import Chat.QueryParts as module
 
-    query_parts.allowed_debug_levels = {"Grounding": 33}
+    query_parts.allowed_debug_levels = {"Grounding": 3300}
     picker = MagicMock()
-    picker.select.return_value.execute.side_effect = [33, "le"]
+    picker.select.return_value.execute.side_effect = [3300, "le"]
     monkeypatch.setattr(module, "inquirer", picker)
     logger = logging.getLogger("urllib3.connectionpool")
     logger.setLevel(logging.DEBUG)
@@ -576,7 +854,7 @@ def test_debug_picker_updates_network_logger_live(
     assert "network message outside selected levels" not in caplog.text
     assert logger.level == logging.WARNING
 
-    query_parts.apply(Cmd("debug_level", "=", "ge 33"))
+    query_parts.apply(Cmd("debug_level", "=", "ge 3300"))
     assert logger.level == logging.DEBUG
     query_parts.apply(Cmd("debug_mode", "=", "is"))
     assert logger.level == logging.WARNING
@@ -586,9 +864,38 @@ def test_url_debug_overrides_level_filter(
     query_parts: QueryParts, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(query_parts.cfg, "get_bool", Mock(return_value=True))
-    query_parts.allowed_debug_levels = {"Standard": 30}
-    query_parts.apply(Cmd("debug_level", "=", "le 30"))
+    query_parts.allowed_debug_levels = {"Standard": 3000}
+    query_parts.apply(Cmd("debug_level", "=", "le 3000"))
     assert logging.getLogger("urllib3.connectionpool").level == logging.DEBUG
+
+
+@pytest.mark.parametrize(
+    ("level", "mode", "enabled"),
+    [
+        (14999, "le", False),
+        (15000, "le", True),
+        (15000, "is", True),
+        (15001, "is", False),
+        (15001, "ge", False),
+    ],
+)
+def test_scaled_markdown_level_applies_live(
+    query_parts: QueryParts,
+    monkeypatch: pytest.MonkeyPatch,
+    level: int,
+    mode: str,
+    enabled: bool,
+) -> None:
+    from Chat.SessionSettingsApplier import FileUtils
+
+    markdown = Mock()
+    monkeypatch.setattr(FileUtils, "configure_markdown_debug", markdown)
+    monkeypatch.setattr(FileUtils, "configure_network_debug", Mock())
+    monkeypatch.setattr(query_parts.cfg, "set", Mock())
+
+    query_parts._set_debug(level, mode)
+
+    markdown.assert_called_once_with(enabled)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -681,6 +988,36 @@ def test_collection_return_does_not_switch_store_or_clear_filters(
     assert vars(query_parts.session) == before
     query_parts.ragChatImpl.set_vector_store.assert_not_called()
     query_parts.hist.save.assert_not_called()
+
+
+def test_collection_picker_uses_session_selection_on_reopening(
+    query_parts: QueryParts,
+) -> None:
+    query_parts.collectionPicker = MagicMock()
+    query_parts.collectionPicker.pick_collection.side_effect = [
+        "Selected_embedder_bge_m3",
+        None,
+    ]
+    query_parts.ragChatImpl = MagicMock()
+    query_parts.hist = MagicMock()
+    query_parts.reset_things = Mock()
+    query_parts.session.collection_name = "Test_embedder_bge_m3"
+
+    query_parts.apply(Cmd("collection", "!"))
+    assert query_parts.session.collection_name == "Selected_embedder_bge_m3"
+    query_parts.collectionPicker.pick_collection.assert_called_once_with(
+        "Test_embedder_bge_m3"
+    )
+    query_parts.ragChatImpl.set_vector_store.assert_called_once_with(
+        query_parts.session
+    )
+
+    query_parts.apply(Cmd("collection", "!"))
+    assert query_parts.collectionPicker.pick_collection.call_args.args == (
+        "Selected_embedder_bge_m3",
+    )
+    assert query_parts.session.collection_name == "Selected_embedder_bge_m3"
+    query_parts.ragChatImpl.set_vector_store.assert_called_once()
 
 
 @pytest.mark.parametrize("name", ["file", "path"])

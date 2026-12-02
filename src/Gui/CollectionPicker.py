@@ -23,7 +23,7 @@ class CollectionPicker:
     def _list_collections(self) -> List[str]:
         return self.helpers.active_embedder_collections(self.base_dir)
 
-    def pick_collection(self) -> Optional[str]:
+    def pick_collection(self, current_collection: str | None = None) -> Optional[str]:
         active = self.cfg.get_str("_ACTIVE_EMBED", "")
         print(
             f"ℹ Showing only collections created with the active embedder "
@@ -36,6 +36,11 @@ class CollectionPicker:
                 "Create one with RAGLoad.py or switch _ACTIVE_EMBED."
             )
             return None
+        if current_collection and current_collection not in collections:
+            print(
+                f"⚠ Current collection '{current_collection}' is not in the picker. "
+                "Choose a listed collection or return to keep the current setting."
+            )
         try:
             return pick_value(
                 inquirer,
@@ -44,6 +49,9 @@ class CollectionPicker:
                     {"name": f"{collection} (embedder: {active})", "value": collection}
                     for collection in collections
                 ],
+                default=(
+                    current_collection if current_collection in collections else None
+                ),
                 instruction="Use ↑/↓ to navigate, Enter to pick",
             )
         except PickerCancelled:

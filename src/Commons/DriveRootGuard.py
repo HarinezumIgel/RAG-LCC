@@ -226,6 +226,24 @@ def is_path_like_slot(slot_name: str, value: Any) -> bool:
     return True
 
 
+class HomeShorthandPathError(ValueError):
+    """Raised when an input path starts with unsupported home shorthand."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        super().__init__(
+            f"Home shorthand is not supported in path {path!r}. "
+            "Use an explicit path instead of '~'."
+        )
+
+
+def require_direct_path(path_value: str) -> str:
+    """Reject home shorthand rather than interpreting it as a relative path."""
+    if path_value.lstrip().startswith("~"):
+        raise HomeShorthandPathError(path_value)
+    return path_value
+
+
 def resolve_guard_path(path_value: str, *, base_dir: str | None = None) -> str:
     """Return normalized absolute path for guard checks.
 
@@ -235,20 +253,19 @@ def resolve_guard_path(path_value: str, *, base_dir: str | None = None) -> str:
     Windows-drive values are normalized with ``ntpath`` and preserved even on
     POSIX so guard checks can still classify drive-root-shaped inputs.
     """
-    raw = path_value.strip()
+    raw = require_direct_path(path_value).strip()
     if not raw:
         return ""
 
-    expanded = os.path.expanduser(raw)
-    nt_drive, _ = ntpath.splitdrive(expanded)
+    nt_drive, _ = ntpath.splitdrive(raw)
     if nt_drive:
-        return ntpath.normpath(expanded)
+        return ntpath.normpath(raw)
 
-    drive, _ = os.path.splitdrive(expanded)
-    if base_dir and not drive and not os.path.isabs(expanded):
-        expanded = os.path.join(base_dir, expanded)
+    drive, _ = os.path.splitdrive(raw)
+    if base_dir and not drive and not os.path.isabs(raw):
+        raw = os.path.join(require_direct_path(base_dir), raw)
 
-    return os.path.normpath(os.path.abspath(expanded))
+    return os.path.normpath(os.path.abspath(raw))
 
 
 def drive_root_message(project_root: str) -> str:

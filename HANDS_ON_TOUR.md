@@ -145,6 +145,7 @@ RAGChat command grammar:
 - `key-` unsets/clears (where supported)
 - `show?` prints all current session values
 - `help?` prints command help
+- `clear:` clears the terminal display without resetting the chat; CLI RAGChat only (not RAGChatService)
 
 Most-used keys in this tour:
 
@@ -301,6 +302,13 @@ value for `{max_words}` in the prompt templates; custom templates without that
 placeholder receive an appended word-limit instruction. These are LLM instructions,
 not enforced word counts or token ceilings; existing model/context token limits
 still apply, and output is not truncated or retried to enforce a word count.
+
+The summarizer processes chunk batches and recursively reduces their summaries
+when the final merge input does not fit the model context. Once the input fits,
+it makes one final merge call; fitting the input does not guarantee that the
+structured output fits its output-token budget. If an invalid structured summary
+is reported, try `summary_length=short`. If it persists, check the backend
+response's `finish_reason` and JSON schema; truncation is only one possible cause.
 
 Summary source-document highlighting defaults to matching support passages only
 (orange), rather than highlighting every input chunk. In
@@ -510,7 +518,9 @@ python ./src/Apps/RAGLoad.py --doc-dir TestDocs
 
 Pick between your original collection (for example `Test_embedder_snowflake`) and
 `Test_Second_snowflake`. The picker shows only collections created with the
-active embedder; switch `_ACTIVE_EMBED` to see the others.
+active embedder and highlights the current collection. If the current
+collection is not listed, the picker warns and highlights Return so it is not
+changed accidentally; switch `_ACTIVE_EMBED` to see other embedder collections.
 
 Run the same query after each switch:
 

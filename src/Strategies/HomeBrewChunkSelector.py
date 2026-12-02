@@ -493,7 +493,7 @@ class ChunkSelector(ABC):
                         text,
                     ),
                 )
-            if DebugHelper.check_session(self.session, 32):
+            if DebugHelper.check_session(self.session, 3200):
                 full_text: str = str(getattr(c, "page_content", "") or "")
                 self.pretty.write("A", "Chunk content", full_text)
 
@@ -526,7 +526,7 @@ class ChunkSelector(ABC):
                         sym, sc, self._sigmoid(eff), thr, dev, sources, fn, text
                     ),
                 )
-            if DebugHelper.check_session(self.session, 32):
+            if DebugHelper.check_session(self.session, 3200):
                 full_text = str(getattr(c, "page_content", "") or "")
                 self.pretty.write("A", "Chunk content", full_text)
 
@@ -606,7 +606,7 @@ class ChunkSelector(ABC):
         if (
             not self.rerank_low_score_fallback_enabled
             and below_local_threshold
-            and DebugHelper.check_session(self.session, 10)
+            and DebugHelper.check_session(self.session, 1000)
         ):
             self.pretty.write(
                 "I",
@@ -638,7 +638,7 @@ class ChunkSelector(ABC):
         misses.sort(key=lambda x: x[3])
         hits.sort(key=lambda x: x[3], reverse=True)
 
-        if DebugHelper.check_session(self.session, 10):
+        if DebugHelper.check_session(self.session, 1000):
             self._print_final_score(misses, hits)
 
         rescued_count = 0
@@ -693,7 +693,7 @@ class ChunkSelector(ABC):
             self.pretty.write("D", "Selected", row.format(idx, sc, sig, fn, text))
 
     def _print_chunk_content(self, chunks: list[Any]) -> None:
-        """Print full chunk text and metadata for each chunk (debug level 31).
+        """Print full chunk text and metadata for each chunk (debug level 3200).
 
         Emits one block per chunk with:
           - file name, file type, language
@@ -805,9 +805,9 @@ class ScoreRankedSelector(ChunkSelector):
             "Chunk selector: Score",
             f"Ranked     Selected {len(selected)} chunks.",
         )
-        if DebugHelper.check_session(self.session, 10):
+        if DebugHelper.check_session(self.session, 1000):
             self._debugPrint(ordered)
-        if DebugHelper.check_session(self.session, 32):
+        if DebugHelper.check_session(self.session, 3200):
             self._print_chunk_content(selected)
         return selected
 
@@ -837,7 +837,7 @@ class PerFileCapSelector(ChunkSelector):
                 base,
                 path,
             )
-            if self.session.debug_level == 30:
+            if self.session.debug_level == 3000:
                 self.pretty.write(
                     "D", "Per File Cap", f"Promising file path is: {path}"
                 )
@@ -846,7 +846,7 @@ class PerFileCapSelector(ChunkSelector):
             group.sort(key=lambda c: self._rank_key(c), reverse=True)
 
             take = min(self.per_file_limit, final_chunks_to_llm - len(selected))
-            if self.session.debug_level == 30:
+            if self.session.debug_level == 3000:
                 msg = "Chat Context" if path == "Chat Context" else "Path"
                 self.pretty.write(
                     "D",
@@ -855,9 +855,9 @@ class PerFileCapSelector(ChunkSelector):
                 )
             selected.extend(group[:take])
 
-        if DebugHelper.check_session(self.session, 10):
+        if DebugHelper.check_session(self.session, 1000):
             self._debugPrint(selected)
-        if DebugHelper.check_session(self.session, 32):
+        if DebugHelper.check_session(self.session, 3200):
             self._print_chunk_content(selected[: self.session.final_chunks_to_llm])
         return selected[: self.session.final_chunks_to_llm]
 
@@ -922,9 +922,9 @@ class SingleDocumentSelector(ChunkSelector):
             "Chunk selector: Single Document",
             f"Final: Selected {len(best_chunks[:self.session.final_chunks_to_llm])} chunks.",
         )
-        if DebugHelper.check_session(self.session, 10):
+        if DebugHelper.check_session(self.session, 1000):
             self._debugPrint(best_chunks)
-        if DebugHelper.check_session(self.session, 32):
+        if DebugHelper.check_session(self.session, 3200):
             self._print_chunk_content(best_chunks[: self.session.final_chunks_to_llm])
 
         return best_chunks[: self.session.final_chunks_to_llm]

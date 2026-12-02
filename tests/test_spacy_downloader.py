@@ -66,7 +66,7 @@ class StubFileUtils:
         self.deleted: list[str] = []
         self.project_root = os.path.normpath(os.path.abspath(project_root))
 
-    def is_safe_delete_path(self, path: str) -> bool:
+    def is_safe_path(self, path: str) -> bool:
         normalized_path = os.path.normpath(os.path.abspath(path))
         if normalized_path in ("", os.path.sep):
             return False
@@ -76,7 +76,7 @@ class StubFileUtils:
 
     def passes_delete_guard(self, path: str, *, on_error=None) -> bool:
         _ = on_error
-        return self.is_safe_delete_path(path)
+        return self.is_safe_path(path)
 
     def delete_file_or_dir(self, path):
         self.deleted.append(path)

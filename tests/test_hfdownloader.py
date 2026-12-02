@@ -447,6 +447,91 @@ class TestDownload:
 
         return model_cfg
 
+    def test_download_rejects_home_cache_before_lookup_or_download(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from Commons.StartupCommons import StartupCommons
+
+        dl = _build_hfdownloader()
+        self._make_downloadable(dl, tmp_path)
+        dl.cfg._overrides["_HF_HUB_CACHE"] = "~/hf-cache"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            hf_mod, "snapshot_download", lambda **kwargs: pytest.fail("download called")
+        )
+
+        with pytest.raises(HFDownloaderError, match="Home shorthand") as caught:
+            dl.download("_MODELS._EMBED")
+        assert "_HF_HUB_CACHE" in str(caught.value)
+        assert "~/hf-cache" in str(caught.value)
+        assert "Config_Global.py" in str(caught.value)
+        assert isinstance(caught.value.__cause__, ValueError)
+        assert not (tmp_path / "~").exists()
+
+        def die():
+            raise SystemExit(1)
+
+        monkeypatch.setattr(StartupCommons, "_die", die)
+        with pytest.raises(SystemExit):
+            StartupCommons._handle_top_level_exception(caught.value)
+        output = capsys.readouterr().out
+        assert (
+            "_HF_HUB_CACHE" in output
+            and "~/hf-cache" in output
+            and "explicit path" in output
+        )
+
+    def test_download_rejects_home_snapshot_metadata(self, tmp_path):
+        dl = _build_hfdownloader()
+        self._make_downloadable(dl, tmp_path)
+        model_dir = dl.base_dir / "_MODELS.test-impl._EMBED"
+        model_dir.mkdir(parents=True)
+        dl._write_meta(model_dir / "download_meta.json", {"local_path": "~/snapshot"})
+
+        with pytest.raises(HFDownloaderError, match="Home shorthand") as caught:
+            dl.download("_MODELS._EMBED")
+        assert "local_path" in str(caught.value)
+        assert str(model_dir / "download_meta.json") in str(caught.value)
+        assert "explicit path" in str(caught.value)
+        assert isinstance(caught.value.__cause__, ValueError)
+
+    def test_download_rejects_home_model_dir_metadata(self, tmp_path):
+        dl = _build_hfdownloader()
+        self._make_downloadable(dl, tmp_path)
+        model_dir = dl.base_dir / "_MODELS.test-impl._EMBED"
+        model_dir.mkdir(parents=True)
+        dl._write_meta(model_dir / "download_meta.json", {"model_dir": "~/model"})
+
+        with pytest.raises(HFDownloaderError, match="Home shorthand") as caught:
+            dl.download("_MODELS._EMBED")
+        assert "model_dir" in str(caught.value)
+        assert str(model_dir / "download_meta.json") in str(caught.value)
+        assert isinstance(caught.value.__cause__, ValueError)
+
+    @pytest.mark.parametrize(
+        ("method", "field"),
+        [
+            ("get_local_path", "local_path"),
+            ("get_model_dir", "local_path"),
+            ("get_model_dir", "model_dir"),
+        ],
+    )
+    def test_metadata_lookup_does_not_hide_home_shorthand(
+        self, tmp_path, method, field
+    ):
+        dl = _build_hfdownloader()
+        self._make_downloadable(dl, tmp_path)
+        model_dir = dl.base_dir / "_MODELS.test-impl._EMBED"
+        model_dir.mkdir(parents=True)
+        meta_path = model_dir / "download_meta.json"
+        dl._write_meta(meta_path, {field: "~/model"})
+
+        with pytest.raises(HFDownloaderError) as caught:
+            getattr(dl, method)("_MODELS._EMBED")
+        assert field in str(caught.value) and str(meta_path) in str(caught.value)
+        assert "~/model" in str(caught.value) and "explicit path" in str(caught.value)
+        assert isinstance(caught.value.__cause__, ValueError)
+
     def test_download_skips_when_meta_matches_and_cached(self, tmp_path):
         """If existing metadata matches config and local path exists, skip download."""
         dl = _build_hfdownloader()

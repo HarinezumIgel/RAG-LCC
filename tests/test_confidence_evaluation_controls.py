@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
+import Config.Config as cfg_mod
 from Chat.QueryParts import QueryParts
 from Config.Config import Config
 from Configuration.Config_Orchestrator import _ORCHESTRATION_FLOWS
@@ -27,6 +28,15 @@ def query_parts():
     qp.prompt_map = QueryParts.COMMAND_SPECS
     qp.allowed_orchestration_flows = list(_ORCHESTRATION_FLOWS)
     return qp
+
+
+@pytest.fixture
+def ragchat_config(monkeypatch):
+    """A real Config scoped to RAGChat, which loads the chat-only modules."""
+    monkeypatch.setattr(cfg_mod.sys, "argv", ["RAGChat.py"])
+    cfg = object.__new__(Config)
+    cfg.__init__()
+    return cfg
 
 
 @pytest.mark.parametrize("mode", QualityDimensionEvaluator.MODES)
@@ -81,8 +91,12 @@ def test_settings_include_confidence_line(query_parts, capsys):
     assert "▶ Confidence" in re.sub(r"\x1b\[[0-9;]*m", "", lines[confidence_index])
 
 
-def test_snapshot_matches_cli_and_includes_all_setting_commands(query_parts, capsys):
-    query_parts.cfg = Config()
+def test_snapshot_matches_cli_and_includes_all_setting_commands(
+    query_parts,
+    ragchat_config,
+    capsys,
+):
+    query_parts.cfg = ragchat_config
     query_parts.session.summary_temperature = 0.0
     query_parts.session.metadata_filters = {"Author": "Example"}
     query_parts.session.preferred_response_language = "german"
@@ -107,8 +121,8 @@ def test_snapshot_matches_cli_and_includes_all_setting_commands(query_parts, cap
     assert "override(api: num_ctx)=4096" in snapshot
 
 
-def test_snapshot_excludes_internal_state(query_parts):
-    query_parts.cfg = Config()
+def test_snapshot_excludes_internal_state(query_parts, ragchat_config):
+    query_parts.cfg = ragchat_config
     session = query_parts.session
     session.query = "INTERNAL_QUERY"
     session.user_language = "INTERNAL_LANGUAGE"

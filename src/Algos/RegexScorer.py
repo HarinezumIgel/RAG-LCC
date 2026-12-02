@@ -110,7 +110,7 @@ class RegexScorer(ScorerBase):
                             fuzzy_pat_text, flags=re.IGNORECASE
                         )
                     except re.error as e:
-                        if DebugHelper.check(self.cfg, 40):
+                        if DebugHelper.check(self.cfg, 4000):
                             self.pretty.write(
                                 "W",
                                 "Regex Scorer",
@@ -164,7 +164,7 @@ class RegexScorer(ScorerBase):
                             fuzzy_seq, flags=re.IGNORECASE
                         )
                     except re.error as e:
-                        if DebugHelper.check(self.cfg, 40):
+                        if DebugHelper.check(self.cfg, 4000):
                             self.pretty.write(
                                 "W",
                                 "Regex Scorer",
@@ -206,7 +206,7 @@ class RegexScorer(ScorerBase):
             "scorer",
             f"stop  cache build lang={lang} stage={stage} n={len(compiled_list)} elapsed={time.perf_counter() - _t0:.3f}s",
         )
-        if DebugHelper.check(self.cfg, 10):
+        if DebugHelper.check(self.cfg, 1000):
             self.pretty.write(
                 "O",
                 "Cache build Regex Banned",
@@ -272,7 +272,7 @@ class RegexScorer(ScorerBase):
         lang: str = (language or "en").lower()
         self.patterns = self._compile_patterns(lang, stage) or []
         self.text_norm = self.sharedHelpers.normalize(text)
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "D",
                 "Regex Scorer",
@@ -295,7 +295,7 @@ class RegexScorer(ScorerBase):
             if strict_m is not None:
                 detail = strict_m.group(0)
                 score = float(self.soft_score_hard)
-                if DebugHelper.check(self.cfg, 40):
+                if DebugHelper.check(self.cfg, 4000):
                     self.pretty.write(
                         "D",
                         "Regex Scorer",
@@ -307,7 +307,7 @@ class RegexScorer(ScorerBase):
                 try:
                     m = entry["pattern"].search(self.text_norm)
                 except Exception:
-                    if DebugHelper.check(self.cfg, 40):
+                    if DebugHelper.check(self.cfg, 4000):
                         self.pretty.write(
                             "W",
                             "Regex Scorer",
@@ -316,7 +316,7 @@ class RegexScorer(ScorerBase):
                 if m is not None:
                     detail = m.group(0)
                     score = float(self.soft_score_fuzzy)
-                    if DebugHelper.check(self.cfg, 40):
+                    if DebugHelper.check(self.cfg, 4000):
                         self.pretty.write(
                             "D",
                             "Regex Scorer",

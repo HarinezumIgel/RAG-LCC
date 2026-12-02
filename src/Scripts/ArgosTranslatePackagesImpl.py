@@ -198,9 +198,9 @@ def _find_xx_sent_ud_sm_artifacts() -> list[Path]:
     seen_roots: set[str] = set()
     for root in roots:
         try:
-            normalized_root = root.expanduser().resolve()
+            normalized_root = root.resolve()
         except Exception:
-            normalized_root = root.expanduser()
+            normalized_root = root
 
         key = str(normalized_root).lower()
         if key in seen_roots:

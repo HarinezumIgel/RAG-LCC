@@ -3,7 +3,7 @@
 import re
 import uuid
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 from docx.document import Document as WordDocument
 from docx.oxml.ns import qn
@@ -20,6 +20,9 @@ from Strategies.Chunkers.HeadingChunker import docx_heading_level
 
 if TYPE_CHECKING:
     from pdfplumber.table import Table as PdfTable
+
+_PdfTextCell: TypeAlias = tuple[str, float, list[dict[str, Any]]]
+_PdfTextCandidate: TypeAlias = tuple[float, float, list[_PdfTextCell]]
 
 
 class TableTokenizer(Protocol):
@@ -219,6 +222,106 @@ class TableChunker:
         return data, headers
 
     @classmethod
+    def _aligned_text_tables(
+        cls,
+        words: list[dict[str, Any]],
+        excluded_bboxes: list[tuple[float, float, float, float]],
+        page_number: int,
+    ) -> list[tuple[tuple[float, float, float, float], DocumentBlock]]:
+        """Recover simple borderless tables from consistently aligned text rows."""
+        # Exclude words already owned by geometric tables to avoid duplicate blocks.
+        visible: list[dict[str, Any]] = []
+        for word in words:
+            center_x = (word["x0"] + word["x1"]) / 2
+            center_y = (word["top"] + word["bottom"]) / 2
+            inside_existing_table = any(
+                # x0 and x1 are the box's left and right horizontal edges.
+                x0 <= center_x <= x1 and top <= center_y <= bottom
+                for x0, top, x1, bottom in excluded_bboxes
+            )
+            if not inside_existing_table:
+                visible.append(word)
+        lines: list[list[dict[str, Any]]] = []
+        for word in sorted(visible, key=lambda item: (item["top"], item["x0"])):
+            if lines and abs(word["top"] - lines[-1][0]["top"]) <= 2:
+                lines[-1].append(word)
+            else:
+                lines.append([word])
+
+        candidates: list[_PdfTextCandidate] = []
+        for line in lines:
+            groups: list[list[dict[str, Any]]] = [[]]
+            for word in sorted(line, key=lambda item: item["x0"]):
+                # A wide horizontal gap acts as a cell boundary in borderless text.
+                # Negative indices select the last group and its last word.
+                if groups[-1] and word["x0"] - groups[-1][-1]["x1"] >= 24:
+                    groups.append([])
+                groups[-1].append(word)
+            if len(groups) < 2:
+                continue
+            candidates.append(
+                (
+                    min(word["top"] for word in line),
+                    max(word["bottom"] for word in line),
+                    [
+                        (
+                            " ".join(word["text"] for word in group),
+                            group[0]["x0"],
+                            group,
+                        )
+                        for group in groups
+                    ],
+                )
+            )
+
+        runs: list[list[_PdfTextCandidate]] = []
+        for candidate in candidates:
+            if runs:
+                previous = runs[-1][-1]
+                # A row belongs to the same table only if every column stays aligned.
+                same_columns = len(candidate[2]) == len(previous[2]) and all(
+                    abs(current[1] - prior[1]) <= 6
+                    for current, prior in zip(candidate[2], previous[2])
+                )
+                if same_columns and candidate[0] - previous[1] <= 24:
+                    runs[-1].append(candidate)
+                    continue
+            runs.append([candidate])
+
+        tables = []
+        for run in runs:
+            # Repeated alignment, rather than a single spaced sentence, signals a table.
+            if len(run) < 3:
+                continue
+            rows = tuple(tuple(cell[0] for cell in line[2]) for line in run)
+            # Header inference is conservative; ambiguous all-text rows remain data.
+            headers = cls._header_count(rows)
+            words_in_table = [
+                word
+                for _, _, columns in run
+                for _, _, group in columns
+                for word in group
+            ]
+            bbox = (
+                min(word["x0"] for word in words_in_table),
+                min(word["top"] for word in words_in_table),
+                max(word["x1"] for word in words_in_table),
+                max(word["bottom"] for word in words_in_table),
+            )
+            tables.append(
+                (
+                    bbox,
+                    DocumentBlock(
+                        rows=rows,
+                        header_rows=headers,
+                        header_source="inferred" if headers else "positional",
+                        page_number=page_number,
+                    ),
+                )
+            )
+        return tables
+
+    @classmethod
     def extract_pdf(
         cls,
         file_path: str,
@@ -245,20 +348,19 @@ class TableChunker:
                 detected: list[
                     list[tuple[tuple[float, float, float, float], DocumentBlock]] | None
                 ] = []
-                for page_number, page in enumerate(
-                    tqdm(
-                        pdf.pages,
-                        desc="PDF table detection",
-                        unit="page",
-                        dynamic_ncols=True,
-                        bar_format="{desc}: {n_fmt} {unit} [{elapsed}, {rate_fmt}]",
-                    ),
-                    1,
-                ):
+                detection_progress = tqdm(
+                    pdf.pages,
+                    desc=PrettyWriter.progress_description("PDF table detection"),
+                    unit="page(s)",
+                    dynamic_ncols=True,
+                    bar_format="{desc}: {n_fmt} {unit} [{elapsed}, {rate_fmt}] {postfix}",
+                )
+                detected_table_count = 0
+                for page_number, page in enumerate(detection_progress, 1):
+                    page_tables: list[
+                        tuple[tuple[float, float, float, float], DocumentBlock]
+                    ] = []
                     try:
-                        page_tables: list[
-                            tuple[tuple[float, float, float, float], DocumentBlock]
-                        ] = []
                         for table in page.find_tables():
                             data, headers = cls._pdf_rows(table)
                             if not any(cell for row in data for cell in row):
@@ -276,7 +378,15 @@ class TableChunker:
                                     ),
                                 )
                             )
+                        page_tables.extend(
+                            cls._aligned_text_tables(
+                                page.extract_words(),
+                                [bbox for bbox, _ in page_tables],
+                                page_number,
+                            )
+                        )
                         detected.append(page_tables)
+                        detected_table_count += len(page_tables)
                     except (
                         ValueError,
                         TypeError,
@@ -291,6 +401,9 @@ class TableChunker:
                             f"Table extraction failed on page {page_number}: {exc}. Using page text.",
                         )
                         detected.append(None)
+                    detection_progress.set_postfix_str(
+                        f"tables={detected_table_count}", refresh=True
+                    )
                 # No structured blocks will be consumed unless a usable table exists.
                 if not any(detected):
                     return []
@@ -298,8 +411,8 @@ class TableChunker:
                     tqdm(
                         zip(pdf.pages, detected),
                         total=len(pdf.pages),
-                        desc="PDF block assembly",
-                        unit="page",
+                        desc=PrettyWriter.progress_description("PDF block assembly"),
+                        unit="page(s)",
                         dynamic_ncols=True,
                         bar_format="{desc}: {n_fmt} {unit} [{elapsed}, {rate_fmt}]",
                     ),

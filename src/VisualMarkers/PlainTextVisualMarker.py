@@ -26,7 +26,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import quote
 
+from VisualMarkers.ImageVisualMarker import marked_image_filename
 from VisualMarkers.VisualMarker import ChunkSnippet, VisualMarker
 
 # Strip known chunker prefixes before token comparison.
@@ -60,7 +62,17 @@ class PlainTextVisualMarker(VisualMarker):
         # Collect indices of lines that match any snippet, along with the snippet's color.
         # Maps line_index -> color (use per-snippet color, or default highlight_color).
         to_highlight: dict[int, str] = {}
+        marked_images_by_line: dict[int, set[str]] = {}
         for snippet in snippets:
+            if snippet.image_line is not None:
+                line_index = snippet.image_line - 1
+                if 0 <= line_index < len(lines):
+                    to_highlight[line_index] = snippet.color or highlight_color
+                    if snippet.image_asset_path:
+                        marked_name = marked_image_filename(snippet.image_asset_path)
+                        marked_images_by_line.setdefault(line_index, set()).add(
+                            marked_name
+                        )
             raw = (snippet.text or "").strip()
             raw = _PAGE_PREFIX_RX.sub("", raw)
             raw = _SLIDE_PREFIX_RX.sub("", raw).strip()
@@ -79,7 +91,7 @@ class PlainTextVisualMarker(VisualMarker):
                     if i not in to_highlight:
                         to_highlight[i] = snippet_color
 
-        if not to_highlight:
+        if not to_highlight and not marked_images_by_line:
             return text.encode("utf-8")
 
         # Both .txt and .md files use <mark> tags without inline styles so that
@@ -89,13 +101,17 @@ class PlainTextVisualMarker(VisualMarker):
         # .txt files are saved as .txt.md by the viewer so the tags render properly.
         result: list[str] = []
         for i, line in enumerate(lines):
-            if i not in to_highlight:
+            if i not in to_highlight and i not in marked_images_by_line:
                 result.append(line)
                 continue
             eol = _eol(line)
             content = line.rstrip("\r\n")
-            color = to_highlight[i]
-            result.append(_wrap_md_line(content, color) + eol)
+            if i in to_highlight:
+                content = _wrap_md_line(content, to_highlight[i])
+            result.append(content + eol)
+            link_eol = eol or "\n"
+            for marked_name in sorted(marked_images_by_line.get(i, set())):
+                result.append(f"[Open marked image]({quote(marked_name)}){link_eol}")
 
         return "".join(result).encode("utf-8")
 

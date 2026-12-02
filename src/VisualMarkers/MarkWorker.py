@@ -33,7 +33,17 @@ def encode_job(
         {
             "path": path,
             "highlight_color": highlight_color,
-            "snippets": [[s.text, s.page_number, s.color] for s in snippets],
+            "snippets": [
+                [
+                    s.text,
+                    s.page_number,
+                    s.color,
+                    s.image_bbox,
+                    s.image_asset_path,
+                    s.image_line,
+                ]
+                for s in snippets
+            ],
         }
     ).encode("utf-8")
 
@@ -44,10 +54,34 @@ def run_job(job: dict[str, Any]) -> bytes:
     marker = VisualMarkerFactory.for_path(path)
     if marker is None:
         raise ValueError(f"No visual marker for {path!r}")
-    snippets = [
-        ChunkSnippet(text=str(text), page_number=page, color=color)
-        for text, page, color in job["snippets"]
-    ]
+    snippets: list[ChunkSnippet] = []
+    for item in job["snippets"]:
+        text, page, color = item[:3]
+        image_bbox = item[3] if len(item) > 3 else None
+        image_asset_path = item[4] if len(item) > 4 else None
+        image_line = item[5] if len(item) > 5 else None
+        parsed_bbox: tuple[float, float, float, float] | None = None
+        if image_bbox is not None:
+            if not isinstance(image_bbox, (list, tuple)) or len(image_bbox) != 4:
+                raise ValueError("Image bounding box must contain four coordinates.")
+            parsed_bbox = (
+                float(image_bbox[0]),
+                float(image_bbox[1]),
+                float(image_bbox[2]),
+                float(image_bbox[3]),
+            )
+        snippets.append(
+            ChunkSnippet(
+                text=str(text),
+                page_number=page,
+                color=color,
+                image_bbox=parsed_bbox,
+                image_asset_path=(
+                    str(image_asset_path) if image_asset_path is not None else None
+                ),
+                image_line=(int(image_line) if image_line is not None else None),
+            )
+        )
     return marker.mark_to_bytes(
         Path(path), snippets, highlight_color=str(job["highlight_color"])
     )

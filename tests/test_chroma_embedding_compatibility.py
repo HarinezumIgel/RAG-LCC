@@ -1,5 +1,6 @@
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, NoReturn
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -7,6 +8,7 @@ from chromadb import Collection
 
 from Commons.Exceptions import (
     ChromaInstallCurrentEmbeddingsMismatch,
+    CollectionNotFoundError,
     EmbedModelMismatch,
 )
 from Configuration import Config_Models
@@ -181,7 +183,11 @@ def test_real_chroma_persists_identity_and_reopens_across_backends(
     collection.add(ids=["chunk-1"], embeddings=[[1.0, 0.0]], documents=["test chunk"])
 
     reader = _helper(reader_endpoint)
-    _, reopened = reader.get_chroma_client_and_collection(directory, "portable")
+    _, reopened = reader.get_chroma_client_and_collection(
+        directory,
+        "portable",
+        create_if_missing=False,
+    )
 
     assert dict(reopened.metadata or {}) == {
         "embed_model": HF_MODEL if writer_endpoint == "ollama" else REMOTE_MODEL,
@@ -195,7 +201,155 @@ def test_real_chroma_persists_identity_and_reopens_across_backends(
     with patch.object(reader.cfg, "get_int", return_value=16), pytest.raises(
         EmbedModelMismatch
     ):
-        reader.get_chroma_client_and_collection(directory, "portable")
+        reader.get_chroma_client_and_collection(
+            directory,
+            "portable",
+            create_if_missing=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "requested_name", ["docstoloadorclassify", "missing-collection"]
+)
+def test_ragchat_rejects_missing_collection_without_creating_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requested_name: str,
+) -> None:
+    from Chat.RAGChatImpl import RAGChatImpl
+    from Globals.Session import Session
+
+    helper = _helper()
+    directory = str(tmp_path)
+    client, collection = helper.get_chroma_client_and_collection(
+        directory,
+        "DocsToLoadOrClassify",
+        stamp=True,
+    )
+    collection.add(ids=["chunk-1"], embeddings=[[1.0, 0.0]], documents=["test chunk"])
+    monkeypatch.setattr(
+        helper,
+        "change_chroma_collection",
+        MagicMock(return_value=(requested_name, directory)),
+    )
+    index_filename = "index.test"
+    (tmp_path / index_filename).touch()
+    rag = object.__new__(RAGChatImpl)
+    rag.chromaDBHelper = helper
+    rag.pretty = helper.pretty
+    rag.bm25_retriever = MagicMock(INDEX_FILENAME=index_filename)
+    rag.graph_retriever = MagicMock(INDEX_FILENAME=index_filename)
+    rag.regex_retriever = MagicMock(INDEX_FILENAME=index_filename)
+    for retriever in (rag.bm25_retriever, rag.graph_retriever, rag.regex_retriever):
+        retriever.get_index_dir.return_value = directory
+
+    with patch.object(helper, "get_or_create_collection") as create:
+        with pytest.raises(CollectionNotFoundError, match="case-sensitive"):
+            rag._set_vector_store(Session())
+        create.assert_not_called()
+
+    assert [item.name for item in client.list_collections()] == ["DocsToLoadOrClassify"]
+    assert client.get_collection("DocsToLoadOrClassify").count() == 1
+    assert isinstance(helper.pretty, MagicMock)
+    assert any(
+        call.args[:2] == ("E", "Collection") and requested_name in call.args[2]
+        for call in helper.pretty.write.call_args_list
+    )
+
+
+@pytest.mark.parametrize("app_name", ["RAGChat", "RAGChatService", "RAGLoad"])
+@pytest.mark.parametrize(
+    "state", ["missing-directory", "empty-directory", "wrong-case", "existing"]
+)
+def test_startup_requires_existing_document_collections_only_for_chat_apps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    app_name: str,
+    state: str,
+) -> None:
+    import Commons.StartupCommons as startup_module
+    from Commons.StartupCommons import StartupCommons
+
+    class StartupContinued(Exception):
+        pass
+
+    helper = _helper()
+    assert isinstance(helper.cfg, MagicMock)
+    base_name = "DocsToLoadOrClassify"
+    existing_name = f"{base_name}_embedder_snowflake"
+    directory = tmp_path / existing_name
+    client = None
+    if state in ("wrong-case", "existing"):
+        client, _ = helper.get_chroma_client_and_collection(
+            str(directory),
+            existing_name,
+            stamp=True,
+        )
+    elif state == "empty-directory":
+        directory.mkdir()
+    requested_base = base_name.lower() if state == "wrong-case" else base_name
+    helper.cfg.get.return_value = requested_base
+    helper.cfg.get_str.side_effect = lambda key, default="", **kwargs: {
+        "COLLECTION": requested_base,
+        "_CHROMA_DB_DIR": str(tmp_path),
+        "_ACTIVE_EMBED": "snowflake",
+        "_ACTIVE_ENDPOINT": "ollama",
+    }.get(key, default)
+    parser = MagicMock()
+    parser.parse_args.return_value = SimpleNamespace(COLLECTION=requested_base)
+    monkeypatch.setattr(
+        startup_module, "AddConstantsFromConfigFile", lambda **kwargs: parser
+    )
+    monkeypatch.setattr(startup_module, "Config", lambda args: helper.cfg)
+    monkeypatch.setattr(
+        startup_module.Symbols, "store_emoji_preference", lambda cfg: True
+    )
+    monkeypatch.setattr(StartupCommons, "_ensure_safe_startup_root", lambda cfg: None)
+    monkeypatch.setattr(StartupCommons, "_validate_config_path_slots", lambda cfg: None)
+    monkeypatch.setattr(
+        "Helpers.ChromaDBHelper.ChromaDBHelper",
+        lambda **kwargs: helper,
+    )
+    later_startup = MagicMock(side_effect=StartupContinued())
+    monkeypatch.setattr(
+        StartupCommons, "_validate_all_stage_check_requirements", later_startup
+    )
+    original_handler = StartupCommons._handle_top_level_exception
+
+    def handle(exc: BaseException) -> NoReturn:
+        if isinstance(exc, StartupContinued):
+            raise exc
+        original_handler(exc)
+
+    def die(code: int = 1) -> NoReturn:
+        raise SystemExit(code)
+
+    monkeypatch.setattr(StartupCommons, "_handle_top_level_exception", handle)
+    monkeypatch.setattr(StartupCommons, "_die", die)
+
+    should_abort = app_name != "RAGLoad" and state != "existing"
+    if should_abort:
+        with pytest.raises(SystemExit) as exc:
+            StartupCommons.common_start(app_name, "startup test")
+        assert exc.value.code == 1
+        later_startup.assert_not_called()
+        assert isinstance(helper.pretty, MagicMock)
+        assert any(
+            call.args[:2] == ("E", "Collection")
+            for call in helper.pretty.write.call_args_list
+        )
+    else:
+        with pytest.raises(StartupContinued):
+            StartupCommons.common_start(app_name, "startup test")
+        later_startup.assert_called_once()
+
+    if state == "missing-directory":
+        assert not directory.exists()
+    elif state == "empty-directory":
+        assert list(directory.iterdir()) == []
+    else:
+        assert client is not None
+        assert [item.name for item in client.list_collections()] == [existing_name]
 
 
 @pytest.mark.parametrize("stamp", [False, True])

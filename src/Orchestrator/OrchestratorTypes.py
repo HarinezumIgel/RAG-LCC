@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from Chat.KeywordActionSplitter import KeywordActionSplit
+    from Chat.Query.KeywordActionSplitter import KeywordActionSplit
 
 
 @dataclass
@@ -162,6 +162,7 @@ class OrchestrationFlowProfile:
     # in the user's language through rewrite, retrieval and rerank.
     retrieval_language_mode: str = "ENGLISH"
     enable_keyword_action_splitter: bool = False
+    explanation: str = ""
 
 
 IndexedSpec = tuple[str, bool, float, Any, int, Any]

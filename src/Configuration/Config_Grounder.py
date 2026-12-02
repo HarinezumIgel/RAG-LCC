@@ -22,8 +22,8 @@ SUMMARY_WORD_LIMITS: dict[str, dict[str, int]] = {
 # Web evidence without language metadata is language-detected first.
 # Every prose claim must pass; lists and Mermaid need one supported claim.
 # Short prose/list claims are validated even below the highlighting threshold.
-# Debug level 30 shows the pre-validation answer and translation routes;
-# debug level 33 shows per-chunk matches and grounding/marking timings.
+# Debug level 3000 shows the pre-validation answer and translation routes;
+# debug level 3300 shows per-chunk matches and grounding/marking timings.
 # Source-document highlights are prepared only when the original answer has
 # matching spans in local evidence; translated validation alone is insufficient.
 #
@@ -72,8 +72,14 @@ _GROUNDING_MARKING: dict[str, Any] = {
     "passage_tokens": 48,
     "relaxed_min_shared_tokens": 4,
     "relaxed_min_answer_coverage": 0.60,
-    # Summaries: mark only matching source passages, not every input chunk.
-    # False restores yellow input-chunk highlights plus orange support passages.
+    # Summaries: mark verified source passages plus related PDF images with
+    # coordinated OCR terms in nearby summary text, including simple plurals and
+    # reordered terms. Related images use the retrieval color, not
+    # the answer-support color; they do not establish that a claim is verified.
+    # Negation and conjunction terms are translated with Argos and cached by
+    # language. Inactive, unconfigured or unavailable languages and failed
+    # translations are skipped with a warning.
+    # False also marks all input chunks in the retrieval color.
     # Normal question-answer highlighting is unaffected.
     "summary_support_only": True,
     "max_workers": 4,

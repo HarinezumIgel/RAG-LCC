@@ -4,10 +4,12 @@ from typing import Any, Tuple
 
 from chromadb.api import ClientAPI
 from chromadb.config import Settings
+from chromadb.errors import NotFoundError
 
 from chromadb import Collection, PersistentClient
 from Commons.Exceptions import (ChromaInstallCurrentEmbeddingsMismatch,
-                                EmbedModelMismatch, InvalidCollectionName)
+                                CollectionNotFoundError, EmbedModelMismatch,
+                                InvalidCollectionName)
 from Config.Config import Config
 from Gui.Colors import GREEN, RED
 from Gui.PrettyWriter import PrettyWriter
@@ -16,11 +18,16 @@ from Helpers.Helpers import Helpers
 
 
 class ChromaDBHelper:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        cfg: Config | None = None,
+        pretty: PrettyWriter | None = None,
+    ) -> None:
         # Initialize helper instances
-        self.pretty: PrettyWriter = PrettyWriter()
-        self.helpers: Helpers = Helpers()
-        self.cfg: Config = Config()
+        self.pretty: PrettyWriter = pretty or PrettyWriter()
+        self.cfg: Config = cfg or Config()
+        self.helpers: Helpers = Helpers(cfg=self.cfg, pretty=self.pretty)
         self.fileUtils: FileUtils = FileUtils()
         self.persist_dir: str = self.cfg.get_str("_CHROMA_DB_DIR")
         self.collection_name: str = ""
@@ -175,7 +182,12 @@ class ChromaDBHelper:
         return cleaned
 
     def get_chroma_client_and_collection(
-        self, persist_directory: str, collection_name: str, stamp: bool = False
+        self,
+        persist_directory: str,
+        collection_name: str,
+        stamp: bool = False,
+        *,
+        create_if_missing: bool = True,
     ) -> Tuple[ClientAPI, Collection]:
         """
         Initialize Chroma client and get or create a collection with cosine similarity.
@@ -187,9 +199,31 @@ class ChromaDBHelper:
 
         When ``stamp=True`` (RAGLoad write path), store the effective model name,
         stable alias and bits after a successful compatibility check.
+        With ``create_if_missing=False``, require an existing, case-sensitive
+        collection name; RAGChat must not create document collections.
         """
-        client: ClientAPI = self._persistent_chroma_client(persist_directory)
-        collection: Collection = self.get_or_create_collection(client, collection_name)
+        client: ClientAPI
+        collection: Collection
+        if create_if_missing:
+            client = self._persistent_chroma_client(persist_directory)
+            collection = self.get_or_create_collection(client, collection_name)
+        else:
+            try:
+                database_path = os.path.join(persist_directory, "chroma.sqlite3")
+                if not os.path.isfile(database_path):
+                    raise FileNotFoundError(database_path)
+                client = self._persistent_chroma_client(persist_directory)
+                collection = client.get_collection(name=collection_name)
+            except (FileNotFoundError, NotFoundError) as exc:
+                msg = (
+                    f"Collection '{collection_name}' not found at {persist_directory}. "
+                    "Create a new collection running RAGLoad.py --collection MyCollection "
+                    "or provide an existing collection running "
+                    "RAGChat.py --collection existingCollection. "
+                    "Collection names are case-sensitive."
+                )
+                self.pretty.write("E", "Collection", msg, color=RED)
+                raise CollectionNotFoundError(msg) from exc
 
         # --- embedding compatibility check -----------------------------------
         stored_meta: dict[str, Any] = dict(collection.metadata or {})

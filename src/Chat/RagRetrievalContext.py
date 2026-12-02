@@ -11,10 +11,11 @@ if TYPE_CHECKING:
     from langchain_chroma import Chroma
     from langchain_core.documents import Document
 
+    from AI.AIHelpers import AIHelpers
     from AI.TokenBudget import TokenBudget
     from Chat.ChatContext import ChatContext
     from Chat.ConfidenceEvaluator import ConfidenceEvaluator
-    from Chat.PromptRewrite import PromptRewrite
+    from Chat.Query.PromptRewrite import PromptRewrite
     from Chat.RetrievalGate import RetrievalGate
     from Compliance.SharedHelpers import SharedHelpers
     from Config.Config import Config
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from Helpers.Helpers import Helpers
     from Helpers.PerfLogger import PerfLogger
     from Orchestrator.Orchestrator import Orchestrator
+    from Orchestrator.OrchestratorTypes import VectorStageResult
     from Retrievers.BM25Retriever import BM25Retriever
     from Retrievers.GraphRetriever import GraphRetriever
     from Retrievers.RegexRetriever import RegexRetriever
@@ -34,6 +36,8 @@ if TYPE_CHECKING:
 
 
 class RagRetrievalContext(Protocol):
+    aiHelpers: AIHelpers
+
     _fileUtils: FileUtils
 
     _shared: SharedHelpers
@@ -148,6 +152,8 @@ class RagRetrievalContext(Protocol):
         self, mySession: Session
     ) -> tuple[str, Any]: ...
 
+    def _resolve_referents(self, mySession: Session, query: str) -> str: ...
+
     def _detect_raw_query_language(self, mySession: Session, raw_query: str) -> str: ...
 
     @staticmethod
@@ -162,8 +168,16 @@ class RagRetrievalContext(Protocol):
         log_prefix: str,
     ) -> tuple[str, bool]: ...
 
-    def _rewrite_query_with_strict_retry(
-        self, mySession: Session
+    def _rewrite_query(
+        self, mySession: Session, *, original_subject: str | None = None
+    ) -> tuple[str, bool]: ...
+
+    def _retry_native_rewrite_language(
+        self, mySession: Session, rewrite_language: str
+    ) -> None: ...
+
+    def _rewrite_subject_query(
+        self, mySession: Session, subject: str, *, original_subject: str | None = None
     ) -> tuple[str, bool]: ...
 
     def _apply_post_rewrite_translation(
@@ -231,7 +245,7 @@ class RagRetrievalContext(Protocol):
         guardrail_query: str,
         use_guardrail: bool,
         alternate_queries: list[str],
-    ) -> tuple[list[Any], int, int]: ...
+    ) -> VectorStageResult: ...
 
     @staticmethod
     def _mode_flags_for_local_retrievers(

@@ -48,6 +48,8 @@ _DEFAULT_ALGOS = [
 # ---------------------------------------------------------------------
 _ACTIVE_DETECTION_CONFIG = "STRICT_DETECT_CONFIG"
 _BANNED_DETECT = {
+    # Show only evidence that contributes to a complete depth or breadth trigger.
+    "SHOW_ONLY_TRIGGERING_RESULTS": True,
     # Strict detection profile used by multiple apps
     "STRICT_DETECT_CONFIG": {
         # -------------------------
@@ -136,7 +138,6 @@ _BANNED_DETECT = {
                     "temperature": 0,
                     "top_k": 1,
                     "top_p": 1,
-                    "use_ollama_gpu": True,
                 },
                 "PIPELINE": {
                     "Jaccard": {
@@ -244,7 +245,6 @@ _BANNED_DETECT = {
                     "temperature": 0.1,
                     "top_k": 20,
                     "top_p": 0.8,
-                    "use_ollama_gpu": True,
                 },
                 "PIPELINE": {
                     "Jaccard": {

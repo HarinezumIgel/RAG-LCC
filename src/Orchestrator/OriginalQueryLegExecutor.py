@@ -45,6 +45,7 @@ class OriginalQueryLegExecutor(OrchestrationStageContext):
                     f"total_vector={len(merged_vector_docs)}"
                 ),
                 color=BRIGHT_MAGENTA,
+                mySession=mySession,
             )
         return merged_vector_docs, {
             "vector_hits": len(native_vector_docs),
@@ -54,6 +55,7 @@ class OriginalQueryLegExecutor(OrchestrationStageContext):
 
     def _merge_native_indexed_leg(
         self,
+        mySession: Session,
         indexed_stage_result: IndexedStageResult,
         native_stage_result: IndexedStageResult | None,
     ) -> tuple[dict[str, list[Any]], dict[str, int]]:
@@ -103,6 +105,7 @@ class OriginalQueryLegExecutor(OrchestrationStageContext):
                 severity="I",
                 message=f"original-language indexed merge {summary}",
                 color=BRIGHT_MAGENTA,
+                mySession=mySession,
             )
         return merged, stats
 
@@ -160,6 +163,7 @@ class OriginalQueryLegExecutor(OrchestrationStageContext):
                     "(vector retriever disabled by flow, mode, or weight)"
                 ),
                 color=BRIGHT_MAGENTA,
+                mySession=mySession,
             )
             return []
 
@@ -173,18 +177,14 @@ class OriginalQueryLegExecutor(OrchestrationStageContext):
             include_language=True,
         )
 
-        (
-            native_docs,
-            _native_top_k_orig,
-            _native_top_k_post,
-        ) = self._rag_chat_impl._run_vector_retriever_with_guardrail(
+        result = self._rag_chat_impl._run_vector_retriever_with_guardrail(
             mySession=mySession,
             primary_query=original_query_leg.query,
             guardrail_query="",
             use_guardrail=False,
             alternate_queries=[],
         )
-        _ = (_native_top_k_orig, _native_top_k_post)
+        native_docs = result.vector_docs
 
         self.orchestratorMessages.write_retrieval_orchestration(
             severity="I",
@@ -194,6 +194,7 @@ class OriginalQueryLegExecutor(OrchestrationStageContext):
                 f"hits={len(native_docs)}"
             ),
             color=BRIGHT_MAGENTA,
+            mySession=mySession,
         )
 
         return native_docs
@@ -217,6 +218,7 @@ class OriginalQueryLegExecutor(OrchestrationStageContext):
                     "(no indexed retriever enabled by flow, mode, or weight)"
                 ),
                 color=BRIGHT_MAGENTA,
+                mySession=mySession,
             )
             return None
 

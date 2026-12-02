@@ -43,6 +43,8 @@ from Gui.Colors import CYAN, ORANGE, RESET, TURQUOISE
 from Gui.PrettyWriter import PrettyWriter
 from Gui.Symbols import Symbols
 from Helpers.DebugHelper import DebugHelper
+from Helpers.LanguageConfig import (get_active_argos_pairs,
+                                    normalize_language_code)
 
 if TYPE_CHECKING:
     from Globals.Session import Session
@@ -69,6 +71,8 @@ _MERMAID_VERDICT_TOKENS = frozenset(
 # abbreviations match their full form (chimp/chimpanzee) while short generic
 # stems (cat/catalog) cannot.
 _MERMAID_STEM_PREFIX_LEN = 5
+
+_RELATED_IMAGE_NEGATIONS = ("no", "not", "never", "without", "neither", "nor", "except")
 
 
 def _mermaid_stem(token: str) -> str:
@@ -268,6 +272,8 @@ class Grounder(SingletonMixin):
         self.pretty = PrettyWriter()
         self.pretty_always = PrettyWriter(always_on=True)
         self.mermaid_grounder = MermaidGrounder()
+        self._related_image_terms_cache: dict[str, tuple[frozenset[str], str]] = {}
+        self._related_image_terms_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Sentence matching
@@ -279,6 +285,68 @@ class Grounder(SingletonMixin):
 
     def clear_cache(self) -> None:
         self._index_cache.clear()
+        with self._related_image_terms_lock:
+            self._related_image_terms_cache.clear()
+
+    def _related_image_language_supported(self, language: str) -> bool:
+        if not language or language in {"auto", "unknown", "n/a", "default"}:
+            self.pretty.write(
+                "W", "Grounding", "Cannot mark related image OCR: unknown language."
+            )
+            return False
+        if language == "en":
+            return True
+        if ("en", language) not in get_active_argos_pairs(self.cfg):
+            self.pretty.write(
+                "W",
+                "Grounding",
+                f"Cannot mark related image OCR: Argos pair en->{language} "
+                "is not active or configured.",
+            )
+            return False
+        return True
+
+    def _related_image_terms(self, language: str) -> tuple[frozenset[str], str] | None:
+        if not self._related_image_language_supported(language):
+            return None
+        if language == "en":
+            return frozenset(_RELATED_IMAGE_NEGATIONS), "and"
+
+        with self._related_image_terms_lock:
+            from Commons.Exceptions import QueryTranslationError
+            from Compliance.SharedHelpers import SharedHelpers
+
+            cached = self._related_image_terms_cache.get(language)
+            if cached is not None:
+                return cached
+            try:
+                translator = SharedHelpers()
+                negations: set[str] = set()
+                for term in _RELATED_IMAGE_NEGATIONS:
+                    translated = translator.translate_query_text(term, language, "en")
+                    tokens = tokenize(translated.casefold())
+                    if not tokens or any(not token.isalpha() for token in tokens):
+                        raise QueryTranslationError(
+                            f"English term {term!r} produced no usable words"
+                        )
+                    negations.update(tokens)
+                conjunction = tokenize(
+                    translator.translate_query_text("and", language, "en").casefold()
+                )
+                if len(conjunction) != 1 or not conjunction[0].isalpha():
+                    raise QueryTranslationError(
+                        "English conjunction 'and' did not produce one usable word"
+                    )
+            except QueryTranslationError as exc:
+                self.pretty.write(
+                    "W",
+                    "Grounding",
+                    f"Cannot mark related image OCR: translation en->{language} failed: {exc}",
+                )
+                return None
+            result = (frozenset(negations), conjunction[0])
+            self._related_image_terms_cache[language] = result
+            return result
 
     def summary_support(
         self,
@@ -1209,6 +1277,7 @@ class Grounder(SingletonMixin):
             .strip()
             .lower()
         )
+        session.grounding_language = answer_lang
         translation_targets = [
             language for language in evidence_languages if language != answer_lang
         ]
@@ -1217,7 +1286,7 @@ class Grounder(SingletonMixin):
         translate_first = bool(
             answer_lang and evidence_languages and answer_lang not in evidence_languages
         )
-        if DebugHelper.check_session(session, 33):
+        if DebugHelper.check_session(session, 3300):
             if answer_lang and answer_lang in evidence_languages:
                 self.pretty.write(
                     "D",
@@ -1302,7 +1371,7 @@ class Grounder(SingletonMixin):
 
         for target in document_languages:
             source = answer_language or "auto"
-            if DebugHelper.check_session(session, 30):
+            if DebugHelper.check_session(session, 3000):
                 self.pretty.write(
                     "D",
                     "Grounding",
@@ -1350,7 +1419,7 @@ class Grounder(SingletonMixin):
                 continue
 
             proxy_text = "\n".join(proxy_lines)
-            if DebugHelper.check_session(session, 33):
+            if DebugHelper.check_session(session, 3300):
                 self.pretty.write(
                     "D",
                     "Grounding",
@@ -1361,6 +1430,7 @@ class Grounder(SingletonMixin):
             if is_grounded(proxy_text, proxy_sentences):
                 session.grounding_proxy_text = proxy_text
                 session.grounding_proxy_sentences = proxy_sentences
+                session.grounding_language = target
                 self.pretty_always.write(
                     "I",
                     "Grounding",
@@ -1602,7 +1672,7 @@ class Grounder(SingletonMixin):
         from VisualMarkers import ChunkSnippet
 
         started = time.perf_counter()
-        debug = DebugHelper.check(self.cfg, 33)
+        debug = DebugHelper.check(self.cfg, 3300)
         grounded: dict[str, list[Any]] = {}
         chunk_texts: list[str] = list(
             getattr(session, "chunk_texts_for_grounding", []) or []
@@ -1719,20 +1789,188 @@ class Grounder(SingletonMixin):
                 )
             except (TypeError, ValueError):
                 page_int = None
+            image_bbox: tuple[float, float, float, float] | None = None
+            if meta.get("ImageOCR"):
+                try:
+                    image_bbox = (
+                        float(meta["ImageX0"]),
+                        float(meta["ImageTop"]),
+                        float(meta["ImageX1"]),
+                        float(meta["ImageBottom"]),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    image_bbox = None
+            image_asset_path = (
+                str(meta.get("ImageFilePath", "")).strip()
+                if meta.get("ImageOCR")
+                else ""
+            )
+            image_line: int | None = None
+            if image_asset_path:
+                try:
+                    image_line_value = meta.get("ImageLine")
+                    image_line = (
+                        int(image_line_value) if image_line_value is not None else None
+                    )
+                except (TypeError, ValueError):
+                    image_line = None
+            if image_bbox is not None:
+                pdf_texts = [chunk_text]
             for text in pdf_texts:
                 # Overlapping chunks can repeat evidence. Keep one normalized
                 # fragment per file/page, but retain repeats on different pages.
-                key = f"{page_int}:" + " ".join(text.lower().split())
+                image_key = (
+                    ":".join(f"{coordinate:.3f}" for coordinate in image_bbox)
+                    if image_bbox is not None
+                    else ""
+                )
+                if image_asset_path:
+                    key = f"md-image:{image_asset_path}:{image_line}"
+                elif image_bbox is not None:
+                    key = f"{page_int}:{image_key}"
+                else:
+                    key = f"{page_int}:" + " ".join(text.lower().split())
                 if key in seen:
                     continue
                 seen.add(key)
                 grounded.setdefault(file_path, []).append(
                     ChunkSnippet(
-                        text=text, page_number=page_int, color=answer_mark_color
+                        text=text,
+                        page_number=page_int,
+                        color=answer_mark_color,
+                        image_bbox=image_bbox,
+                        image_asset_path=image_asset_path or None,
+                        image_line=image_line,
                     )
                 )
         self._debug_timing(session, "grounded source snippets", started)
         return grounded
+
+    def build_related_summary_image_snippets(
+        self, session: Any, chosen: Sequence[Any], color: str
+    ) -> dict[str, list[Any]]:
+        """Mark coordinated OCR terms as related, not verified claims."""
+        import math
+        import os
+
+        from VisualMarkers import ChunkSnippet
+
+        if not getattr(session, "summary_grounding", False):
+            return {}
+        answer = getattr(session, "grounding_proxy_text", "") or getattr(
+            session, "last_answer_content", ""
+        )
+        if not isinstance(answer, str) or not answer:
+            return {}
+
+        image_docs = []
+        for doc in chosen:
+            meta = getattr(doc, "metadata", {}) or {}
+            path = str(meta.get("FilePath", "")).strip()
+            if (
+                meta.get("ImageOCR")
+                and path.lower().endswith(".pdf")
+                and os.path.isfile(path)
+            ):
+                image_docs.append(doc)
+        if not image_docs:
+            return {}
+
+        answer_language = normalize_language_code(
+            self.cfg,
+            getattr(session, "grounding_language", "")
+            or getattr(session, "preferred_response_language", ""),
+        )
+        answer_terms = self._related_image_terms(answer_language)
+        if answer_terms is None:
+            return {}
+
+        def pairs(
+            text: str, max_gap: int, terms: tuple[frozenset[str], str]
+        ) -> set[frozenset[str]]:
+            negations, conjunction = terms
+            found: set[frozenset[str]] = set()
+            for sentence in split_sentences(text):
+                tokens = tokenize(sentence.casefold())
+                if negations.intersection(tokens):
+                    continue
+                for start, left in enumerate(tokens):
+                    if len(left) < 4 or not left.isalpha():
+                        continue
+                    for end in range(start + 2, min(start + max_gap + 1, len(tokens))):
+                        right = tokens[end]
+                        if (
+                            len(right) >= 4
+                            and right.isalpha()
+                            and conjunction in tokens[start + 1 : end]
+                        ):
+                            pair = frozenset(
+                                (_mermaid_stem(left), _mermaid_stem(right))
+                            )
+                            if len(pair) == 2:
+                                found.add(pair)
+            return found
+
+        answer_pairs = pairs(
+            self.mermaid_grounder.without_blocks(answer), 4, answer_terms
+        )
+        if not answer_pairs:
+            return {}
+
+        related: dict[str, list[Any]] = {}
+        seen: set[tuple[str, int, tuple[float, float, float, float]]] = set()
+        for doc in image_docs:
+            meta = getattr(doc, "metadata", {}) or {}
+            path = str(meta.get("FilePath", "")).strip()
+            source_language = normalize_language_code(
+                self.cfg,
+                meta.get("Language") or getattr(session, "retrieval_language", ""),
+            )
+            source_terms = self._related_image_terms(source_language)
+            if source_terms is None:
+                continue
+            if not answer_pairs.intersection(
+                pairs(getattr(doc, "page_content", "") or "", 2, source_terms)
+            ):
+                continue
+            try:
+                page = int(meta["PageNumber"])
+                bbox = tuple(
+                    float(meta[key])
+                    for key in ("ImageX0", "ImageTop", "ImageX1", "ImageBottom")
+                )
+                if page < 1:
+                    raise ValueError("invalid physical page")
+                x0, top, x1, bottom = bbox
+                if (
+                    not all(math.isfinite(value) for value in bbox)
+                    or x0 < 0
+                    or top < 0
+                    or x1 <= x0
+                    or bottom <= top
+                ):
+                    raise ValueError("invalid image bounds")
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                self.pretty.write(
+                    "W",
+                    "Grounding",
+                    f"Cannot mark related image OCR in {path}: invalid location ({exc}).",
+                )
+                continue
+            image_bbox = (x0, top, x1, bottom)
+            identity = (path, page, image_bbox)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            related.setdefault(path, []).append(
+                ChunkSnippet(
+                    text=doc.page_content,
+                    page_number=page,
+                    color=color,
+                    image_bbox=image_bbox,
+                )
+            )
+        return related
 
     def _debug_chunk_fragments(
         self,
@@ -1776,9 +2014,9 @@ class Grounder(SingletonMixin):
 
     def _debug_timing(self, session: Any, stage: str, started: float) -> None:
         enabled = (
-            DebugHelper.check_session(session, 33)
+            DebugHelper.check_session(session, 3300)
             if session is not None and hasattr(session, "debug_level")
-            else DebugHelper.check(self.cfg, 33)
+            else DebugHelper.check(self.cfg, 3300)
         )
         if enabled:
             self.pretty.write(

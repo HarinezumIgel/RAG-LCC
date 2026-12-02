@@ -20,12 +20,10 @@ Safety
     * ``WEB_SEARCH_MODE`` (from Config_Internet_Env.py) must be ``"1"`` or no query is
     ever executed (enforced by QueryParts and RAGChatImpl before this class is
     reached, plus a belt-and-suspenders check in ``query()``).
-  * ``_sanitize_query()`` runs four lightweight checks in order.  Heavy
-    compliance (banned-phrase embedding + LLM guard) is intentionally omitted
-    here because the query has already been through those checks during the
-    rewrite/normalisation phase upstream (``QueryParts`` / ``RAGChatImpl``).
-    Re-running them on the translated/rewritten text causes false positives
-    (e.g. language-detection mismatches on already-normalised queries).
+  * In the chat pipeline, the configured filter chain and LLM guard check the
+    final normalized query once before retrieval. ``_sanitize_query()`` adds
+    the web-specific checks below. Direct callers of this retriever are
+    responsible for applying any additional compliance checks they need.
 
     0. **Hard-blocked categories** (CSAM, WMD synthesis, controlled-substance
        synthesis, human trafficking, solicitation of violence) — unconditional,
@@ -61,6 +59,7 @@ from Config.Config import Config
 from Configuration.Config_Banned_Content import (HARDBLOCK_PATTERNS,
                                                  INJECTION_PATTERNS)
 from Configuration.Config_WebSearch import WEB_SEARCH_INTENT_EXTENSIONS
+from Gui.Colors import YELLOW
 from Gui.PrettyWriter import PrettyWriter
 from Retrievers.RetrieverBase import RetrieverBase
 from Retrievers.WebSearchFilter import WebSearchFilter
@@ -191,6 +190,7 @@ class WebRetriever(RetrieverBase):
             "I",
             "Web",
             f"Internet search started — backend: {self._backend!r}  query: {sanitized!r}",
+            color=YELLOW,
         )
         self._perf_log(
             "query",
@@ -342,10 +342,8 @@ class WebRetriever(RetrieverBase):
           ``"NONE"`` when the query is clean.  Values: ``HARD_BLOCK``,
           ``INJECTION``, ``INTENT_SCORE``, ``NONE``.
 
-        Heavy compliance checks (ALGO_FILTER, LLM_GUARD) are omitted — the
-        query was already vetted upstream during query rewrite/normalisation.
-        Re-running them on the translated/rewritten string causes false
-        positives (language-detection mismatches, etc.).
+        In the chat pipeline, the full filter chain and LLM guard check the
+        final normalized query upstream. This method adds web-specific checks.
 
         Checks run in this order:
 

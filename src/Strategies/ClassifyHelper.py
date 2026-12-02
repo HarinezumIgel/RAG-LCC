@@ -149,7 +149,7 @@ class ClassifyHelper:
             show_progress_bar=False,
             device=self.device_type,
         )
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "D",
                 "doubleKeyBert",

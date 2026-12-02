@@ -10,7 +10,7 @@ Covers:
 
 import os
 import sys
-import types
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -73,6 +73,8 @@ class StubSession:
     def __init__(self, query: str = "", underspecified: bool = False) -> None:
         self.query = query
         self.rewrite_was_underspecified = underspecified
+        self.rewrite_underspecified_reason = ""
+        self.rewrite_failure_kind = ""
         self.clarification_response: str = ""
 
 
@@ -201,6 +203,20 @@ class TestSpacySignal:
         assert phrase != ""
 
     @pytest.mark.parametrize(
+        "query,blocked",
+        [
+            ("What is information about hedgehogs?", False),
+            ("what are the specifications of the car?", False),
+            ("what are the features of it?", True),
+            ("what information about their size?", True),
+        ],
+    )
+    def test_descriptor_subject_or_unresolved_reference(self, query, blocked):
+        gate = _make_gate()
+        session = StubSession(query=query)
+        assert gate.check_pronouns_resolved(session) is blocked
+
+    @pytest.mark.parametrize(
         "query",
         [
             "does blazingfast have spines?",
@@ -226,6 +242,56 @@ class TestSpacySignal:
 
 
 class TestCheck:
+
+    @pytest.mark.parametrize("underspecified", [False, True])
+    def test_split_query_gate_controls_web_retrieval(self, monkeypatch, underspecified):
+        from Chat.Query.KeywordActionSplitter import KeywordActionSplit
+        from Globals.Session import Session
+        from Orchestrator.Orchestrator import Orchestrator
+        from Orchestrator.OrchestratorTypes import RetrievalPlan
+
+        query = "What is information about hedgehogs?"
+        split = KeywordActionSplit([query], None, query, [], [], query)
+        plan = RetrievalPlan(
+            "tell me about hedgehogs", query, [], "ALL", query, query, split
+        )
+        session = Session()
+        session.query = query
+        session.web_search = True
+        session.rewrite_was_underspecified = underspecified
+        gate = _make_gate()
+        host = MagicMock()
+        host._check_gates.side_effect = (
+            lambda current, _query: gate.check_pronouns_resolved(current)
+        )
+        host.cfg.get_int.return_value = 5
+        host.cfg.get_float.return_value = 0.0
+        host.web_retriever.query.return_value = []
+        orchestrator = Orchestrator(host)
+        orchestrator.orchestratorMessages = MagicMock()
+        monkeypatch.setenv("WEB_SEARCH_MODE", "1")
+
+        blocked = orchestrator._is_retrieval_gated(session, plan)
+        assert blocked is underspecified
+        if not blocked:
+            assert orchestrator._resolve_stage_execution_gates(
+                session, retrieve_mode=plan.retrieve_mode
+            ).web_stage_enabled
+            orchestrator.run_web_retriever(
+                session,
+                retrieve_mode=plan.retrieve_mode,
+                user_query_original=plan.user_query_original,
+            )
+            host.web_retriever.query.assert_called_once_with(
+                query,
+                k=5,
+                fetch_page_content=False,
+                original_query=plan.user_query_original,
+                collection=session.collection_name or "",
+            )
+        else:
+            host.web_retriever.query.assert_not_called()
+            assert session.clarification_response
 
     def test_clean_query_passes_gate(self):
         gate = _make_gate()
@@ -267,3 +333,126 @@ class TestCheck:
         gate = _make_gate()
         session = StubSession(query="does blazingfast have spines?")
         assert gate.check_pronouns_resolved(session) is False
+
+    @pytest.mark.parametrize(
+        "query,underspecified,reason",
+        [
+            (
+                "what are the specifications",
+                False,
+                'no subject was identified for "specifications"',
+            ),
+            ("can it fly?", False, 'the reference "it" could not be resolved'),
+            (
+                "can fly",
+                True,
+                "the query rewrite could not be resolved reliably from context",
+            ),
+        ],
+    )
+    def test_failure_reason_in_cli_and_user_message(
+        self, query, underspecified, reason
+    ):
+        gate = _make_gate()
+        gate.pretty.write = MagicMock()
+        session = StubSession(query=query, underspecified=underspecified)
+
+        assert gate.check_pronouns_resolved(session)
+        assert "new:" in session.clarification_response
+        assert (
+            f"an entirely new topic.  \n(Reason: {reason})"
+            in session.clarification_response
+        )
+        logged = gate.pretty.write.call_args.args[2]
+        assert gate.pretty.write.call_args.args[0] == "W"
+        assert "query is underspecified" in logged
+        assert f"(Reason: {reason})" in logged
+
+    def test_reason_reaches_cli_answer_and_service_response(self):
+        from Chat.Chatter import Chatter
+
+        gate = _make_gate()
+        session = StubSession(query="can it fly?")
+        assert gate.check_pronouns_resolved(session)
+        chatter = object.__new__(Chatter)
+        chatter.cfg = MagicMock()
+        chatter.cfg.get.return_value = 120
+        chatter.print_llm_answer = MagicMock()
+        chunks = []
+
+        handled, response = chatter._handle_no_results(
+            session, session.query, "", chunks.append, None
+        )
+
+        assert handled
+        assert response is not None
+        assert '(Reason: the reference "it" could not be resolved)' in response
+        assert "new topic.  \n(Reason:" in response
+        assert "".join(chunks) == response
+        assert chatter.print_llm_answer.call_args.args[0] == response
+        assert session.clarification_response is None
+
+    def test_clarification_reason_starts_a_new_rendered_line(self):
+        from io import StringIO
+
+        from rich.console import Console
+        from Gui.RichAnswerRenderer import RichAnswerRenderer
+
+        gate = _make_gate()
+        session = StubSession(query="can it fly?")
+        assert gate.check_pronouns_resolved(session)
+        output = StringIO()
+        renderer = RichAnswerRenderer(Console(file=output, width=160))
+
+        renderer.render(session.clarification_response, 160)
+
+        lines = output.getvalue().splitlines()
+        reason_index = next(i for i, line in enumerate(lines) if "(Reason:" in line)
+        reason_line = lines[reason_index]
+        assert reason_line.lstrip().startswith("(Reason:")
+        assert lines[reason_index - 1].rstrip().endswith("new topic.")
+
+    def test_invalid_rewrite_is_not_reported_as_missing_referent(self):
+        gate = _make_gate()
+        session = StubSession(query="do they have spines", underspecified=True)
+        session.rewrite_failure_kind = "failed_rewrite"
+        session.rewrite_underspecified_reason = (
+            "the reference-resolution result was invalid: "
+            "reference candidate is not present in the supplied context"
+        )
+
+        assert gate.check_pronouns_resolved(session)
+        assert (
+            "The query rewrite could not be validated" in session.clarification_response
+        )
+        assert session.rewrite_underspecified_reason in session.clarification_response
+        assert (
+            'the reference "they" could not be resolved'
+            not in session.clarification_response
+        )
+        assert "no referent" not in session.clarification_response
+
+    def test_specific_rewrite_failure_reason_is_preserved(self):
+        gate = _make_gate()
+        gate.pretty.write = MagicMock()
+        session = StubSession(query="can fly", underspecified=True)
+        session.rewrite_underspecified_reason = (
+            "the rewrite introduced computers without support in the conversation"
+        )
+        assert gate.check_pronouns_resolved(session)
+        reason = session.rewrite_underspecified_reason
+        assert f"(Reason: {reason})" in session.clarification_response
+        assert f"(Reason: {reason})" in gate.pretty.write.call_args.args[2]
+
+    def test_ungrounded_rewrite_does_not_claim_pronoun_is_unresolved(self):
+        gate = _make_gate()
+        session = StubSession(query="do they have spines", underspecified=True)
+        session.rewrite_failure_kind = "ungrounded_rewrite"
+        session.rewrite_underspecified_reason = (
+            "the rewrite introduced unsupported words: other; "
+            'proposed rewrite: "do beetles, caterpillars and other animals have spines"'
+        )
+
+        assert gate.check_pronouns_resolved(session)
+        assert session.rewrite_underspecified_reason in session.clarification_response
+        assert "could not be resolved" not in session.clarification_response

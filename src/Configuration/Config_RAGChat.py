@@ -57,6 +57,9 @@ _CLASSIFICATION_KEYS = []
 
 _DEFAULT_CHAT_NAME = "MyFirstChat"  # Fallback user identifier
 
+# The service overrides this to include filter results in API responses.
+SHOW_CLI_LIKE_ALGO_RESULTS = False
+
 # Loopback-only CLI HTML links; gate: SERVE_RAGCHAT_GROUNDED_DOCS in
 # Config_Internet_Env.py. Uses the same bounded token cache as RAGChatService.
 # HTML stays in memory (no temp files) and is cleared at expiry/shutdown.

@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import replace
 from typing import Any, Tuple
 
-from Chat.KeywordActionSplitter import KeywordActionSplitter
+from Chat.Query.KeywordActionSplitter import KeywordActionSplitter
+from Chat.Query.PendingClarification import (ClarificationReply,
+                                             PendingClarificationStore)
+from Chat.Query.QueryRewriteMode import (can_use_rewrite_history,
+                                         clear_rewrite_failure,
+                                         resolve_rewrite_mode, rewrite_enabled)
 from Globals.Session import Session
-from Gui.Colors import CYAN, ORANGE
+from Gui.Colors import BROWN, CYAN, ORANGE
 from Helpers.DebugHelper import DebugHelper
 from Orchestrator.IndexedRetrievalExecutor import IndexedRetrievalExecutor
 from Orchestrator.IndexedRetrievalPlanner import IndexedRetrievalPlanner
@@ -142,7 +148,14 @@ class Orchestrator(
     ) -> OriginalQueryLeg:
         """Decide whether to run a native-language vector retrieval leg."""
         original_query = str(
-            getattr(mySession, "user_query_original", None)
+            (
+                getattr(mySession, "resolved_subject_query", None)
+                if getattr(mySession, "keyword_action_split", None) is not None
+                else (
+                    getattr(mySession, "referent_expanded_query", None)
+                    or getattr(mySession, "user_query_original", None)
+                )
+            )
             or getattr(mySession, "query", None)
             or ""
         ).strip()
@@ -217,6 +230,100 @@ class Orchestrator(
 
     def _resolve_plan(self, mySession: Session) -> RetrievalPlan:
         user_query_original = self._prepare_session(mySession)
+        cfg = getattr(self._rag_chat_impl, "cfg", None)
+        mode = resolve_rewrite_mode(cfg, mySession)
+        mySession.active_query_rewrite_mode = mode
+        if DebugHelper.check_session(mySession, 2900):
+            decision = (
+                "run deterministic referent resolution before splitting"
+                if mode in ("salient", "salient_fallback")
+                else (
+                    "skip deterministic resolution; use latest-answer rewriting when eligible"
+                    if mode == "last_answer"
+                    else "skip query rewriting and deterministic resolution"
+                )
+            )
+            self.orchestratorMessages.write(
+                "D", "QueryRewrite", f"Rewrite mode={mode}: {decision}.", color=BROWN
+            )
+        # The active mode is set above, so the configured default never decides here.
+        salient_history = mode in (
+            "salient",
+            "salient_fallback",
+        ) and can_use_rewrite_history(mySession, default_enabled=True)
+        if not mySession.force_skip_rewrite and not salient_history:
+            PendingClarificationStore(self._rag_chat_impl.chatContext).discard(
+                mySession
+            )
+        if mode in ("salient", "salient_fallback"):
+            reference_query = user_query_original
+            prefix = ""
+            service_input = getattr(mySession, "user_query_input", None)
+            if getattr(mySession, "is_service", False) and service_input:
+                command, argument = self._rag_chat_impl.parse_chat_command(
+                    service_input
+                )
+                reference_query = argument if command == "new" else service_input
+                if not user_query_original.endswith(reference_query):
+                    raise ValueError(
+                        "Service user query does not match the retrieval input"
+                    )
+                prefix = user_query_original[
+                    : len(user_query_original) - len(reference_query)
+                ]
+            self._rag_chat_impl._detect_raw_query_language(  # pyright: ignore[reportPrivateUsage]
+                mySession, reference_query
+            )
+            continuation: ClarificationReply | None = None
+            if salient_history:
+                continuation = PendingClarificationStore(
+                    self._rag_chat_impl.chatContext
+                ).consume(mySession, reference_query)
+                if continuation is not None:
+                    reference_query = continuation.resumed_query
+                    if DebugHelper.check_session(mySession, 2900):
+                        self.orchestratorMessages.write(
+                            "D",
+                            "QueryRewrite",
+                            f"Clarification selected {continuation.selected_referent!r}; "
+                            f"resuming query {reference_query!r}.",
+                            color=BROWN,
+                        )
+            expanded = self._rag_chat_impl._resolve_referents(  # pyright: ignore[reportPrivateUsage]
+                mySession, reference_query
+            )
+            if continuation is not None and mySession.referent_resolution is not None:
+                mySession.referent_resolution["clarification_reply"] = {
+                    "reply": user_query_original,
+                    "selected_referent": continuation.selected_referent,
+                    "original_reference": continuation.original_reference,
+                    "original_query": continuation.original_query,
+                    "resumed_query": continuation.resumed_query,
+                }
+                self._rag_chat_impl.confidence_logger.log_step(
+                    mySession,
+                    step_name="clarification reply",
+                    status="accepted",
+                    confidence_level="N/A",
+                    detail=(
+                        f"selected={continuation.selected_referent!r}; "
+                        f"resumed={continuation.resumed_query!r}"
+                    ),
+                    source="referent_resolution",
+                )
+            mySession.query = prefix + expanded
+            mySession.referent_expanded_query = mySession.query
+            if mySession.rewrite_was_underspecified and getattr(
+                mySession, "enable_keyword_action_splitter", False
+            ):
+                mySession.keyword_action_status = "unsupported_no_retrieval"
+                mySession.clarification_response = (
+                    "Please clarify the reference in your question. "
+                    f"(Reason: {mySession.rewrite_underspecified_reason}.)"
+                )
+                return RetrievalPlan(user_query_original, "", [], "ALL", "", "", None)
+        if getattr(mySession, "enable_keyword_action_splitter", False):
+            return self._resolve_split_plan(mySession, user_query_original)
         final_query, alternate_queries = self._normalize_query(
             mySession,
             user_query_original,
@@ -237,6 +344,197 @@ class Orchestrator(
             retrieve_mode=retrieve_mode,
             bm25_query=bm25_query,
             orig_translated_query_en=orig_translated_query_en,
+            keyword_action_split=getattr(mySession, "keyword_action_split", None),
+        )
+
+    def _resolve_split_plan(
+        self, mySession: Session, user_query_original: str
+    ) -> RetrievalPlan:
+        """Split once, then normalize each information need without its action."""
+        self._rag_chat_impl._detect_raw_query_language(  # pyright: ignore[reportPrivateUsage]
+            mySession, user_query_original
+        )
+        input_nlp = self._rag_chat_impl.promptRewrite._nlp_for_session(  # pyright: ignore[reportPrivateUsage]
+            mySession, language=mySession.user_language
+        )
+        splitter = KeywordActionSplitter(
+            cfg=self._rag_chat_impl.cfg,
+            pretty=self._rag_chat_impl.pretty,
+            helpers=self._rag_chat_impl.helperInstance,
+        )
+        split = splitter.split(
+            mySession,
+            request=(
+                mySession.referent_expanded_query
+                if getattr(mySession, "referent_resolution", None) is not None
+                else user_query_original
+            ),
+            nlp=input_nlp,
+        )
+        resolution = getattr(mySession, "referent_resolution", None)
+        if split is not None and resolution is not None:
+            retrieval_text = " ".join(split.retrieval_queries).casefold()
+            selected = [
+                decision["selected_referent"]
+                for decision in resolution["decisions"]
+                if decision["selected_referent"]
+            ]
+            fallback = resolution.get("fallback", {})
+            added_terms = (
+                fallback.get("added_terms", [])
+                if fallback.get("status") == "accepted"
+                else []
+            )
+            split_terms = {
+                token.lemma_.casefold() for token in input_nlp(retrieval_text)
+            }
+            if any(name.casefold() not in retrieval_text for name in selected) or any(
+                term not in split_terms for term in added_terms
+            ):
+                mySession.keyword_action_status = "failed"
+                mySession.clarification_response = (
+                    "The request could not be decomposed without losing a resolved "
+                    "reference. Please rephrase the question."
+                )
+                return RetrievalPlan(user_query_original, "", [], "ALL", "", "", split)
+        inherited_subject = False
+        action_only = (
+            split is not None
+            and not split.retrieval_queries
+            and not split.subject_query.strip()
+            and bool(split.action_part)
+        )
+
+        def rewrite_default() -> bool:
+            return self._rag_chat_impl.promptRewrite.enabled
+
+        if (
+            action_only
+            and split is not None
+            and getattr(mySession, "use_chat_context", False)
+            and not mySession.force_skip_rewrite
+            and getattr(mySession, "active_query_rewrite_mode", None) != "off"
+            and mySession.enable_query_rewrite is not False
+            and mySession.enable_pronoun_substitution is not False
+        ):
+            previous = (
+                self._rag_chat_impl.chatContext.fetch_previous_subject(mySession)
+                if rewrite_enabled(mySession, default_enabled=rewrite_default)
+                else None
+            )
+            if previous is not None:
+                split = replace(
+                    split, subject_query=previous, retrieval_queries=[previous]
+                )
+                inherited_subject = True
+            if DebugHelper.check_session(mySession, 2900):
+                message = (
+                    f"Action-only request: inherited the previous subject {previous!r} "
+                    "as the retrieval query."
+                    if previous is not None
+                    else "Action-only request: no eligible previous subject was found; "
+                    "the request cannot proceed without clarification."
+                )
+                self.orchestratorMessages.write(
+                    "D", "QueryRewrite", message, color=BROWN
+                )
+        mySession.keyword_action_split = split
+        if split is None or not split.retrieval_queries:
+            mySession.keyword_action_status = (
+                "failed" if split is None else "unsupported_no_retrieval"
+            )
+            reason = (
+                "the request could not be decomposed into validated retrieval questions"
+            )
+            if split is not None:
+                reason = "the decomposition contains no evidence-retrieval question"
+                if not split.subject_query.strip() and split.action_part:
+                    reason = "this action-only request has no eligible previous subject"
+                    if getattr(mySession, "force_skip_rewrite", False):
+                        reason = "new: starts a new topic, so no previous subject can be used"
+                    elif not getattr(mySession, "use_chat_context", False):
+                        reason = "conversation history is disabled, so the previous subject cannot be used"
+                    elif not rewrite_enabled(
+                        mySession, default_enabled=rewrite_default
+                    ):
+                        reason = "query rewriting is disabled, so the previous subject cannot be inherited"
+                    elif mySession.enable_pronoun_substitution is False:
+                        reason = "reference resolution is disabled, so the previous subject cannot be inherited"
+            if action_only and DebugHelper.check_session(mySession, 2900):
+                self.orchestratorMessages.write(
+                    "D", "QueryRewrite", f"Subject decision: {reason}.", color=BROWN
+                )
+            mySession.clarification_response = (
+                "Please name the subject you would like information about."
+                " If you intended a new topic, prefix your query with new:."
+                f" (Reason: {reason}.)"
+            )
+            self.orchestratorMessages.write(
+                "W", "KeywordActionSplitter", mySession.clarification_response
+            )
+            return RetrievalPlan(user_query_original, "", [], "ALL", "", "", split)
+
+        mySession.split_request_needs_context = split.requires_previous_context
+        if (
+            not mySession.split_request_needs_context
+            and not inherited_subject
+            and DebugHelper.check_session(mySession, 3000)
+        ):
+            self.orchestratorMessages.write(
+                "D",
+                "QueryRewrite",
+                "Self-contained request; skipping conversation history for all "
+                "decomposed retrieval questions.",
+                color=BROWN,
+            )
+
+        resolved_queries: list[str] = []
+        underspecified = False
+        underspecified_reasons: list[str] = []
+        failure_kind = ""
+        for query in split.retrieval_queries:
+            mySession.query = query
+            mySession.subject_reuse_eligible = inherited_subject
+            clear_rewrite_failure(mySession)
+            final_query, _ = self._normalize_query(mySession, user_query_original)
+            resolved_queries.append(final_query)
+            underspecified = underspecified or bool(
+                mySession.rewrite_was_underspecified
+            )
+            if mySession.rewrite_was_underspecified:
+                failure_kind = failure_kind or getattr(
+                    mySession, "rewrite_failure_kind", ""
+                )
+                reason = getattr(mySession, "rewrite_underspecified_reason", "")
+                if reason:
+                    underspecified_reasons.append(f"{query!r}: {reason}")
+        final_query = "\n".join(resolved_queries)
+        resolved_split = replace(
+            split, subject_query=final_query, retrieval_queries=resolved_queries
+        )
+        mySession.keyword_action_split = resolved_split
+        mySession.keyword_action_status = "split"
+        mySession.rewrite_was_underspecified = underspecified
+        mySession.rewrite_underspecified_reason = "; ".join(underspecified_reasons)
+        mySession.rewrite_failure_kind = failure_kind
+        mySession.query = mySession.resolved_subject_query = final_query
+        # Safety-net and web legs must not reintroduce unresolved references.
+        mySession.orig_translated_query_en = mySession.seed_retrieval_query = (
+            final_query
+        )
+        mySession.t1_query = mySession.t2_query = final_query
+        mySession.final_retrieval_query = mySession.post_rewrite_query_en = final_query
+        mySession.rewritten_query = final_query
+        if final_query != user_query_original:
+            mySession.effective_query = final_query
+        return RetrievalPlan(
+            user_query_original,
+            final_query,
+            [],
+            (mySession.retrieve_mode or "VECTOR").upper(),
+            final_query,
+            final_query,
+            resolved_split,
         )
 
     def run_web_retriever(
@@ -316,7 +614,7 @@ class Orchestrator(
             "chat",
             f"stop  web block n={len(web_docs)} elapsed={time.perf_counter() - _t_web:.3f}s",
         )
-        if DebugHelper.check_session(mySession, 10):
+        if DebugHelper.check_session(mySession, 1000):
             self._rag_chat_impl._print_web_debug(
                 web_docs
             )  # pyright: ignore[reportPrivateUsage]
@@ -334,7 +632,7 @@ class Orchestrator(
         )
         if not web_docs or (pre_bm25 <= 0.0 and pre_cosine <= 0.0):
             return web_docs
-        if DebugHelper.check_session(mySession, 30):
+        if DebugHelper.check_session(mySession, 3000):
             self.orchestratorMessages.write(
                 "D",
                 "WebPreFilter",
@@ -380,7 +678,7 @@ class Orchestrator(
         threshold: float,
     ) -> list[Any]:
         """Emit debug output for one pre-filter pass and return its kept docs."""
-        if DebugHelper.check_session(mySession, 30):
+        if DebugHelper.check_session(mySession, 3000):
             display_label = "BM25" if label == "BM25" else label.lower()
             self.orchestratorMessages.write(
                 "D",
@@ -606,38 +904,19 @@ class Orchestrator(
         """Prepare query inputs and resolve post-gate pipeline inputs."""
         flow_profile = self._prepare_session_flow_profile(mySession, flow_profile)
         plan = self._normalize_user_query(mySession)
+        if getattr(mySession, "keyword_action_status", "") in {
+            "failed",
+            "unsupported_no_retrieval",
+        }:
+            return PreGatePipelineResult(should_abort=True, post_gate_inputs=None)
         if self._is_retrieval_gated(mySession, plan):
             return PreGatePipelineResult(
                 should_abort=True,
                 post_gate_inputs=None,
             )
-        if getattr(mySession, "enable_keyword_action_splitter", False):
-            splitter = KeywordActionSplitter(
-                cfg=self._rag_chat_impl.cfg,
-                pretty=self._rag_chat_impl.pretty,
-                helpers=self._rag_chat_impl.helperInstance,
-            )
-            plan.keyword_action_split = splitter.split(mySession)
-            mySession.keyword_action_split = plan.keyword_action_split
-            mySession.keyword_action_status = (
-                "split" if plan.keyword_action_split is not None else "fallback"
-            )
-            if plan.keyword_action_split is None:
-                plan.alternate_queries = self._rag_chat_impl._generate_alternate_queries(  # pyright: ignore[reportPrivateUsage]
-                    plan.final_query, mySession
-                )
-            elif not plan.keyword_action_split.retrieval_queries:
-                mySession.keyword_action_status = "unsupported_no_retrieval"
-                mySession.clarification_response = (
-                    "This evidence-only pipeline requires a document or information topic "
-                    "to retrieve. Standalone actions without retrieval are not supported. "
-                    "For a complete indexed document summary, use summarize: followed by a filename."
-                )
-                self.orchestratorMessages.write(
-                    "W", "KeywordActionSplitter", mySession.clarification_response
-                )
-                return PreGatePipelineResult(should_abort=True, post_gate_inputs=None)
-        elif DebugHelper.check_session(mySession, 30):
+        if not getattr(
+            mySession, "enable_keyword_action_splitter", False
+        ) and DebugHelper.check_session(mySession, 3000):
             self.orchestratorMessages.write(
                 "D",
                 "KeywordActionSplitter",
@@ -678,6 +957,7 @@ class Orchestrator(
             enable_original_language_vector_leg=flow_profile.enable_original_language_vector_leg,
         )
         self.orchestratorMessages.emit_original_query_leg_status(
+            mySession=mySession,
             original_query_leg=original_query_leg,
         )
 
@@ -742,13 +1022,42 @@ class Orchestrator(
             mySession, stage_name="normalize user query"
         )
         plan = self._resolve_plan(mySession)
+        if DebugHelper.check_session(mySession, 2900):
+            split = plan.keyword_action_split
+            lines = [
+                f"Rewrite mode: {getattr(mySession, 'active_query_rewrite_mode', None)}",
+                "Final rewritten retrieval query (before retrieval gates):",
+            ]
+            queries = (
+                split.retrieval_queries
+                if plan.final_query and split is not None
+                else [plan.final_query] if plan.final_query else []
+            )
+            lines.extend(
+                f"  {index}: {query!r}" for index, query in enumerate(queries, 1)
+            )
+            if not queries:
+                lines.append("  (unavailable)")
+            failed = getattr(mySession, "keyword_action_status", "") in {
+                "failed",
+                "unsupported_no_retrieval",
+            }
+            if failed:
+                action = (
+                    f"{split.action_part!r} (not finalized)"
+                    if split is not None and split.action_part
+                    else "(unavailable)"
+                )
+            elif split is None:
+                action = "(not separately extracted)"
+            else:
+                action = repr(split.action_part) if split.action_part else "(none)"
+            lines.append(f"Final action: {action}")
+            self.orchestratorMessages.write(
+                "D", "QueryRewrite", "\n".join(lines), color=BROWN
+            )
         self.orchestratorMessages.emit_query_language_rewrite_status(
             mySession, plan=plan
-        )
-        self.orchestratorMessages.trace(
-            mySession,
-            "normalized query "
-            f"final={plan.final_query!r} alternate_count={len(plan.alternate_queries)}",
         )
         return plan
 
@@ -757,7 +1066,21 @@ class Orchestrator(
         self.orchestratorMessages.trace_stage(
             mySession, stage_name="apply retrieval gates"
         )
-        if not self._check_gates(mySession, plan.final_query):
+        queries = (
+            plan.keyword_action_split.retrieval_queries
+            if plan.keyword_action_split is not None
+            else [plan.final_query]
+        )
+        blocked = False
+        try:
+            for query in queries:
+                mySession.query = query
+                if self._check_gates(mySession, query):
+                    blocked = True
+                    break
+        finally:
+            mySession.query = plan.final_query
+        if not blocked:
             return False
         self.orchestratorMessages.trace(
             mySession, "gated: retrieval aborted by policy or retrieval gate"
@@ -865,25 +1188,11 @@ class Orchestrator(
             severity="I",
             message=f"Chosen orchestration flow: {flow_profile.name}",
             color=ORANGE,
+            mySession=mySession,
         )
+        self.orchestratorMessages.write_flow_explanation(flow_profile)
         self.orchestratorMessages.emit_session_overrides(mySession)
         self.orchestratorMessages.trace(mySession, "start retrieval turn")
-
-        if not self._rag_chat_impl._set_vector_store(
-            mySession
-        ):  # pyright: ignore[reportPrivateUsage]
-            self.orchestratorMessages.trace(
-                mySession, "vector store setup failed; aborting retrieval"
-            )
-            self.orchestratorMessages.log_step(
-                mySession,
-                step_name="set vector store",
-                status="skipped",
-                confidence_level="N/A",
-                detail="vector store setup failed",
-                source="orchestrator",
-            )
-            return "", 0
 
         self._rag_chat_impl.perf_logger.log(
             "RAGChatImpl._retrieve", "chat", "start retrieve"
@@ -907,6 +1216,22 @@ class Orchestrator(
                 status="skipped",
                 confidence_level="N/A",
                 detail="no post-gate inputs produced",
+                source="orchestrator",
+            )
+            return "", 0
+
+        if not self._rag_chat_impl._set_vector_store(
+            mySession
+        ):  # pyright: ignore[reportPrivateUsage]
+            self.orchestratorMessages.trace(
+                mySession, "vector store setup failed; aborting retrieval"
+            )
+            self.orchestratorMessages.log_step(
+                mySession,
+                step_name="set vector store",
+                status="skipped",
+                confidence_level="N/A",
+                detail="vector store setup failed",
                 source="orchestrator",
             )
             return "", 0

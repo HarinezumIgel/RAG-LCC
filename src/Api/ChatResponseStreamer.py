@@ -11,11 +11,12 @@ from Api.MarkedDocsService import (register_grounded_answer,
                                    register_marked_documents)
 from Api.MarkedDocsStore import get_default as get_marked_docs_store
 from Chat.Chatter import Chatter
-from Commons.Exceptions import OllamaNotRunning, VllmNotRunning
+from Chat.ConfidenceEvaluator import AnswerConfidenceResult
+from Commons.Exceptions import (LLMComplianceCheckError, OllamaNotRunning,
+                                VllmNotRunning)
 from Globals.Session import Session
 from Gui.Colors import CYAN, YELLOW
 from Gui.PrettyWriter import PrettyWriter
-from Helpers.Accumulator import Accumulator
 from Helpers.SourcePathLinkifier import SourcePathLinkifier
 
 
@@ -127,21 +128,25 @@ class ChatResponseStreamer:
                         session, "indexed_query_error", None
                     ):
                         compliance_failed = True
-                except (OllamaNotRunning, VllmNotRunning) as exc:
+                except (
+                    OllamaNotRunning,
+                    VllmNotRunning,
+                    LLMComplianceCheckError,
+                ) as exc:
                     PrettyWriter().write(
                         "E",
                         "RAGChatService compliance error:",
                         f"{req_id}: {exc}",
                         color=YELLOW,
                     )
-                    compliance_error = "backend unavailable"
+                    compliance_error = "compliance check could not be completed"
                 finally:
                     try:
                         loop.call_soon_threadsafe(queue.put_nowait, None)  # sentinel
                     except RuntimeError:
                         pass  # event loop closed during shutdown
 
-            asyncio.ensure_future(run_in_thread())
+            worker_task = asyncio.ensure_future(run_in_thread())
 
             while True:
                 token = await queue.get()
@@ -159,9 +164,14 @@ class ChatResponseStreamer:
                 )
                 yield f"data: {chunk}\n\n"
 
+            # Propagate unexpected worker failures instead of emitting a success.
+            await worker_task
+            prompt_check_md = (
+                getattr(session, "final_prompt_check_md", "") + prompt_check_md
+            )
             if compliance_error:
                 compliance_content = _json_str(
-                    f"[Compliance service unavailable. Reference: {req_id}]"
+                    f"[Compliance check could not be completed. Reference: {req_id}]"
                 )
                 error_chunk = (
                     f'{{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
@@ -177,7 +187,11 @@ class ChatResponseStreamer:
             elif compliance_failed:
                 algo_suffix = ""
                 if show_algo_results:
-                    answer_check_md = Accumulator().format_results_as_md("Answer Check")
+                    answer_check_md = (
+                        ""
+                        if getattr(session, "final_query_compliance_blocked", False)
+                        else getattr(session, "final_answer_check_md", "")
+                    )
                     algo_suffix = "\n\n---\n### Filter chain algo results\n\n"
                     if prompt_check_md:
                         algo_suffix += prompt_check_md + "\n\n"
@@ -190,18 +204,6 @@ class ChatResponseStreamer:
                 )
                 yield f"data: {error_chunk}\n\n"
             else:
-                if show_algo_results:
-                    answer_check_md = Accumulator().format_results_as_md("Answer Check")
-                    algo_block = "\n\n---\n### Filter chain algo results\n\n"
-                    if prompt_check_md:
-                        algo_block += prompt_check_md + "\n\n"
-                    algo_block += answer_check_md
-                    algo_chunk = (
-                        f'{{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
-                        f'"model":"{model}","choices":[{{"index":0,"delta":{{"content":{_json_str(algo_block)}}},'
-                        f'"finish_reason":null}}]}}'
-                    )
-                    yield f"data: {algo_chunk}\n\n"
                 marked_block = register_marked_documents(
                     session, get_marked_docs_store(), marked_docs_base_url
                 )
@@ -212,17 +214,6 @@ class ChatResponseStreamer:
                     get_marked_docs_store(),
                     marked_docs_base_url,
                 )
-                if marked_block:
-                    marked_chunk = (
-                        f'{{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
-                        f'"model":"{model}","choices":[{{"index":0,"delta":{{"content":{_json_str(marked_block)}}},'
-                        f'"finish_reason":null}}]}}'
-                    )
-                    yield f"data: {marked_chunk}\n\n"
-                    if emit_cli_blocks:
-                        chatter.print_llm_answer(
-                            marked_block, chatter.terminal_line_size
-                        )
                 if grounded_answer_block:
                     grounded_answer_chunk = (
                         f'{{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
@@ -233,6 +224,17 @@ class ChatResponseStreamer:
                     if emit_cli_blocks:
                         chatter.print_llm_answer(
                             grounded_answer_block, chatter.terminal_line_size
+                        )
+                if marked_block:
+                    marked_chunk = (
+                        f'{{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
+                        f'"model":"{model}","choices":[{{"index":0,"delta":{{"content":{_json_str(marked_block)}}},'
+                        f'"finish_reason":null}}]}}'
+                    )
+                    yield f"data: {marked_chunk}\n\n"
+                    if emit_cli_blocks:
+                        chatter.print_llm_answer(
+                            marked_block, chatter.terminal_line_size
                         )
                 metadata_helper = getattr(chatter, "helpers", None)
                 metadata_block = (
@@ -253,6 +255,34 @@ class ChatResponseStreamer:
                         chatter.print_llm_answer(
                             metadata_block, chatter.terminal_line_size
                         )
+                if show_algo_results:
+                    answer_check_md = getattr(session, "final_answer_check_md", "")
+                    algo_block = "\n\n---\n### Filter chain algo results\n\n"
+                    if prompt_check_md:
+                        algo_block += prompt_check_md + "\n\n"
+                    algo_block += answer_check_md
+                    yield (
+                        f'data: {{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
+                        f'"model":"{model}","choices":[{{"index":0,"delta":{{"content":{_json_str(algo_block)}}},'
+                        f'"finish_reason":null}}]}}\n\n'
+                    )
+                    if emit_cli_blocks:
+                        chatter.print_llm_answer(algo_block, chatter.terminal_line_size)
+                confidence = getattr(session, "answer_confidence_result", None)
+                if isinstance(confidence, AnswerConfidenceResult):
+                    confidence_block = Chatter._build_answer_confidence_notice(
+                        confidence, monospace=True
+                    )
+                    if confidence_block:
+                        yield (
+                            f'data: {{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
+                            f'"model":"{model}","choices":[{{"index":0,"delta":{{"content":{_json_str(confidence_block)}}},'
+                            f'"finish_reason":null}}]}}\n\n'
+                        )
+                        if emit_cli_blocks:
+                            chatter.print_llm_answer(
+                                confidence_block, chatter.terminal_line_size
+                            )
                 final_chunk = (
                     f'{{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
                     f'"model":"{model}","choices":[{{"index":0,"delta":{{}},'

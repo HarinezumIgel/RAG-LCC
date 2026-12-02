@@ -408,7 +408,7 @@ class RetrievalReranker(RagRetrievalContext):
         )
 
         # debug print
-        if DebugHelper.check_session(mySession, 10):
+        if DebugHelper.check_session(mySession, 1000):
             header = "{:>6}  {:>10}  {:>10}  {:>24}  {:<40}  {}"
             row = "{:>6}  {:>10.4f}  {:>10.4f}  {:>24}  {:<40}  {}"
 

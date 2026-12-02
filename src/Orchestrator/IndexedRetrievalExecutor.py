@@ -375,7 +375,7 @@ class IndexedRetrievalExecutor(OrchestrationStageContext):
             graph_regex_specs,
         )
         combined_trace = bool(stage_iterations and retriever_labels)
-        self.orchestratorMessages.flush_indexed_stage_query_status()
+        self.orchestratorMessages.flush_indexed_stage_query_status(mySession)
         if combined_trace:
             self.orchestratorMessages.trace_indexed_stage_dispatch(
                 mySession,

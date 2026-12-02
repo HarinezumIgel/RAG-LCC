@@ -58,6 +58,20 @@ For example, if the text states that entity A has property P,
 do not assume that entity B also has property P unless its own chunk explicitly says so.
 Only output the failure message if the context provides NO relevant entities or information.
 
+TABLE ROW/CELL LOOKUPS:
+When a query asks for values belonging to one specific record, item, or entity in a table,
+use the table headers to identify the meaning of each column and select the row matching the query.
+Allow an unambiguous equivalent label (for example, "5" and "five") only when the table makes
+their equivalence clear.
+Return only the requested value or values from that matching row. Do NOT combine values from
+other rows, even when the table shows a sequence, cumulative progression, or related records.
+If the query asks for a list of values in the matching row, include all and only those values,
+preserving their order. Aggregate across rows only when the query explicitly asks for an aggregate.
+If the query requests all rows matching a category or condition, evaluate each row separately and
+include every matching row rather than treating the query as a single-row lookup.
+If no unique matching row can be established from the table, say so instead of choosing a row
+or inferring a relationship.
+
 ATTRIBUTE-FILTERED LIST QUERIES (e.g. "what mammals are discussed", "which files mention reptiles",
 "list the open-source products"):
   EXHAUSTIVE applies ONLY to entities for which the requested attribute (mammal, reptile, open-source, …)
@@ -141,7 +155,35 @@ Perform the operation, not a description of how to perform it. For a requested l
 
 # ── Query Rewrite ──────────────────────────────────────────────────────────────
 
-_PROMPT_TOPIC_DETECT = """You are a conversational query analyser for a retrieval system.
+_PROMPT_SUBJECT_QUERY_RESOLUTION = """Resolve an incomplete information question using ONLY
+the previous validated subject below. This is a follow-up, not a new topic.
+Keep the previous subject and merge the current modifier, question or constraint.
+Preserve negation. Do not invent facts, entities or answers.
+
+Previous subject        : {rolling_topic_summary}
+Current fragment        : {current_user_utterance}
+Retrieval language      : {output_language}
+
+Example: previous subject "compliance filters", fragment "with examples"
+=> contextual_rewrite "compliance filters with examples".
+Example: previous subject "compliance filters", fragment "And on Linux?"
+=> contextual_rewrite "compliance filters on Linux".
+These examples are not input entities. Use only the supplied subject and fragment.
+
+Return ONLY this JSON object, without markdown:
+{{
+  "depends_on_previous_turn": true,
+  "confidence": <float 0.0-1.0>,
+  "reasoning": <one short sentence>,
+  "contextual_rewrite": <merged self-contained query in {output_language}, or null if unresolved>,
+  "standalone_rewrite": <current fragment in {output_language}>,
+  "salient_referents": <entity names from the previous subject>
+}}
+Use the whole previous subject, not a guessed subset. If the fragment cannot be
+merged safely, return contextual_rewrite null and preserve the original fragment.
+"""
+
+_PROMPT_TOPIC_DETECT = """You are a conversational query analyzer for a retrieval system.
 
 Your job is to decide whether the current user utterance depends on the previous turn,
 and to produce retrieval-ready rewrites in either case.
@@ -161,7 +203,12 @@ Retrieval language      : {output_language}
   "reasoning": <string - one sentence, not chain-of-thought>,
   "contextual_rewrite": <string | null>,
   "standalone_rewrite": <string>,
-  "salient_referents": <list of strings>
+  "salient_referents": <list of strings>,
+  "reference_resolution": {{
+    "status": <"none" | "resolved" | "missing" | "ambiguous">,
+    "reference": <exact reference text from the current utterance, or "">,
+    "candidates": <list of exact entity names from the supplied context>
+  }}
 }}
 
 ### Rules
@@ -171,7 +218,7 @@ RULE 1 - Detect dependency via semantics, not lexical overlap.
   Look for ellipsis, anaphora, or implicit reference:
     "those", "that", "it", "they", "which ones", "more", "expand",
     German: "diese", "jene", "sie", "es",
-    French: "ceux", "ca", "ils",
+    French: "ceux", "ça", "ils",
     Spanish: "esos", "ellos",
     Italian: "quelli", "essi"
   If the current utterance introduces a new semantic intent that does not rely
@@ -180,6 +227,26 @@ RULE 1 - Detect dependency via semantics, not lexical overlap.
 RULE 2 - Prefer false negatives over false positives.
   When in doubt, treat the utterance as standalone (depends = false).
   It is better to miss a follow-up than to inject stale context into a new topic.
+  Exception: do not disguise an unresolved reference as a standalone question.
+  Report reference_resolution.status = "missing" when no referent is available,
+  or "ambiguous" when multiple alternatives fit and the intended one is unclear.
+  For ambiguity, copy the exact reference and at least two distinct candidate
+  names from the supplied context. Never invent candidate names or pick one.
+  A plural reference to an explicitly identified group is resolved, not ambiguous
+  merely because the group has several members.
+  Use "none" with reference "" and candidates [] for a self-contained query.
+  Use "resolved" when the context identifies the intended referent or group.
+  A bare selection question such as "which eat plants" or "which are mammals?"
+  refers to the group in the previous answer. Inline that group's actual members;
+  do not broaden it to animals or subjects in general, or decide which members
+  satisfy the attribute. Retrieval must supply that evidence. An explicitly
+  identified group is not ambiguous merely because it contains several members.
+  The same applies to "they"/"them": "do they eat meat" after a list of cats,
+  hedgehogs, lions, apes, elephants and fish must name every one of those members,
+  not rewrite the subject to "animals". Do not decide which members eat meat;
+  that question is answered later from retrieved evidence.
+  On "missing" or "ambiguous", keep the original query as standalone_rewrite
+  and set contextual_rewrite to null.
 
 RULE 3 - contextual_rewrite.
   Populate ONLY when depends_on_previous_turn = true.
@@ -193,14 +260,17 @@ RULE 3 - contextual_rewrite.
 RULE 4 - standalone_rewrite.
   Always populate. Must be a clean, retrieval-ready query with no conversational
   artifacts ("those", "they", "more", "expand", etc.).
-  Do NOT invent entities not stated or clearly implied in the current utterance.
+  Exception: on reference_resolution.status "missing" or "ambiguous", keep the
+  original query unchanged, including its reference (see RULE 2).
+  Do NOT invent entities that are neither stated in the current utterance nor
+  resolved from the supplied context (see RULE 2 for group members).
   STRICT when depends_on_previous_turn = false AND salient_referents = []:
     - Do NOT resolve any pronoun ("it", "its", "they", "those", etc.) by guessing
       a referent. No prior context is available to ground the resolution.
     - Do NOT introduce any named entity, proper noun, or specific domain term
       not present verbatim in the current utterance.
     - Preserving ambiguity is correct. Inventing a plausible entity is wrong.
-    - allowed  : "What are RAM specifications?"
+    - allowed   : "What are RAM specifications?"
     - forbidden : "What are the RAM specifications of hedgehogs?"
 
 RULE 5 - salient_referents.
@@ -220,16 +290,16 @@ RULE 6b - Preserve entity surface forms.
 RULE 7 - Output only the JSON object. No explanation outside it.
 
 RULE 8 - Case variants are the same token.
-  Treat words that differ only in capitalisation as identical.
+  Treat words that differ only in capitalization as identical.
   "ram" and "RAM" are the same word; evaluate dependency and topic relevance
   based on the surrounding context and the rolling topic summary, not on case.
   Do NOT interpret a lowercase word as a different concept solely because it
   also happens to be the lowercase form of an acronym or proper noun in the
   previous topic context (or vice versa).
   Example: if the prior topic is hedgehogs and the current query is
-  "do they have ram", treat "ram" with the same semantic weight as "RAM"
-  (i.e. evaluate whether RAM/ram is plausibly part of the hedgehog topic,
-  not whether the lowercase spelling suggests a different animal-related word).
+  "do they have ram", read "ram" exactly as "RAM" and evaluate whether RAM is
+  plausibly part of the hedgehog topic. Do not reinterpret it as the animal
+  "ram" (a male sheep) because of its lowercase spelling and the animal topic.
 
 RULE 9 - Preserve binary question form; never introduce meta-descriptor nouns.
   When the current utterance is a binary (yes/no) question — including forms
@@ -261,3 +331,59 @@ RULE 10 - Never embed retrieval metadata in rewrites.
     "on page N", "pages N and M", "in file X", "section N", any filename with
     an extension (.pdf, .docx, .txt, …), any URL.
 """
+
+# Instruction blocks appended to the configured topic-detect prompt. They are
+# kept separate so custom PROMPT_TOPIC_DETECT templates still receive them.
+_PROMPT_TOPIC_DETECT_SPLIT_QUESTION = (
+    "\n\nThis input is only an information question. Answer actions and output "
+    "format instructions are stored separately and must not be added here.\n"
+    "Resolve references using the supplied "
+    "context. Substitute the actual named entities, preserving the "
+    "question, negation, and constraints. Do not add task framing such as "
+    "'the following', or assert an answer. Otherwise keep the wording unchanged.\n"
+)
+
+# {language} is the native retrieval language enforced by the retry.
+_PROMPT_TOPIC_DETECT_STRICT_LANGUAGE = (
+    "\n\nSTRICT ENFORCEMENT (retry mode):\n"
+    "- Output BOTH rewrites in {language} only.\n"
+    "- Do NOT translate the query into English or any other language.\n"
+    "- Keep named entities, product names, policy IDs, document titles, acronyms,\n"
+    "  and quoted strings unchanged.\n"
+)
+
+_PROMPT_TOPIC_DETECT_STRICT_ENGLISH = (
+    "\n\nSTRICT ENFORCEMENT (retry mode):\n"
+    "- Output BOTH rewrites in English only.\n"
+    "- Keep named entities, product names, policy IDs, document titles, acronyms,\n"
+    "  and quoted strings unchanged.\n"
+    "- Translate only the surrounding retrieval intent into English.\n"
+)
+
+_PROMPT_TOPIC_DETECT_REFERENCE_CHECK = (
+    "\n\nREFERENCE RESOLUTION CHECK BEFORE CHOOSING A REWRITE:\n"
+    "Always include reference_resolution with status, reference, candidates.\n"
+    "A singular reference must identify ONE intended subject. If two alternatives "
+    "fit equally well, report ambiguous; never select one or merge both.\n"
+    "Example: context 'encoder and reranker both support batching', question "
+    "'Does it support batching?' => status 'ambiguous', reference 'it', "
+    "candidates ['encoder', 'reranker']. The plural 'Do they support batching?' "
+    "can instead resolve to that whole group.\n"
+    "If no referent is available, report missing, not none. Copy the reference "
+    "verbatim from the question and candidate names verbatim from the supplied "
+    "context. Do not invent candidates. For missing/ambiguous, do not rewrite "
+    "away the reference or guess a subject.\n"
+    "Modifier-only fragments such as 'And on Linux?' depend on the previous "
+    "subject: merge the modifier with that subject, preserving its meaning.\n"
+)
+
+# {reference} is the JSON-quoted group reference found in the question.
+_PROMPT_TOPIC_DETECT_GROUP_REFERENCE = (
+    "\nThe group reference in this question is {reference}. "
+    "Copy this exact text into reference_resolution.reference. "
+    "Do not copy a reference from the summary or from an example. "
+    "For a resolved group, list its actual members as candidates; "
+    "use the individual entity names, not a generic class such as 'animals'. "
+    "Include every member of that group, without filtering by the requested "
+    "attribute. Both rewrites must name those individual members.\n"
+)

@@ -106,11 +106,8 @@ class ClassifyStrategy(SingletonMixin, ProcessingStrategy):
         self.temperature_chk: float = self.cfg.get_float(
             f"{compliance_config_slot}.LLM_PARAM.temperature"
         )
-        self.use_ollama_gpu: bool = self.helpers.get_active_endpoint_args().get(
-            "USE_GPU", True
-        )
-        self.use_ollama_gpu_chk: bool = self.cfg.get_bool(
-            f"{compliance_config_slot}.LLM_PARAM.use_ollama_gpu"
+        self.ollama_uses_gpu: bool = self.helpers.get_active_endpoint_args().get(
+            "OLLAMA_USES_GPU", True
         )
         self.top_k_chk: int = self.cfg.get_int(
             f"{compliance_config_slot}.LLM_PARAM.top_k"
@@ -222,7 +219,7 @@ class ClassifyStrategy(SingletonMixin, ProcessingStrategy):
                 ),
                 "num_ctx": self.tokenBudget.get_context_limit(self.llm_chk_model),
             }
-            if not self.use_ollama_gpu_chk:
+            if not self.ollama_uses_gpu:
                 compliance_options["num_gpu"] = 0
             self.aiHelpers.check_provided_prompt(
                 prompt=prompt,
@@ -388,7 +385,7 @@ class ClassifyStrategy(SingletonMixin, ProcessingStrategy):
             "num_predict": max_output_tokens_dyn,
             "num_ctx": self.tokenBudget.get_context_limit(self.llm_model),
         }
-        if not self.use_ollama_gpu:
+        if not self.ollama_uses_gpu:
             ollama_options["num_gpu"] = 0
 
         handler = self.llmCaller.make_on_chunk(ollama_options)
@@ -497,7 +494,7 @@ class ClassifyStrategy(SingletonMixin, ProcessingStrategy):
                 "E",
                 "Classification",
                 f"Response from {self.llm_model} was not a JSON object; "
-                "document marked NOT_OK. Enable DEBUG_LEVEL ge 80 to inspect the response.",
+                "document marked NOT_OK. Enable DEBUG_LEVEL ge 8000 to inspect the response.",
             )
             self._persist_not_ok_result()
             return
@@ -558,7 +555,7 @@ class ClassifyStrategy(SingletonMixin, ProcessingStrategy):
         return f"{space}{value}"
 
     def info(self):
-        if DebugHelper.check(self.cfg, 10):
+        if DebugHelper.check(self.cfg, 1000):
             self.pretty.write("D", "Result", f"{"<" * 60}")
 
             # Keys to display
@@ -571,9 +568,9 @@ class ClassifyStrategy(SingletonMixin, ProcessingStrategy):
                     f"{key.ljust(max_length)} : {self.doc['meta'].get(key, 'N/A')}",
                 )
 
-            if DebugHelper.check(self.cfg, 70):
+            if DebugHelper.check(self.cfg, 7000):
                 line = self.doc.get("content", "N/A").strip()
-            elif DebugHelper.check(self.cfg, 10):
+            elif DebugHelper.check(self.cfg, 1000):
                 line = self.doc.get("content", "N/A").strip()[:60]
             else:
                 line = ""

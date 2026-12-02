@@ -90,6 +90,11 @@ class PrettyWriter:
         """
         return Symbols.severity_icon(severity, restore_colour)
 
+    @staticmethod
+    def progress_description(message: str) -> str:
+        """Prefix a live progress description like an informational message."""
+        return f"{Symbols.severity_icon('I')}{'Progress':<30} {message}"
+
     def write(
         self,
         severity: str,
@@ -100,6 +105,7 @@ class PrettyWriter:
         max_line_length: int | None = None,
         sleep_time: int = 0,
         color: str | None = None,
+        icon_severity: str | None = None,
     ) -> str:
         """
         Print a formatted message to terminal and optionally to logger.
@@ -127,7 +133,7 @@ class PrettyWriter:
 
         # Determine the colour to restore after the icon
         restore = color if color else RESET
-        icon: str = self._get_icon(severity, restore_colour=restore)
+        icon: str = self._get_icon(icon_severity or severity, restore_colour=restore)
 
         # Build the initial prefix (with a trailing space before the message)
         prefix: str = f"{indent}{icon}{label:<{label_width}} "

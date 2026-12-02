@@ -9,56 +9,62 @@ Users pick one flow per session (CLI: ``orchestrator_flow!`` / API field
 overridden per session afterwards (CLI ``<knob>=value``, API request fields).
 Flows are defined only here; the GUI picker never invents new flows.
 
-A longer, narrative version of these explanations, with experiment recipes,
-is in ORCHESTRATION_FLOWS.md at the repository root.
+The user guide is in ORCHESTRATOR.md; ORCHESTRATION_FLOWS.md provides a
+guided comparison of the shipped profiles.
 
 ===============================================================================
 INTRODUCTION - the words used in this file
 ===============================================================================
 
-Query versions (what text is sent to a search engine)
------------------------------------------------------
-Every turn produces up to three versions of the user's question.  The keys
-main_query_source, secondary_query_source and rerank_query_source pick one of
-them.  They are created in this order:
+Query sources and rewrite order (what text is sent to a search engine)
+----------------------------------------------------------------------
+The keys main_query_source, secondary_query_source and rerank_query_source
+select among up to three query sources. Their creation depends on rewrite
+mode, splitting and retrieval language:
 
-    user types --> ORIGINAL_QUERY
-                     |  translate to the retrieval language (english mode)
-                     v
-                   TRANSLATED_QUERY
-                     |  LLM rewrite with chat history (use_query_rewrite)
-                     v
-                   REWRITTEN_QUERY
+    User request
+      ├─ salient / salient_fallback: resolve references in the user's language
+      │    salient_fallback may use a guarded, validated latest-answer fallback
+      └─ last_answer / off: skip deterministic reference resolution
+      ↓
+    Optional split: normalize the full request or each retrieval question
+      ↓
+    English retrieval: translate input, then apply any eligible contextual rewrite;
+      translate a non-English rewrite output
+    Native retrieval: skip translation and apply any eligible rewrite in the
+      user's language
+
+Contextual rewriting depends on mode: last_answer uses the latest answer
+when context is needed and available; off skips rewriting; salient modes keep
+the deterministic result without a second LLM rewrite. Native rewrite language
+retry runs only when needed.
 
 ORIGINAL_QUERY
-    Exactly what the user typed, in the user's language.  No pronoun
-    resolution, no rewrite, no translation.
+    The original request or resolved subject, depending on reference resolution
+    and splitting. With splitting enabled, local main retrieval fans out over
+    the normalized information questions instead.
 TRANSLATED_QUERY
-    The ORIGINAL_QUERY translated to the *retrieval language*, BEFORE any
-    rewrite.  With retrieval_language="native" nothing is translated, so it
-    equals the ORIGINAL_QUERY.
+    Input to contextual rewriting, translated when English retrieval requires it.
+    In salient modes it can already contain deterministic reference resolution.
 REWRITTEN_QUERY
-    The TRANSLATED_QUERY after the LLM *rewrite*.  The rewrite makes the
-    question self-contained using the chat history: it performs *pronoun
-    substitution* ("it" -> "the Eiffel Tower") and removes chatter.  With
-    the rewrite switched off, REWRITTEN_QUERY equals the TRANSLATED_QUERY.
+    The mode-specific result. It can equal TRANSLATED_QUERY when no rewrite runs.
 
-Example - previous turn was about the Eiffel Tower, user now types
-"Wann wurde er gebaut?":
-
-  Version           retrieval_language=english   retrieval_language=native
-  ----------------  ---------------------------  --------------------------
-  ORIGINAL_QUERY    Wann wurde er gebaut?        Wann wurde er gebaut?
-  TRANSLATED_QUERY  When was it built?           Wann wurde er gebaut?
-  REWRITTEN_QUERY   When was the Eiffel Tower    Wann wurde der Eiffelturm
-                    built?                       gebaut?
+The rewrite mode comes from _QUERY_REWRITE.mode unless overridden per session.
+When the keyword/action splitter is enabled, salient modes resolve references
+before splitting; each information question is then normalized separately.
+The action remains available for answer generation. Invalid decomposition
+stops retrieval with a clarification request. Each turn retrieves fresh chunks.
+The configured prompt filter chain and LLM guard run on the final normalized
+retrieval query before local or web retrieval. The web retriever additionally
+applies its own intent and safety checks.
 
 Retrieval language (key "retrieval_language")
 ---------------------------------------------
-english  The question is translated to English first; rewrite, vector search
-         and rerank all work in English.  Best with English-only models.
-native   The question stays in the user's language through rewrite, vector
-         search and rerank.  Needs a multilingual embedder and reranker,
+english  The input is translated to English before contextual rewriting; if a
+         rewrite returns another language, it is translated before retrieval.
+         Best with English-only models.
+native   Translation is skipped and rewriting stays in the user's language.
+         Needs a multilingual embedder and reranker,
          e.g. embedder bge_m3 or snowflake (arctic-embed-l-v2.0) with
          reranker bge_reranker or mmarco (_ACTIVE_EMBED / _ACTIVE_CROSS in
          Config_Models.py; any combination works).  WordNet expansion is
@@ -79,30 +85,36 @@ language and - if allowed - translated into that bucket's language.
 
 Leg (a single retrieval pass with one query version)
 ----------------------------------------------------
-A *leg* is one run of the enabled retrievers with ONE query text.  A turn can
-have up to three legs; all their hits are merged (Reciprocal Rank Fusion)
-before reranking:
-  main leg       Always runs.  Uses "main_query_source" and every enabled
-                 retriever (vector/bm25/graph/regex).
+A *leg* is a retrieval pass with one query source. A turn can use the main,
+secondary and original-language legs; split requests and alternate queries
+may cause additional local searches. Results are combined before reranking:
+  main leg       Uses "main_query_source" and enabled retrievers when retrieval
+                 passes its gates. Split requests instead run the normalized
+                 information questions through the local retrievers.
   secondary leg  Optional safety net ("guardrail").  Runs the same retrievers
                  again with "secondary_query_source".  Typical use: if the LLM
                  rewrite drifts away from the question, the un-rewritten
-                 TRANSLATED_QUERY still finds the right chunks.  It is skipped
-                 automatically when its text is identical to the main query.
-  original-language vector leg
-                 Optional.  An extra VECTOR-only search with the ORIGINAL_QUERY
-                 (the user's own words).  Helps multilingual embedders find
-                 chunks written in the user's language.  Skipped automatically
-                 when the user writes English, the language is unknown, or the
-                 text equals the main query.
+                 TRANSLATED_QUERY may find other chunks. It is skipped when
+                 its text is empty or identical to the main query. Split
+                 requests use the normalized query as their seed, which can
+                 cause this leg to be skipped.
+  original-language leg
+                 Optional. The use_original_language_vector switch enables a
+                 search with the original or resolved subject query. Enabled
+                 vector and indexed retrievers run it; indexed retrievers use
+                 the original language bucket without query shaping. Skipped
+                 when the language is English or unknown, or the query equals
+                 the main or secondary query.
 
-Alternates (MultiQuery)
------------------------
-The MultiQuery LLM writes a few paraphrases of the REWRITTEN_QUERY.  With
-"use_vector_alternates" each paraphrase runs as an extra vector search inside
-the main leg.  Indexed retrievers use the paraphrases too when
+Alternate queries (MultiQuery paraphrases)
+-------------------------------------------
+The MultiQuery LLM proposes alternate phrasings of the REWRITTEN_QUERY; these
+are not WordNet synonym expansion. With
+"use_vector_alternates" each eligible paraphrase runs as an extra vector search
+inside the main leg. Indexed retrievers use paraphrases too when
 _INDEXED_QUERY["use_alternates"] is True, query shaping is on and the main leg
-uses the REWRITTEN_QUERY.
+uses the REWRITTEN_QUERY. Alternates are suppressed for split requests and when
+deterministic reference resolution records a decision.
 
 After retrieval
 ---------------
@@ -127,6 +139,7 @@ Text keys:
 
   Key                     Allowed values                      Default
   ----------------------  ----------------------------------  ----------------
+  explanation             nonempty text (optional)            none
   retrieval_language      english | native                    english
   main_query_source       ORIGINAL_QUERY | TRANSLATED_QUERY   REWRITTEN_QUERY
                           | REWRITTEN_QUERY
@@ -136,6 +149,9 @@ Text keys:
                           | VECTOR_BM25 | ... | ALL | WEB
   confidence_evaluation   off | heuristic | llm | both        both
 
+  explanation             Human-readable flow baseline shown at the start of
+                          retrieval. Session overrides and runtime gates can
+                          change actual execution.
   retrieval_language      Language the question is searched in (see
                           "Retrieval language" above).
   main_query_source       Query version used by the main leg.
@@ -157,18 +173,23 @@ misspelled key is rejected at startup with a ConfigurationError.
 
   Key                                  Meaning when True
   -----------------------------------  ---------------------------------------
-  use_query_rewrite                    LLM rewrite (REWRITTEN_QUERY differs
-                                       from TRANSLATED_QUERY)
-  use_pronoun_substitution             pronoun resolution inside the rewrite
+  use_query_rewrite                    allow rewriting according to the
+                                       selected mode; False forces mode "off"
+  use_keyword_action_splitter          split requests into information questions
+                                       and an answer action
+  use_pronoun_substitution             allow contextual reference resolution
   use_secondary_query                  run the secondary leg
-  use_original_language_vector         run the original-language vector leg
+  use_original_language_vector         enable the original-language leg for
+                                       active vector and indexed retrievers
   use_vector_alternates                MultiQuery paraphrases for the vector
-                                       search
+                                       search; independent of indexed alternates,
+                                       which use _INDEXED_QUERY["use_alternates"]
   shape_indexed_queries                per-language query shaping for
                                        BM25/Graph/Regex
   translate_indexed_queries            allow translation into each bucket
                                        language
-  expand_indexed_queries_with_wordnet  add English WordNet synonyms
+  expand_indexed_queries_with_synonyms add English WordNet synonyms to shaped
+                                       BM25/Graph/Regex queries, not vector search
   run_vector                           run the vector retriever
   run_bm25                             run the BM25 retriever
   run_graph                            run the graph retriever
@@ -179,17 +200,18 @@ misspelled key is rejected at startup with a ConfigurationError.
   run_low_recall_rescue                see "After retrieval"
   run_grounding                        see "After retrieval"
 
-Every text key and on/off key can be overridden for one session:
+The control keys and on/off keys can be overridden for one session:
 CLI  "<key>=value" (on/off keys use their enable_* or friendly names),
 API  request fields (main_query_source, rerank_query_source, ...).
 
 ===============================================================================
 HOW TO EXPERIMENT
 ===============================================================================
-ENGLISH_ALL is the reference ("baseline").  Each ENGLISH_ALL_* flow changes
-exactly ONE thing, so the difference in answer quality measures that one
-feature.  ENGLISH_VECTOR / ENGLISH_BM25 / ORIGINAL_VECTOR are single-retriever
-baselines.  NATIVE_ALL is the multilingual-model setup.
+ENGLISH_ALL is the reference ("baseline"). ENGLISH_ALL_* flows change one
+feature group: MULTILEG enables two legs, NO_REWRITE also disables pronoun
+substitution, and NO_RERANK also disables its dependent fallback and rescue.
+ENGLISH_VECTOR / ENGLISH_BM25 / ORIGINAL_VECTOR are single-retriever
+baselines. NATIVE_ALL is the multilingual-model setup.
 
 ===============================================================================
 MAKING A FLOW MULTILINGUAL (running the ENGLISH_* experiments natively)
@@ -220,20 +242,19 @@ What each flow does in native mode:
   Flow                    With retrieval_language = native
   ----------------------  ---------------------------------------------------
   ENGLISH_ALL             identical to NATIVE_ALL
-  ENGLISH_ALL_MULTILEG    secondary leg searches with the user's own,
-                          un-rewritten words; the original-language vector
-                          leg skips itself (same text as the secondary leg)
+  ENGLISH_ALL_MULTILEG    secondary and original-language legs are enabled,
+                          but may be skipped when their queries duplicate
+                          the main query or otherwise fail their gates
   ENGLISH_ALL_WORDNET     WordNet only expands English questions; for other
                           languages it behaves like NATIVE_ALL
-  ENGLISH_ALL_NO_REWRITE  searches with the user's words exactly as typed
-                          (all three query versions are identical)
+  ENGLISH_ALL_NO_REWRITE  rewriting is off; splitting may still produce
+                          normalized information questions
   ENGLISH_ALL_NO_RERANK   works unchanged, in the user's language
   ENGLISH_VECTOR          works unchanged, in the user's language
   ENGLISH_BM25            works unchanged; the query is translated into each
                           document bucket's language
-  ORIGINAL_VECTOR         already uses the user's words for the vector
-                          search; in native mode only the rewrite differs
-                          from ENGLISH_VECTOR (native)
+  ORIGINAL_VECTOR         selects ORIGINAL_QUERY; split local retrieval uses
+                          normalized information questions instead
 """
 
 # -----------------------------------------------------------------------------
@@ -287,22 +308,22 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     # NATIVE_ALL
     # For: a multilingual embedder (bge_m3 or snowflake) + a multilingual
     #      reranker (bge_reranker or mmarco), in any combination.
-    # Story for one turn:
-    #   1. Will NOT translate: the question stays in the user's language.
-    #   2. Will rewrite it in that language (pronoun substitution on).
-    #   3. Main leg will retrieve with the rewritten native query
-    #      (REWRITTEN_QUERY) from vector (+ paraphrases), BM25, graph and
-    #      regex.  For document buckets in another language the indexed
-    #      query is translated into that bucket's language.  No WordNet
-    #      (English-only).
-    #   4. No secondary leg, no original-language vector leg (the main query
-    #      already is in the user's language).
-    #   5. Will rerank all hits against the rewritten native query, then apply
-    #      low-score fallback, low-recall rescue and grounding.
+    # Native query normalization; vector, BM25, graph and regex are enabled.
+    # Indexed queries can be shaped and translated per language bucket.
+    # No WordNet or extra legs; reranking, fallback, rescue and grounding
+    # are enabled. Actual execution depends on the rewrite mode and gates.
     # Compare with ENGLISH_ALL to measure "native multilingual vs. translate
     # everything to English".
     # =========================================================================
     "NATIVE_ALL": {
+        "explanation": (
+            "Keep query normalization in the user's language; enable splitting and "
+            "reference resolution and rewriting according to the active rewrite mode. "
+            "Search with vector, BM25, graph and regex; vector alternates are enabled "
+            "when eligible. Shape and translate indexed queries per language bucket "
+            "without WordNet. No secondary or original-language leg. Enable "
+            "reranking against the rewritten query, fallback, rescue and grounding."
+        ),
         "retrieval_language": "native",
         "force_retrieve_mode": "",
         "main_query_source": "REWRITTEN_QUERY",
@@ -311,7 +332,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
         "translate_indexed_queries": True,
-        "expand_indexed_queries_with_wordnet": False,
+        "expand_indexed_queries_with_synonyms": False,
         "use_vector_alternates": True,
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,
@@ -330,20 +351,21 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     # =========================================================================
     # ENGLISH_ALL  - the experiment baseline
     # For: English-only embedder/reranker, or as the reference for ablations.
-    # Story for one turn:
-    #   1. Will translate the question to English (TRANSLATED_QUERY).
-    #   2. Will rewrite the English question (pronoun substitution on)
-    #      -> REWRITTEN_QUERY.
-    #   3. Main leg will retrieve with REWRITTEN_QUERY from vector
-    #      (+ paraphrases), BM25, graph and regex; indexed queries are shaped
-    #      and, for non-English buckets, translated.  No WordNet.
-    #   4. Single leg only: no secondary leg, no original-language vector leg.
-    #   5. Will rerank against REWRITTEN_QUERY, then fallback, rescue,
-    #      grounding.
+    # English normalization; enable all local retrievers, indexed query shaping
+    # and translation, reranking, fallback, rescue and grounding. No WordNet
+    # or extra legs. Rewrite behavior depends on the selected rewrite mode.
     # Multilingual version: NATIVE_ALL (identical except
     # retrieval_language=native).
     # =========================================================================
     "ENGLISH_ALL": {
+        "explanation": (
+            "Normalize queries to English; enable splitting and reference resolution "
+            "and rewriting according to the active rewrite mode. Search with vector, "
+            "BM25, graph and regex; vector alternates are enabled when eligible. "
+            "Shape and translate indexed queries per language bucket without WordNet. "
+            "No secondary or original-language leg. Enable reranking against "
+            "the rewritten query, fallback, rescue and grounding."
+        ),
         "retrieval_language": "english",
         "force_retrieve_mode": "",
         "main_query_source": "REWRITTEN_QUERY",
@@ -352,7 +374,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
         "translate_indexed_queries": True,
-        "expand_indexed_queries_with_wordnet": False,
+        "expand_indexed_queries_with_synonyms": False,
         "use_vector_alternates": True,
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,
@@ -371,25 +393,22 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     # =========================================================================
     # ENGLISH_ALL_MULTILEG
     # = ENGLISH_ALL + two extra legs.  Maximum recall, slowest.
-    # Story for one turn:
-    #   1. Will translate the question to English (TRANSLATED_QUERY).
-    #   2. Will rewrite it -> REWRITTEN_QUERY.
-    #   3. Main leg will retrieve with REWRITTEN_QUERY from all four retrievers
-    #      (+ paraphrases), exactly like ENGLISH_ALL.
-    #   4. Secondary leg will retrieve AGAIN from all four retrievers, this
-    #      time with the un-rewritten English translation (TRANSLATED_QUERY)
-    #      - a safety net in case the rewrite changed the meaning.
-    #   5. Original-language vector leg will run one more vector search with
-    #      the user's own words (ORIGINAL_QUERY) when the user did not write
-    #      English.
-    #   6. Will merge all legs, rerank against REWRITTEN_QUERY, then fallback,
-    #      rescue, grounding.
+    # Enables the translated-query secondary leg and original-language leg for
+    # active vector and indexed retrievers. Either can be skipped by its runtime
+    # gates; splitting can cause the secondary seed to coincide with the main query.
     # Compare with ENGLISH_ALL to measure what the extra legs add.
     # Multilingual: set retrieval_language=native (see MAKING A FLOW
-    # MULTILINGUAL at the top); the secondary leg then uses the user's own
-    # words.
+    # MULTILINGUAL at the top).
     # =========================================================================
     "ENGLISH_ALL_MULTILEG": {
+        "explanation": (
+            "Normalize queries to English and search with vector, BM25, graph and "
+            "regex. Enable the translated-query secondary leg and original-language "
+            "leg for active vector and indexed retrievers; runtime gates may skip them. "
+            "Splitting may make the secondary seed identical to the main query. "
+            "Enable indexed query shaping and translation, reranking, fallback, "
+            "rescue and grounding; WordNet is off."
+        ),
         "retrieval_language": "english",
         "force_retrieve_mode": "",
         "main_query_source": "REWRITTEN_QUERY",
@@ -398,7 +417,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_original_language_vector": True,
         "shape_indexed_queries": True,
         "translate_indexed_queries": True,
-        "expand_indexed_queries_with_wordnet": False,
+        "expand_indexed_queries_with_synonyms": False,
         "use_vector_alternates": True,
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,
@@ -417,19 +436,19 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     # =========================================================================
     # ENGLISH_ALL_WORDNET
     # = ENGLISH_ALL + WordNet synonym expansion for BM25/Graph/Regex.
-    # Story for one turn:
-    #   1. Will translate to English, 2. will rewrite -> REWRITTEN_QUERY.
-    #   3. Main leg will retrieve with REWRITTEN_QUERY from all four
-    #      retrievers; the English indexed queries additionally get WordNet
-    #      synonyms
-    #      ("car" -> "car automobile auto").  Vector search is unchanged.
-    #   4. Single leg.  5. Rerank against REWRITTEN_QUERY, fallback, rescue,
-    #      grounding.
+    # Enables WordNet synonym expansion for eligible English indexed queries;
+    # vector search is unchanged.
     # Compare with ENGLISH_ALL to measure synonym expansion on keyword recall.
     # Multilingual: set retrieval_language=native (see MAKING A FLOW
     # MULTILINGUAL at the top); WordNet then only helps English questions.
     # =========================================================================
     "ENGLISH_ALL_WORDNET": {
+        "explanation": (
+            "Normalize queries to English and search with vector, BM25, graph and "
+            "regex. Enable WordNet expansion for eligible English indexed queries; "
+            "vector search is unchanged. No extra legs. Enable reranking, fallback, "
+            "rescue and grounding."
+        ),
         "retrieval_language": "english",
         "force_retrieve_mode": "",
         "main_query_source": "REWRITTEN_QUERY",
@@ -438,7 +457,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
         "translate_indexed_queries": True,
-        "expand_indexed_queries_with_wordnet": True,
+        "expand_indexed_queries_with_synonyms": True,
         "use_vector_alternates": True,
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,
@@ -458,22 +477,20 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     # ENGLISH_ALL_NO_REWRITE
     # = ENGLISH_ALL without the LLM rewrite (and therefore without pronoun
     # substitution).
-    # Story for one turn:
-    #   1. Will translate to English (TRANSLATED_QUERY).
-    #   2. Will NOT rewrite: REWRITTEN_QUERY is simply the English translation.
-    #      Follow-up questions like "and when was it built?" are searched
-    #      as-is.
-    #   3. Main leg will retrieve with that translation from all four
-    #      retrievers (+ paraphrases of it).
-    #   4. Single leg.  5. Rerank against the translation, fallback, rescue,
-    #      grounding.
+    # Disables rewriting and pronoun substitution. Splitting and English
+    # normalization remain enabled, so the retrieved text need not be verbatim.
     # Compare with ENGLISH_ALL to measure what the rewrite step is worth
     # (especially on multi-turn conversations).
     # Multilingual: set retrieval_language=native (see MAKING A FLOW
-    # MULTILINGUAL at the top); the user's words are then used exactly as
-    # typed.
+    # MULTILINGUAL at the top); splitting may still change retrieval questions.
     # =========================================================================
     "ENGLISH_ALL_NO_REWRITE": {
+        "explanation": (
+            "Disable query rewriting and pronoun substitution, while keeping splitting "
+            "and English query normalization. Search with vector, BM25, graph and "
+            "regex, without extra legs or WordNet. Enable reranking, fallback, rescue "
+            "and grounding."
+        ),
         "retrieval_language": "english",
         "force_retrieve_mode": "",
         "main_query_source": "REWRITTEN_QUERY",
@@ -482,7 +499,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
         "translate_indexed_queries": True,
-        "expand_indexed_queries_with_wordnet": False,
+        "expand_indexed_queries_with_synonyms": False,
         "use_vector_alternates": True,
         "use_query_rewrite": False,
         "use_keyword_action_splitter": True,
@@ -501,20 +518,18 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     # =========================================================================
     # ENGLISH_ALL_NO_RERANK
     # = ENGLISH_ALL without the cross-encoder rerank.
-    # Story for one turn:
-    #   1. Will translate to English, 2. will rewrite -> REWRITTEN_QUERY.
-    #   3. Main leg will retrieve with REWRITTEN_QUERY from all four
-    #      retrievers.
-    #   4. Single leg.
-    #   5. Will NOT rerank: the fused retrieval order is used directly.
-    #      Low-score fallback and low-recall rescue depend on rerank, so they
-    #      are off too.
-    #      Grounding still runs.
+    # Reranking, low-score fallback and low-recall rescue are disabled;
+    # grounding remains enabled.
     # Compare with ENGLISH_ALL to measure what the reranker is worth.
     # Multilingual: set retrieval_language=native (see MAKING A FLOW
     # MULTILINGUAL at the top).
     # =========================================================================
     "ENGLISH_ALL_NO_RERANK": {
+        "explanation": (
+            "Normalize queries to English and search with vector, BM25, graph and "
+            "regex, without extra legs or WordNet. Disable reranking, low-score "
+            "fallback and low-recall rescue; grounding remains enabled."
+        ),
         "retrieval_language": "english",
         "force_retrieve_mode": "",
         "main_query_source": "REWRITTEN_QUERY",
@@ -523,7 +538,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
         "translate_indexed_queries": True,
-        "expand_indexed_queries_with_wordnet": False,
+        "expand_indexed_queries_with_synonyms": False,
         "use_vector_alternates": True,
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,
@@ -541,19 +556,19 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     },
     # =========================================================================
     # ENGLISH_VECTOR  - classic dense-retrieval baseline
-    # Story for one turn:
-    #   1. Will translate to English, 2. will rewrite -> REWRITTEN_QUERY.
-    #   3. Main leg will retrieve with REWRITTEN_QUERY from the VECTOR
-    #      retriever only, without paraphrases.  BM25, graph and regex do
-    #      not run.
-    #   4. Single leg.  5. Rerank against REWRITTEN_QUERY, fallback, rescue,
-    #      grounding.
+    # Vector-only local retrieval with alternates and extra legs disabled.
+    # Reranking, fallback, rescue and grounding are enabled.
     # Compare with ENGLISH_ALL to measure what the hybrid (keyword/graph/regex)
     # retrievers add; compare with ENGLISH_BM25 for dense vs. sparse.
     # Multilingual: set retrieval_language=native (see MAKING A FLOW
     # MULTILINGUAL at the top).
     # =========================================================================
     "ENGLISH_VECTOR": {
+        "explanation": (
+            "Normalize queries to English and enable splitting and vector retrieval "
+            "only, without vector alternates or extra legs. Reranking, fallback, "
+            "rescue and grounding are enabled."
+        ),
         "retrieval_language": "english",
         "force_retrieve_mode": "",
         "main_query_source": "REWRITTEN_QUERY",
@@ -562,7 +577,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_original_language_vector": False,
         "shape_indexed_queries": False,
         "translate_indexed_queries": False,
-        "expand_indexed_queries_with_wordnet": False,
+        "expand_indexed_queries_with_synonyms": False,
         "use_vector_alternates": False,
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,
@@ -580,19 +595,18 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     },
     # =========================================================================
     # ENGLISH_BM25  - classic keyword baseline
-    # Story for one turn:
-    #   1. Will translate to English, 2. will rewrite -> REWRITTEN_QUERY.
-    #   3. Main leg will retrieve with REWRITTEN_QUERY from BM25 only.  The
-    #      query is shaped per language bucket and translated for non-English
-    #      buckets.
-    #      Vector, graph and regex do not run.
-    #   4. Single leg.  5. Rerank against REWRITTEN_QUERY, fallback, rescue,
-    #      grounding.
+    # BM25-only local retrieval with indexed shaping and translation enabled.
+    # No extra legs; reranking, fallback, rescue and grounding are enabled.
     # Compare with ENGLISH_VECTOR for keyword vs. semantic search.
     # Multilingual: set retrieval_language=native (see MAKING A FLOW
     # MULTILINGUAL at the top).
     # =========================================================================
     "ENGLISH_BM25": {
+        "explanation": (
+            "Normalize queries to English and enable splitting and BM25 retrieval "
+            "only. Shape and translate indexed queries per language bucket, without "
+            "WordNet or extra legs. Enable reranking, fallback, rescue and grounding."
+        ),
         "retrieval_language": "english",
         "force_retrieve_mode": "",
         "main_query_source": "REWRITTEN_QUERY",
@@ -601,7 +615,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
         "translate_indexed_queries": True,
-        "expand_indexed_queries_with_wordnet": False,
+        "expand_indexed_queries_with_synonyms": False,
         "use_vector_alternates": False,
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,
@@ -619,23 +633,18 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     },
     # =========================================================================
     # ORIGINAL_VECTOR  (formerly ORIGINAL_LANGUAGE_VECTOR_ONLY)
-    # For: testing a multilingual embedder with the user's untouched words.
-    # Story for one turn:
-    #   1. Will translate to English and 2. will rewrite -> REWRITTEN_QUERY;
-    #      both are still produced because the reranker and the answer use
-    #      them.
-    #   3. Main leg will retrieve with the ORIGINAL_QUERY (user's own words, no
-    #      rewrite, no pronoun substitution) from the VECTOR retriever only,
-    #      without paraphrases.
-    #   4. Single leg.
-    #   5. Will rerank against the English REWRITTEN_QUERY, then fallback,
-    #      rescue, grounding.
-    # Differs from ENGLISH_VECTOR only in main_query_source, so comparing the
-    # two measures "user's language vs. English translation" for the embedder.
-    # Already multilingual for the vector search; with retrieval_language=
-    # native the reranker also works in the user's language.
+    # Selects ORIGINAL_QUERY for vector retrieval without alternates; when
+    # splitting is enabled local retrieval instead uses normalized split
+    # questions. Reranking selects REWRITTEN_QUERY.
+    # Differs from ENGLISH_VECTOR only in main_query_source.
     # =========================================================================
     "ORIGINAL_VECTOR": {
+        "explanation": (
+            "Select ORIGINAL_QUERY for vector-only retrieval without alternates or "
+            "extra legs. With splitting enabled, local retrieval uses normalized "
+            "information questions instead. English normalization, reranking, "
+            "fallback, rescue and grounding are enabled."
+        ),
         "retrieval_language": "english",
         "force_retrieve_mode": "",
         "main_query_source": "ORIGINAL_QUERY",
@@ -644,7 +653,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_original_language_vector": False,
         "shape_indexed_queries": False,
         "translate_indexed_queries": False,
-        "expand_indexed_queries_with_wordnet": False,
+        "expand_indexed_queries_with_synonyms": False,
         "use_vector_alternates": False,
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,

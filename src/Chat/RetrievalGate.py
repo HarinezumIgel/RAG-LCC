@@ -5,11 +5,12 @@ human-readable message and returns ``True`` (blocked).  The caller
 (RAGChatImpl._retrieve) should then return ``("", 0)`` immediately.
 
 Gate signals (any single one is enough to block):
-  1. spaCy meta-descriptor: query root NP head is a meta-descriptor word
-     (specifications, details, features, …) with no named entity or proper noun.
+  1. spaCy meta-descriptor: a meta-descriptor word (specifications, details,
+     features, …) has no identifiable subject.
   2. spaCy pronoun: query contains a 3rd-person pronoun (it/they/she/…) with
      no proper noun or named entity anchor — catches unresolved references even
-     when the rewrite was skipped (e.g. first turn with no history).
+     when the rewrite was skipped (e.g. first turn with no history). A reflexive
+     with an explicit noun subject in its clause is not treated as unresolved.
   3. Session flag: ``session.rewrite_was_underspecified`` was set by
      PromptRewrite when it detected an unresolved pronoun and had no referents.
 """
@@ -18,6 +19,8 @@ from __future__ import annotations
 
 import re
 from typing import TYPE_CHECKING, Any
+
+from Chat.Query.SubjectQuery import has_explicit_reflexive_subject
 
 if TYPE_CHECKING:
     from Config.Config import Config
@@ -112,8 +115,6 @@ class RetrievalGate:
             msg = (
                 f"{attribute_phrase.capitalize()} can vary — "
                 f"could you clarify what subject or item you'd like information about?"
-                "\nIf it does not help, type new: before your query to start an "
-                "entriely new topic."
             )
         elif pronoun_text:
             # EXAMPLE (first-turn): pronoun_text="it"
@@ -121,33 +122,53 @@ class RetrievalGate:
             msg = (
                 f'I\'m not sure what "{ pronoun_text}" refers to — '
                 f"could you clarify what you'd like information about?"
-                "\nIf it does not help, type new: before your query to start an "
-                "entriely new topic."
             )
         else:
             # EXAMPLE (failure path): no pronoun in sanitized query, but flag set
             #   msg = "Could you clarify your query — what would you like information about?"
             msg = (
                 "Could you clarify your query — what would you like information about?"
-                "\nIf it does not help, type new: before your query to start an "
-                "entriely new topic."
             )
 
-        session.clarification_response = msg
-
         trigger: list[str] = []
+        reasons: list[str] = []
         if spacy_triggered:
-            trigger.append("spaCy:no-entity-anchor")
+            trigger.append("spaCy:no-subject-anchor")
+            reasons.append(f'no subject was identified for "{attribute_phrase}"')
         if pronoun_triggered:
             trigger.append("spaCy:unresolved-pronoun")
+            if not (
+                flag_triggered
+                and getattr(session, "rewrite_failure_kind", "")
+                in ("failed_rewrite", "ungrounded_rewrite")
+            ):
+                reasons.append(f'the reference "{pronoun_text}" could not be resolved')
         if flag_triggered:
             trigger.append("flag:rewrite_was_underspecified")
+            reasons.append(
+                getattr(session, "rewrite_underspecified_reason", "")
+                or "the query rewrite could not be resolved reliably from context"
+            )
+        if flag_triggered and getattr(session, "rewrite_underspecified_reason", ""):
+            if getattr(session, "rewrite_failure_kind", "") == "failed_rewrite":
+                msg = (
+                    "The query rewrite could not be validated. "
+                    "Please try again or name the intended subject."
+                )
+            else:
+                msg = "Please clarify your query by naming the intended subject."
+        reason = "; ".join(reasons)
+        session.clarification_response = (
+            f"{msg}\nIf that does not help, type new: before your query to start "
+            f"an entirely new topic.  \n(Reason: {reason})"
+        )
         # EXAMPLE (failure path): trigger=["flag:rewrite_was_underspecified"]
         # EXAMPLE (first-turn):   trigger=["spaCy:unresolved-pronoun"]
         self.pretty.write(
-            "I",
+            "W",
             "RetrievalGate",
-            f"Retrieval blocked [{', '.join(trigger)}] — clarification requested"
+            f"Retrieval blocked: query is underspecified (Reason: {reason}) "
+            f"[{', '.join(trigger)}] — clarification requested"
             f" (query={query!r})",
         )
         return True
@@ -184,6 +205,8 @@ class RetrievalGate:
 
         for tok in doc:
             if tok.pos_ == "PRON" and "3" in tok.morph.get("Person", []):
+                if has_explicit_reflexive_subject(tok, doc):
+                    continue
                 # EXAMPLE (first-turn): tok.text="it", PRON / Person=3 -> return (True, "it")
                 # If a common noun precedes this pronoun in the same query it has an
                 # intra-query antecedent and is not unresolved.
@@ -221,12 +244,24 @@ class RetrievalGate:
         if has_anchor:
             return False, ""
 
-        # Look for a meta-descriptor as the head of any noun chunk.
+        # A common noun attached to the descriptor can also name its subject.
         for chunk in doc.noun_chunks:
             if (
                 chunk.root.lemma_.lower() in self.meta_descriptors
                 or chunk.root.text.lower() in self.meta_descriptors
             ):
+                if any(
+                    token != chunk.root
+                    and token.pos_ == "NOUN"
+                    and token.lemma_.lower() not in self.meta_descriptors
+                    and token.text.lower() not in self.meta_descriptors
+                    and not any(
+                        child.dep_ == "poss" and child.pos_ == "PRON"
+                        for child in token.children
+                    )
+                    for token in chunk.root.subtree
+                ):
+                    continue
                 return True, chunk.root.text.lower()
 
         return False, ""

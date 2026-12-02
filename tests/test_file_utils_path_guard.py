@@ -202,6 +202,68 @@ class TestDriveRootPaths:
 
 
 class TestPathOutsideProjectRoot:
+    def test_guard_rejects_home_shorthand(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        fu = _make_file_utils(str(project))
+        assert not fu.is_safe_path(os.path.join("~missing-user", "file.txt"))
+        assert any(
+            "Target path" in str(m)
+            and "~missing-user" in str(m)
+            and "explicit path" in str(m)
+            for m in fu.pretty.messages
+        )
+
+    def test_refuses_sibling_with_trailing_space(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        fu = _make_file_utils(str(project))
+
+        assert not fu.is_safe_path(str(project) + " ")
+
+    def test_home_path_deletes_neither_expanded_nor_literal_file(
+        self, tmp_path, monkeypatch
+    ):
+        project = tmp_path / "project"
+        project.mkdir()
+        outside = tmp_path / "~"
+        outside.mkdir()
+        literal_file = outside / "victim.txt"
+        literal_file.write_text("keep")
+        home_file = project / "victim.txt"
+        home_file.write_text("delete")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("HOME", str(project))
+        monkeypatch.setenv("USERPROFILE", str(project))
+
+        fu = _make_file_utils(str(project))
+        assert not fu.delete_file_or_dir(os.path.join("~", "victim.txt"))
+        assert home_file.read_text() == "delete"
+        assert literal_file.read_text() == "keep"
+
+    def test_allows_literal_tilde_in_existing_file_name(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        victim = project / "example~.txt"
+        victim.write_text("keep")
+        fu = _make_file_utils(str(project))
+
+        assert fu.delete_file_or_dir(str(victim))
+        assert not victim.exists()
+
+    def test_rejects_tilde_in_configured_project_root(self, tmp_path, monkeypatch):
+        project = tmp_path / "project"
+        project.mkdir()
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        fu = _make_file_utils(os.path.join("~", "project"))
+        assert not fu.is_safe_path(str(project / "file.txt"))
+        assert any(
+            "_ABSOLUTE_PATH" in str(m) and "explicit path" in str(m)
+            for m in fu.pretty.messages
+        )
+        assert not fu.is_safe_path(os.path.join("~", "outside.txt"))
+
     def test_refuses_sibling_directory(self, tmp_path, no_real_deletion):
         """A sibling of tmp_path must be blocked, even if it exists."""
         project = tmp_path / "project"
@@ -316,3 +378,19 @@ class TestInsideProjectRoot:
 
         assert result is True
         assert not project.exists()
+
+
+class TestLinkedPaths:
+    def test_guard_does_not_reject_symlink_component(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        link = project / "link"
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"Creating symlinks is unavailable: {exc}")
+
+        fu = _make_file_utils(str(project))
+        assert fu.is_safe_path(str(link / "file.txt"))

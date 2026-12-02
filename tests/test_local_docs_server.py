@@ -61,6 +61,8 @@ def test_grounded_page_link_serves_html_without_writing_or_opening(
         pytest.fail("Page opened before the user clicked")
 
     monkeypatch.setattr(viewer, "_open_with_os", unexpected_open)
+    monkeypatch.setattr(viewer, "supports_osc8", lambda: False)
+    monkeypatch.setattr(viewer.sys.stdout, "isatty", lambda: True)
     pretty = _PrettyRecorder()
     page = b"<!doctype html><h1>Grounded answer</h1>"
     url = open_grounded_answer_html(
@@ -87,6 +89,50 @@ def test_grounded_page_link_serves_html_without_writing_or_opening(
         assert response.headers["Content-Security-Policy"] == "default-src 'none'"
         assert response.headers["Cache-Control"] == "private, no-store"
         assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_grounded_page_terminal_link_hides_token_but_targets_working_url(
+    server: LocalDocsServer,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import Chat.MarkedDocsViewer as viewer
+
+    monkeypatch.setattr(viewer, "supports_osc8", lambda: True)
+    monkeypatch.setattr(viewer.sys.stdout, "isatty", lambda: True)
+    page = b"<h1>Grounded answer</h1>"
+    url = open_grounded_answer_html(
+        "GroundedAnswer.html", page, _PrettyRecorder(), local_server=server
+    )
+    assert url is not None
+    output = capsys.readouterr().out
+    assert output == f"   \033]8;;{url}\033\\{url.partition('?')[0]}\033]8;;\033\\\n"
+    with _get(url) as response:
+        assert response.read() == page
+    with pytest.raises(HTTPError) as error:
+        _get(url.partition("?")[0])
+    assert error.value.code == 404
+
+
+def test_grounded_page_redirected_output_keeps_complete_url(
+    server: LocalDocsServer,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import Chat.MarkedDocsViewer as viewer
+
+    monkeypatch.setattr(viewer, "supports_osc8", lambda: True)
+    monkeypatch.setattr(viewer.sys.stdout, "isatty", lambda: False)
+    url = open_grounded_answer_html(
+        "GroundedAnswer.html",
+        b"<h1>Answer</h1>",
+        _PrettyRecorder(),
+        local_server=server,
+    )
+    assert url is not None
+    assert capsys.readouterr().out == f"   {url}\n"
+    with _get(url) as response:
+        assert response.read() == b"<h1>Answer</h1>"
 
 
 def test_chatter_offers_a_working_http_link(
@@ -140,7 +186,7 @@ def test_only_html_uses_http_while_other_formats_keep_file_links(
         _register_cleanup=False,
         local_server=server,
     )
-    output = capsys.readouterr().out
+    output = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
     urls = re.findall(r"http://127\.0\.0\.1:\d+/\S+", output)
     assert len(urls) == 3
     assert output.count("file://") == 4

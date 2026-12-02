@@ -9,6 +9,7 @@ from huggingface_hub import \
     snapshot_download  # type: ignore[reportUnknownVariableType]
 from huggingface_hub.utils import tqdm as hf_tqdm
 
+from Commons.DriveRootGuard import HomeShorthandPathError, require_direct_path
 from Commons.Exceptions import (HFDownloaderError, HfHubHTTPError,
                                 InternetConnectionDisabledError,
                                 ModelLoadError, UserNoDownLoadAccept)
@@ -57,6 +58,16 @@ class HFDownloader:
     def _progress_bars_disabled() -> bool:
         """Return True when HF progress bars should be suppressed."""
         return str(os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS", "0")).strip() == "1"
+
+    @staticmethod
+    def _require_metadata_path(path: str, meta_path: Path, field: str) -> str:
+        try:
+            return require_direct_path(path)
+        except HomeShorthandPathError as exc:
+            raise HFDownloaderError(
+                f"Invalid {field} in model metadata '{meta_path}': {exc} "
+                f"Correct {field} in that metadata to use an explicit path."
+            ) from exc
 
     # -------------------------
     # Deterministic hash helpers
@@ -140,10 +151,11 @@ class HFDownloader:
         if not local_path:
             return ""
 
+        require_direct_path(local_path)
         try:
-            snapshot = Path(local_path).expanduser().resolve()
+            snapshot = Path(local_path).resolve()
         except Exception:
-            snapshot = Path(local_path).expanduser()
+            snapshot = Path(local_path)
 
         if snapshot.parent.name == "snapshots":
             return str(snapshot.parent.parent)
@@ -155,10 +167,11 @@ class HFDownloader:
         if not hf_hub_cache:
             return ""
 
+        require_direct_path(str(hf_hub_cache))
         try:
-            cache_root = Path(str(hf_hub_cache)).expanduser().resolve()
+            cache_root = Path(str(hf_hub_cache)).resolve()
         except Exception:
-            cache_root = Path(str(hf_hub_cache)).expanduser()
+            cache_root = Path(str(hf_hub_cache))
 
         sanitized = model_id.replace("/", "--")
         return str(cache_root / f"models--{sanitized}")
@@ -180,8 +193,11 @@ class HFDownloader:
             meta_path = self.base_dir / resolved_key / "download_meta.json"
             meta = self._load_meta(meta_path)
             local_path: str = meta.get("local_path", "")
+            self._require_metadata_path(local_path, meta_path, "local_path")
             if local_path and Path(local_path).exists():
                 return local_path
+        except HFDownloaderError:
+            raise
         except Exception:
             pass
         return None
@@ -204,12 +220,15 @@ class HFDownloader:
 
             model_dir = str(meta.get("model_dir", "") or "").strip()
             if model_dir:
-                return model_dir
+                return self._require_metadata_path(model_dir, meta_path, "model_dir")
 
             local_path = str(meta.get("local_path", "") or "").strip()
+            self._require_metadata_path(local_path, meta_path, "local_path")
             derived = self._model_dir_from_snapshot(local_path)
             if derived:
                 return derived
+        except HFDownloaderError:
+            raise
         except Exception:
             pass
         return None
@@ -255,8 +274,9 @@ class HFDownloader:
         if not hf_hub_cache:
             return None, ""
 
+        require_direct_path(str(hf_hub_cache))
         try:
-            cache_root = Path(str(hf_hub_cache)).expanduser().resolve()
+            cache_root = Path(str(hf_hub_cache)).resolve()
         except Exception:
             return None, ""
 
@@ -373,6 +393,11 @@ class HFDownloader:
         # Load existing metadata if present
         existing_meta = self._load_meta(meta_path)
         local_path = existing_meta.get("local_path")
+        for field in ("local_path", "model_dir"):
+            recorded_path = existing_meta.get(field)
+            if not recorded_path:
+                continue
+            self._require_metadata_path(str(recorded_path), meta_path, field)
 
         # If metadata indicates a local copy that exists and matches revision/config -> skip
         if existing_meta:
@@ -410,6 +435,13 @@ class HFDownloader:
             self.logger.error(f"{info}")
             self.pretty.write("E", "HF Download", f"{info}", color=RED)
             raise HFDownloaderError(info)
+        try:
+            require_direct_path(hf_hub_cache)
+        except HomeShorthandPathError as exc:
+            raise HFDownloaderError(
+                f"Invalid _HF_HUB_CACHE for {key}: {exc} Update _HF_HUB_CACHE "
+                "in src/Configuration/Config_Global.py."
+            ) from exc
         # If HF cache configured, try to detect an existing snapshot there first
         cached_snapshot, resolved_rev = self._find_cached_snapshot(
             hf_hub_cache, model_name, revision

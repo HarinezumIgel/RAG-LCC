@@ -737,7 +737,7 @@ For details on how model implementations are selected, see [Model Implementation
 
 ## 🔌 Define Ollama endpoint
 
-The Ollama endpoint, streaming mode, and GPU flag are defined inside the
+The Ollama endpoint, streaming mode, and central GPU switch are defined inside the
 `_MODELS["ollama"]["_OLLAMA"]` dictionary in `Config_Models.py`:
 
 ```python
@@ -745,15 +745,19 @@ The Ollama endpoint, streaming mode, and GPU flag are defined inside the
     "_OLLAMA": {
     "BASE_URL": "http://127.0.0.1:11434/api/generate",
         "STREAMING_REQ": False,
-        "USE_GPU": True,
+        "OLLAMA_USES_GPU": True,
         ...
     },
 },
 ```
 
+`OLLAMA_USES_GPU` applies to **all** Ollama LLM calls: `False` forces CPU-only
+inference (`num_gpu=0` on every call); `True` lets Ollama decide. vLLM ignores
+it — its GPU use is fixed by the server deployment.
+
 ## 🔌 Define vLLM endpoint
 
-The vLLM endpoint, streaming mode, and GPU flag are defined inside the
+The vLLM endpoint and streaming mode are defined inside the
 `_MODELS["vllm"]["_VLLM"]` dictionary in `Config_Models.py`:
 
 ```python
@@ -764,7 +768,6 @@ The vLLM endpoint, streaming mode, and GPU flag are defined inside the
         "BASE_URL": "http://localhost:4000/v1/chat/completions",
         "API_KEY": "",
         "STREAMING_REQ": False,
-        "USE_GPU": True,
         ...
     },
 },

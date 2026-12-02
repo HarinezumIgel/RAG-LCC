@@ -9,8 +9,11 @@ from Algos.Synonyms import Synonyms
 from Chat.RagRetrievalContext import RagRetrievalContext
 from Commons.Exceptions import QueryTranslationError
 from Globals.Session import Session
+from Gui.Colors import YELLOW
 from Helpers.DebugHelper import DebugHelper
 from Orchestrator import FlowConfig
+from Orchestrator.OrchestratorMessages import OrchestratorMessages
+from Orchestrator.OrchestratorTypes import VectorStageResult
 from Retrievers.BM25Retriever import BM25Retriever
 
 
@@ -264,11 +267,13 @@ class LocalRetrieverExecutor(RagRetrievalContext):
             self.collection,
         )
 
+        self.pretty.write("I", label, f"Query: {primary_query!r}", color=YELLOW)
         docs_final = retriever.query(
             primary_query,
             k=mySession.retriever_k or 100,
             file_filter=file_filter,
         )
+        OrchestratorMessages.record_retrieval_query(mySession, primary_query)
         for doc in docs_final:
             doc.metadata["retriever_sources"] = label
 
@@ -280,11 +285,15 @@ class LocalRetrieverExecutor(RagRetrievalContext):
             # Guardrail leg: query again with the pre-rewrite English seed
             # retrieval query to recover when rewrite/post-rewrite translation
             # drifts away from the user intent.
+            self.pretty.write(
+                "I", label, f"Guardrail query: {guardrail_query!r}", color=YELLOW
+            )
             docs_seed = retriever.query(
                 guardrail_query,
                 k=mySession.retriever_k or 100,
                 file_filter=file_filter,
             )
+            OrchestratorMessages.record_retrieval_query(mySession, guardrail_query)
             for doc in docs_seed:
                 doc.metadata["retriever_sources"] = label
             top_k_orig_query_en = len(docs_seed)
@@ -318,7 +327,7 @@ class LocalRetrieverExecutor(RagRetrievalContext):
         guardrail_query: str,
         use_guardrail: bool,
         alternate_queries: list[str],
-    ) -> tuple[list[Any], int, int]:
+    ) -> VectorStageResult:
         """Run vector retrieval on final and optional guardrail query.
 
         The guardrail query is the pre-rewrite English seed retrieval query
@@ -327,8 +336,7 @@ class LocalRetrieverExecutor(RagRetrievalContext):
 
         Also runs alternate-query fanout and de-duplicates added chunks by id.
 
-        Returns:
-            (docs, top_k_orig_query_en, top_k_post_rewrite_query_en)
+        Returns documents, counters, and only successfully executed alternates.
         """
         query_language = self._query_language_label(mySession)
         self.pretty.write(
@@ -349,10 +357,12 @@ class LocalRetrieverExecutor(RagRetrievalContext):
         _t_vec = time.perf_counter()
         vector_kwargs = self._vector_kwargs(mySession)
 
+        self.pretty.write("I", "Chroma", f"Query: {primary_query!r}", color=YELLOW)
         hits_final: list[Any] = self.vector_store.similarity_search_with_score(
             primary_query,
             **vector_kwargs,
         )
+        OrchestratorMessages.record_retrieval_query(mySession, primary_query)
         vector_docs_final = self.chatContext.annotate_chunks(hits_final)
         for doc in vector_docs_final:
             doc.metadata["retriever_sources"] = "Vector"
@@ -362,6 +372,9 @@ class LocalRetrieverExecutor(RagRetrievalContext):
         top_k_post_rewrite_query_en: int = len(vector_docs_final)
 
         if use_guardrail:
+            self.pretty.write(
+                "I", "Chroma", f"Guardrail query: {guardrail_query!r}", color=YELLOW
+            )
             try:
                 # Guardrail leg mirrors indexed retrievers: fuse final-query and
                 # pre-rewrite English seed-retrieval-query hits so retrieval
@@ -370,6 +383,7 @@ class LocalRetrieverExecutor(RagRetrievalContext):
                     guardrail_query,
                     **vector_kwargs,
                 )
+                OrchestratorMessages.record_retrieval_query(mySession, guardrail_query)
                 vector_docs_seed = self.chatContext.annotate_chunks(hits_seed)
                 for doc in vector_docs_seed:
                     doc.metadata["retriever_sources"] = "Vector"
@@ -397,11 +411,18 @@ class LocalRetrieverExecutor(RagRetrievalContext):
             f"stop  vector similarity_search n={len(vector_docs)} elapsed={time.perf_counter() - _t_vec:.3f}s",
         )
 
+        executed_alternates: list[str] = []
         if alternate_queries:
             existing_ids: set[str] = {
                 str(doc.metadata.get("id", doc.page_content)) for doc in vector_docs
             }
             for query_index, alt_query in enumerate(alternate_queries, start=1):
+                self.pretty.write(
+                    "I",
+                    "Chroma",
+                    f"Alternate query {query_index}: {alt_query!r}",
+                    color=YELLOW,
+                )
                 try:
                     alt_hits: list[Any] = (
                         self.vector_store.similarity_search_with_score(
@@ -409,6 +430,8 @@ class LocalRetrieverExecutor(RagRetrievalContext):
                             **vector_kwargs,
                         )
                     )
+                    executed_alternates.append(alt_query)
+                    OrchestratorMessages.record_retrieval_query(mySession, alt_query)
                     alt_docs = self.chatContext.annotate_chunks(alt_hits)
                     for doc in alt_docs:
                         doc_id = str(doc.metadata.get("id", doc.page_content))
@@ -423,7 +446,7 @@ class LocalRetrieverExecutor(RagRetrievalContext):
                         f"Alternate query {query_index} vector search failed: {alt_exc}",
                     )
 
-        if DebugHelper.check_session(mySession, 10):
+        if DebugHelper.check_session(mySession, 1000):
             self._print_chroma_debug(vector_docs)
         self.pretty.write(
             "O",
@@ -431,7 +454,12 @@ class LocalRetrieverExecutor(RagRetrievalContext):
             f"Querying Chroma DB query returned {len(vector_docs)} chunks",
         )
 
-        return vector_docs, top_k_orig_query_en, top_k_post_rewrite_query_en
+        return VectorStageResult(
+            vector_docs=vector_docs,
+            top_k_orig_query_en=top_k_orig_query_en,
+            top_k_post_rewrite_query_en=top_k_post_rewrite_query_en,
+            alternate_queries=executed_alternates,
+        )
 
     @staticmethod
     def _mode_flags_for_local_retrievers(
@@ -508,7 +536,7 @@ class LocalRetrieverExecutor(RagRetrievalContext):
                 bm25_enabled,
                 bm25_weight,
                 self.bm25_retriever,
-                10,
+                1000,
                 self._print_bm25_debug,
             ),
             (
@@ -516,7 +544,7 @@ class LocalRetrieverExecutor(RagRetrievalContext):
                 graph_enabled,
                 graph_weight,
                 self.graph_retriever,
-                30,
+                3000,
                 self._print_graph_debug,
             ),
             (
@@ -524,7 +552,7 @@ class LocalRetrieverExecutor(RagRetrievalContext):
                 regex_enabled,
                 regex_weight,
                 self.regex_retriever,
-                30,
+                3000,
                 self._print_regex_debug,
             ),
         ]

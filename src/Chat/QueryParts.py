@@ -12,14 +12,16 @@ from InquirerPy.validator import ValidationError  # type: ignore[attr-defined]
 
 from AI.TokenBudget import TokenBudget
 from Chat.ContextSummarizer import ContextSummarizer
-from Chat.QueryCommandMetadata import (_ASK_DIRECT_VALUE_TOKENS,
-                                       _FLOW_SWITCH_TO_SESSION_ATTR,
-                                       _FRIENDLY_TOKEN_MAP,
-                                       _PARSER_ONLY_TOKENS,
-                                       _SET_DIRECT_VALUE_TOKENS,
-                                       _SETTINGS_LAYOUT)
-from Chat.QueryCommandMetadata import COMMAND_SPECS as _COMMAND_SPECS
-from Chat.QueryCommandMetadata import EXTRA_TOKENS
+from Chat.Query.QueryCommandMetadata import (_ASK_DIRECT_VALUE_TOKENS,
+                                             _FLOW_SWITCH_TO_SESSION_ATTR,
+                                             _FRIENDLY_TOKEN_MAP,
+                                             _PARSER_ONLY_TOKENS,
+                                             _SET_DIRECT_VALUE_TOKENS,
+                                             _SETTINGS_LAYOUT)
+from Chat.Query.QueryCommandMetadata import COMMAND_SPECS as _COMMAND_SPECS
+from Chat.Query.QueryCommandMetadata import EXTRA_TOKENS
+from Chat.Query.QueryRewriteMode import resolve_rewrite_mode
+from Chat.Query.ReferentResolver import ReferentResolver
 from Chat.QueryPartsProtocol import QueryPartsContext
 from Chat.QuerySettingsPresenter import QuerySettingsPresenter
 from Chat.RAGChatImpl import RAGChatImpl
@@ -87,6 +89,24 @@ class QuerySettingsPicker:
         spec = self.COMMAND_SPECS.get(tok, {})
 
         mode = spec.get("mode", "normal")
+
+        if tok == "enable_query_rewrite":
+            choice = pick_value(
+                inquirer,
+                message="Choose query rewriting:",
+                choices=[
+                    Choice(name="Salient referents only", value="salient"),
+                    Choice(
+                        name="Salient referents + latest-answer fallback",
+                        value="salient_fallback",
+                    ),
+                    Choice(name="No query rewrite", value="off"),
+                    Choice(name="Latest-answer rewrite only", value="last_answer"),
+                ],
+                default=resolve_rewrite_mode(self.cfg, s),
+            )
+            self._set(tok, str(choice))
+            return
 
         if mode == "summary_length":
             choice = pick_value(
@@ -158,7 +178,7 @@ class QuerySettingsPicker:
             choice = pick_value(
                 inquirer,
                 message="Choose orchestration flow:",
-                choices=self.allowed_orchestration_flows,
+                choices=self._orchestration_flow_choices(),
                 default=s.orchestrator_flow or self._default_orchestration_flow(),
             )
             self.applyOrchestrationFlowDefaults(choice)
@@ -259,7 +279,7 @@ class QuerySettingsPicker:
             return
 
         if tok == "collection":
-            collection = self.collectionPicker.pick_collection()
+            collection = self.collectionPicker.pick_collection(s.collection_name)
             if collection is None:
                 return
             if s.collection_name:
@@ -373,6 +393,8 @@ class QuerySettingsPicker:
             expected_type = spec.get("type", "str")
             attr = spec.get("attr")
             current = getattr(s, attr, None) if attr else None
+            if tok in ("referent_confidence_threshold", "referent_ambiguity_margin"):
+                current = self.session_values()[tok]
 
             # For override attributes, show override vs auto info
             if tok == "max_output_tokens":
@@ -397,6 +419,13 @@ class QuerySettingsPicker:
                 try:
                     if tok in ("summary_temperature", "chunk_overlap"):
                         ContextSummarizer.validate_setting(tok, text)
+                    if tok in (
+                        "referent_confidence_threshold",
+                        "referent_ambiguity_margin",
+                    ):
+                        ReferentResolver.validate_setting(
+                            tok.removeprefix("referent_"), text
+                        )
                     self._validate_raw_for_type(text, expected_type)
                     return True
                 except ValueError as e:
@@ -508,93 +537,20 @@ class QueryParts(
             self.cfg, list(self.allowed_orchestration_flows) or None
         )
 
+    def _orchestration_flow_choices(self) -> list[Any]:
+        flow_map = FlowConfig.load_flow_map(self.cfg)
+        choices: list[Any] = []
+        for flow_name in self.allowed_orchestration_flows:
+            explanation = str(
+                flow_map.get(flow_name, {}).get("explanation", "")
+            ).strip()
+            label = f"{flow_name} — {explanation}" if explanation else flow_name
+            choices.append(Choice(name=label, value=flow_name))
+        return choices
+
     # ——— Utility: type casting ———
 
     # ——— Printing current values ———
-
-    # Shared display hierarchy for startup values, show? and help?.
-    _SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
-        "Chat settings": {
-            "Debug": ("debug_level", "debug_mode"),
-            "Chat Context": (
-                "use_chat_context",
-                "history_keep",
-                "history_prune",
-                "rewrite_context",
-                "topic_summary",
-            ),
-            "Talk with": ("collection", "chat_name"),
-            "File Input": ("file", "path", "metadata", "file_cap"),
-            "Visual": ("mark_text",),
-            "Response": ("preferred_response_language",),
-            "Commands": ("help",),
-        },
-        "Summarize settings": {
-            "Summary": ("summary_length", "summary_temperature", "chunk_overlap"),
-        },
-        "Retrieval settings": {
-            "Retrieval strategy": ("strategy",),
-            "Strategy overrides": (),
-            "LLM": ("temperature", "top_p", "top_k"),
-            "Retriever tuning": ("fetch_k", "context_chunks", "threshold"),
-            "Retriever weights": (
-                "vector_weight",
-                "bm25_weight",
-                "graph_weight",
-                "regex_weight",
-                "web_weight",
-            ),
-            "Context/session": (
-                "file_cap",
-                "use_chat_context",
-                "history_keep",
-                "history_prune",
-                "rewrite_context",
-                "topic_summary",
-            ),
-            "Output": ("max_output_tokens", "context_size", "terminal_line_size"),
-            "API passthrough": ("extra_ollama_options", "ollama_top_level_params"),
-            "Web": (
-                "web_search",
-                "fetch_page_content",
-                "web_fetch_k",
-                "bm25_pre_filter",
-                "cosine_pre_filter",
-                "web_rerank_threshold",
-            ),
-        },
-        "Orchestration settings": {
-            "Orchestration strategy": ("orchestrator_flow",),
-            "Orchestrator overrides": (),
-            "Confidence": ("confidence_evaluation",),
-            "Flow selectors": (
-                "force_retrieve_mode",
-                "main_query_source",
-                "secondary_query_source",
-                "rerank_query_source",
-                "retrieval_language",
-                "rerank",
-            ),
-            "Flow stages": (
-                "secondary_query",
-                "per_language_indexed_query",
-                "indexed_translate",
-                "indexed_wordnet",
-                "orig_lang_vector",
-                "vector_alternates",
-            ),
-            "Flow retrievers": ("vector", "bm25", "graph", "regex"),
-            "Flow runtime": (
-                "query_rewrite",
-                "keyword_action_splitter",
-                "pronoun_subst",
-                "rerank_stage",
-                "low_score_fallback",
-                "low_recall_rescue",
-                "grounding",
-            ),
-        },
-    }
 
     def _print_settings(
         self, content: dict[str, Any], *, descriptions: bool = False
@@ -718,6 +674,9 @@ class QueryParts(
             self._print_metadata_filters()
             return
 
+        if tok == "enable_query_rewrite":
+            print(f"[query_rewrite] {resolve_rewrite_mode(self.cfg, s)}")
+            return
         if tok.startswith("enable_") and hasattr(s, tok):
             print(f"[{tok}] {getattr(s, tok)}")
             return
@@ -851,7 +810,7 @@ class QueryParts(
                         pick_value(
                             inquirer,
                             message="Choose orchestration flow defaults:",
-                            choices=self.allowed_orchestration_flows,
+                            choices=self._orchestration_flow_choices(),
                             default=(
                                 current_flow
                                 if current_flow in self.allowed_orchestration_flows
@@ -917,7 +876,7 @@ class QueryParts(
             "bm25": "Enable the BM25 local retriever leg.",
             "graph": "Enable the graph local retriever leg.",
             "regex": "Enable the regex local retriever leg.",
-            "query_rewrite": "Enable query rewriting for this flow.",
+            "query_rewrite": "Choose salient, salient_fallback, last_answer or off; true/false remain supported.",
             "keyword_action_splitter": "Split local retrieval needs/keywords from answer operations; web and history stay unchanged.",
             "pronoun_subst": "Enable pronoun referent substitution during rewriting.",
             "rerank_stage": "Set baseline reranking; the session rerank switch can override it per turn.",

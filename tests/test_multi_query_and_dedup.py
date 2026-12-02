@@ -17,7 +17,7 @@ import re
 import sys
 import textwrap
 import types
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -51,7 +51,6 @@ class StubConfig:
             "_MULTI_QUERY.LLM_PARAM.top_k": 40,
             "_MULTI_QUERY.LLM_PARAM.top_p": 0.95,
             "_MULTI_QUERY.LLM_PARAM.num_predict": 256,
-            "_MULTI_QUERY.LLM_PARAM.use_ollama_gpu": True,
         }
         if overrides:
             self._data.update(overrides)
@@ -89,11 +88,17 @@ class StubTokenBudget:
 
 
 class StubHelpers:
+    def __init__(self, endpoint_args: dict[str, Any] | None = None):
+        self.endpoint_args: dict[str, Any] = endpoint_args or {"OLLAMA_USES_GPU": True}
+
     def get_model_args(self, key: str) -> dict[str, str]:
         return {
             "MODEL": "mistral:7b",
             "PROMPT_QUERY_EXPAND": "_PROMPT_QUERY_EXPAND",
         }
+
+    def get_active_endpoint_args(self, model_role: str | None = None) -> dict[str, Any]:
+        return self.endpoint_args
 
 
 class StubSharedHelpers:
@@ -159,7 +164,7 @@ def _configure_llm(response: str = "", raise_exc: Exception | None = None) -> No
 
 def _extract_method(method_name: str) -> str:
     filename = (
-        "QueryNormalizer.py"
+        os.path.join("Query", "QueryExpansion.py")
         if method_name == "_generate_alternate_queries"
         else "RetrievalContextBuilder.py"
     )
@@ -205,7 +210,14 @@ class _RemoveShell:
 
 
 def _load_gen_func() -> Any:
-    ns: dict[str, Any] = {"Any": Any, "DebugHelper": _DebugHelper}
+    from AI.LLMOptions import build_sampling_options
+
+    ns: dict[str, Any] = {
+        "Any": Any,
+        "cast": cast,
+        "DebugHelper": _DebugHelper,
+        "build_sampling_options": build_sampling_options,
+    }
     exec(
         compile(_extract_method("_generate_alternate_queries"), _RAG_IMPL_SRC, "exec"),
         ns,
@@ -377,6 +389,15 @@ class TestGenerateAlternateQueries:
             "other",
         ]
 
+    def test_module_method_returns_distinct_variants(self):
+        from Chat.Query.QueryNormalizer import QueryNormalizer
+
+        _configure_llm(json.dumps(["query", "alternative", " ALTERNATIVE ", "other"]))
+        shell = _GenShell()
+        assert QueryNormalizer._generate_alternate_queries(
+            shell, "query", StubSession()
+        ) == ["alternative", "other"]
+
     def test_non_string_variant_is_not_coerced_to_a_query(self):
         _configure_llm(json.dumps(["alternative", {"query": "bad"}]))
         shell = _GenShell()
@@ -434,16 +455,18 @@ class TestGenerateAlternateQueries:
 
     def test_gpu_disabled_adds_num_gpu_zero(self):
         _configure_llm('["v1"]')
-        shell = _GenShell({"_MULTI_QUERY.LLM_PARAM.use_ollama_gpu": False})
+        shell = _GenShell()
+        shell.helperInstance.endpoint_args = {"OLLAMA_USES_GPU": False}
         shell._generate_alternate_queries("test query", StubSession())
-        opts = _llm_config["last_kwargs"].get("ollama_options", {})
+        opts = _llm_config["last_kwargs"].get("options", {})
         assert opts.get("num_gpu") == 0
 
     def test_gpu_enabled_no_num_gpu_key(self):
         _configure_llm('["v1"]')
-        shell = _GenShell({"_MULTI_QUERY.LLM_PARAM.use_ollama_gpu": True})
+        shell = _GenShell()
+        shell.helperInstance.endpoint_args = {"OLLAMA_USES_GPU": True}
         shell._generate_alternate_queries("test query", StubSession())
-        opts = _llm_config["last_kwargs"].get("ollama_options", {})
+        opts = _llm_config["last_kwargs"].get("options", {})
         assert "num_gpu" not in opts
 
     def test_llm_call_receives_correct_params(self):

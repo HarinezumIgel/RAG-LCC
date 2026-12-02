@@ -454,7 +454,7 @@ class TestInstalledInventoryAlignment:
         class _Cfg:
             def __init__(self):
                 self.mapping = {
-                    "DEBUG_LEVEL": "10",
+                    "DEBUG_LEVEL": "1000",
                     "_LEET_MAP": {},
                     "_CONFUSABLES": {},
                     "_SPACY_MODELS_BY_ACTIVE_LANGUAGE": {

@@ -12,7 +12,6 @@ from Commons.SingletonMixin import SingletonMixin
 from Config.Config import Config
 from Gui.Colors import BRIGHT_BLUE, BRIGHT_RED, CYAN, GREEN, RESET
 from Gui.PrettyWriter import PrettyWriter
-from Gui.Symbols import Symbols
 from Helpers.DebugHelper import DebugHelper
 from Helpers.Helpers import Helpers
 
@@ -164,11 +163,13 @@ class Accumulator(SingletonMixin):
         return bool(human_review), depth_filtered, breadth_hits
 
     # ----------------- DEBUG OUTPUT -----------------
-    def _show_raw_results_for_debug(self) -> None:
+    def _show_raw_results_for_debug(self, stage: str) -> None:
         """
         Print all raw results for debugging purposes.
         """
-        self.pretty.write("D", "KeyWrdChk Debug", "Showing ALL raw hits (debug >= 40)")
+        self.pretty.write(
+            "D", "KeyWrdChk Debug", f"{stage}: Showing ALL raw hits (debug >= 4000)"
+        )
         header: str = f"{'Phrase':<24} {'Algo':<18} {'Score':<10} {'Threshold':<10}"
         self.pretty.write("D", "KeyWrdChk Debug", header)
         for r in self.raw_results:
@@ -184,8 +185,8 @@ class Accumulator(SingletonMixin):
         Show accumulated results for all chunks and decide if human review is required.
         Returns (human_review_required, phrase_table).
         """
-        if DebugHelper.check(self.cfg, 40):
-            self._show_raw_results_for_debug()
+        if DebugHelper.check(self.cfg, 4000):
+            self._show_raw_results_for_debug(stage)
 
         compliance_config_slot: str = self.helpers.get_compliance_config_slot(stage)
         required_depth: int = self.cfg.get_int(
@@ -229,11 +230,30 @@ class Accumulator(SingletonMixin):
             (len(a) for a in merged_phrase_hits.values()), default=0
         )
 
-        final_human_review: bool = bool(phrase_table)
+        if self.cfg.get_bool("_BANNED_DETECT.SHOW_ONLY_TRIGGERING_RESULTS", True):
+            display_rows: list[InternalResult] = self._get_triggering_results(
+                depth_trigger,
+                breadth_trigger,
+                merged_phrase_hits,
+                required_breadth,
+            )
+            display_phrase_table = self._consolidate_to_one_row(
+                display_rows,
+                required_depth,
+                required_breadth,
+                stage,
+                score_rows=display_rows,
+            )
+        else:
+            display_phrase_table = phrase_table
+
+        final_human_review: bool = bool(display_phrase_table)
         warn_flag: bool = depth_trigger or breadth_trigger
         if final_human_review:
             if DebugHelper.level(self.cfg) > 0:
-                self._show_results(phrase_table, algos_to_process, warn_flag)
+                self._show_results(
+                    display_phrase_table, algos_to_process, warn_flag, stage
+                )
 
         if DebugHelper.level(self.cfg) > 0:
             self._print_ensemble_messages(
@@ -243,9 +263,10 @@ class Accumulator(SingletonMixin):
                 required_depth,
                 effective_breadth_score_hits,
                 required_breadth,
+                stage,
             )
 
-        y: List[ResultsForPrint] = self._decompose_score_str(phrase_table)
+        y: List[ResultsForPrint] = self._decompose_score_str(display_phrase_table)
 
         # Snapshot for MD formatting (consumed by RAGChatService)
         self.last_phrase_table_for_md = list(y)
@@ -256,6 +277,7 @@ class Accumulator(SingletonMixin):
             "required_depth": required_depth,
             "effective_breadth": effective_breadth_score_hits,
             "required_breadth": required_breadth,
+            "algo_order": self._summary_algo_order(algos_to_process)[2],
         }
 
         # Cleanup internal buffers so accumulator can be reused
@@ -265,6 +287,62 @@ class Accumulator(SingletonMixin):
         self.per_chunk_phrase_hits.clear()
 
         return (breadth_trigger or depth_trigger), y
+
+    def _get_triggering_results(
+        self,
+        depth_trigger: bool,
+        breadth_trigger: bool,
+        merged_phrase_hits: Dict[str, Set[str]],
+        required_breadth: int,
+    ) -> list[InternalResult]:
+        """Return the smallest evidence set that supports a complete trigger."""
+        relevant: list[InternalResult] = []
+
+        if depth_trigger:
+            best_by_algo: dict[str, InternalResult] = {}
+            for result in self.raw_results:
+                if (
+                    not result.algo
+                    or result.score is None
+                    or result.threshold is None
+                    or result.score < result.threshold
+                ):
+                    continue
+                previous = best_by_algo.get(result.algo)
+                score_ratio = (
+                    result.score / result.threshold
+                    if result.threshold > 0
+                    else result.score
+                )
+                if previous is None:
+                    best_by_algo[result.algo] = result
+                    continue
+                previous_ratio = previous.score
+                if (
+                    previous.score is not None
+                    and previous.threshold is not None
+                    and previous.threshold > 0
+                ):
+                    previous_ratio = previous.score / previous.threshold
+                if previous_ratio is None or score_ratio > previous_ratio:
+                    best_by_algo[result.algo] = result
+            relevant.extend(best_by_algo.values())
+
+        if breadth_trigger:
+            breadth_phrases = {
+                phrase
+                for phrase, algos in merged_phrase_hits.items()
+                if len(algos) >= required_breadth
+            }
+            relevant.extend(
+                result
+                for result in self.raw_results
+                if result.phrase in breadth_phrases
+                and result.score is not None
+                and result.score > 0
+            )
+
+        return relevant
 
     # ----------------- helper 1 -----------------
     def _prepare_merged_data(
@@ -331,7 +409,7 @@ class Accumulator(SingletonMixin):
         ]
 
         if not threshold_exceeded_to_show and phrases_with_enough_breadth:
-            if DebugHelper.check(self.cfg, 40):
+            if DebugHelper.check(self.cfg, 4000):
                 self.pretty.write(
                     "D",
                     "KeyWrdChk Debug",
@@ -419,7 +497,9 @@ class Accumulator(SingletonMixin):
         """
         Pad text for display, accounting for visible width.
         """
-        visible: int = sum(wcwidth.wcwidth(c) for c in text)
+        visible: int = wcwidth.wcswidth(text)
+        if visible < 0:
+            visible = sum(max(0, wcwidth.wcwidth(c)) for c in text)
         pad: int = max(0, width - visible)
         if align == "left":
             return text + " " * pad
@@ -463,26 +543,24 @@ class Accumulator(SingletonMixin):
         phrase_table: dict[str, dict[str, Any]],
         algos_to_process: OrderedDict[str, bool],
         warn_flag: bool,
+        stage: str,
     ):
         """
         Print phrase-level results table for compliance checks.
         """
-        user_order: list[str] = list(algos_to_process.keys())
-        if self.levenshtein in user_order:
-            user_order.remove(self.levenshtein)
-        remaining: list[str] = [a for a in self.default_algos if a not in user_order]
-        all_algos: list[str] = user_order + remaining
+        user_order, remaining, all_algos = self._summary_algo_order(algos_to_process)
 
         phrase_w: int = 30
         meta_w: int = 14
         col_w: int = 22
-        value_w: int = col_w - 1  # 1 char reserved for the fail marker
 
         header: str = self._summary_header(
             user_order, remaining, all_algos, phrase_w, meta_w, col_w
         )
         level: str = "W" if warn_flag else "O"
-        self.pretty.write(level, "KeyWrdChk Summary", header, max_line_length=999)
+        self.pretty.write(
+            level, "KeyWrdChk Summary", f"{stage}: {header}", max_line_length=999
+        )
 
         for phrase in sorted(phrase_table.keys(), key=str.lower):
             algo_map: dict[str, Any] = phrase_table[phrase]
@@ -494,10 +572,20 @@ class Accumulator(SingletonMixin):
                 self._format_colored_meta(meta_obj, meta_w),
             ]
             for algo in all_algos:
-                parts.append(self._summary_cell(algo_map.get(algo, "-/-"), value_w))
+                parts.append(self._summary_cell(algo_map.get(algo, "-/-"), col_w))
             self.pretty.write(
-                "W", "KeyWrdChk Summary", " ".join(parts), max_line_length=999
+                "W",
+                "KeyWrdChk Summary",
+                " " * len(f"{stage}: ") + " ".join(parts),
+                max_line_length=999,
             )
+
+    def _summary_algo_order(
+        self, algos_to_process: OrderedDict[str, bool]
+    ) -> tuple[list[str], list[str], list[str]]:
+        user_order = [a for a in algos_to_process if a != self.levenshtein]
+        remaining = [a for a in self.default_algos if a not in user_order]
+        return user_order, remaining, user_order + remaining
 
     def _summary_header(
         self,
@@ -512,23 +600,15 @@ class Accumulator(SingletonMixin):
         last_algo: str | None = all_algos[-1] if all_algos else None
         header_parts: list[str] = [
             self._pad_display("Phrase", phrase_w, align="left"),
-            self._pad_display("dpt / brth", meta_w, align="left"),
+            self._pad_display("dpt  / brth", meta_w, align="left"),
         ]
         for algo in user_order:
             algo_alias: str = self.helpers.get_label_alias(algo)
-            label: str = (
-                algo_alias
-                if algo == last_algo
-                else f"{algo_alias} {Symbols.sym_arrow()}"
-            )
+            label: str = algo_alias if algo == last_algo else f"{algo_alias} =>"
             header_parts.append(self._pad_display(label, col_w, align="left"))
         for algo in remaining:
             algo_alias: str = self.helpers.get_label_alias(algo)
-            label: str = (
-                algo_alias
-                if algo == last_algo
-                else f"{algo_alias} {Symbols.sym_fail()} "
-            )
+            label: str = algo_alias if algo == last_algo else f"{algo_alias} [X]"
             header_parts.append(self._pad_display(label, col_w, align="left"))
         return " ".join(header_parts)
 
@@ -556,18 +636,17 @@ class Accumulator(SingletonMixin):
                 depth_count=0, depth_req=0, breadth_count=0, breadth_req=0
             )
 
-    def _summary_cell(self, raw: ResultsForPrint | str, value_w: int) -> str:
+    def _summary_cell(self, raw: ResultsForPrint | str, width: int) -> str:
         """Build one colored per-algo cell for the phrase summary table."""
         score_str: str = raw.score_str if isinstance(raw, ResultsForPrint) else raw
         if score_str.startswith("*"):
-            marker, value, cell_color = "*", score_str[1:], BRIGHT_BLUE
+            cell_color = BRIGHT_BLUE
         else:
-            marker, value = " ", score_str
             if score_str == "Disabled":
                 cell_color = CYAN
             else:
                 cell_color = BRIGHT_RED if score_str != "-/-" else GREEN
-        return f"{cell_color}{marker}{self._pad_display(value, value_w, align='left')}{RESET}"
+        return f"{cell_color}{self._pad_display(score_str, width, align='left')}{RESET}"
 
     # ----------------- helper 4 (messages) -----------------
     def _print_ensemble_messages(
@@ -578,19 +657,20 @@ class Accumulator(SingletonMixin):
         required_depth: int,
         effective_breadth_score_hits: int,
         required_breadth: int,
+        stage: str,
     ) -> None:
         """Print summary messages for depth and breadth triggers."""
         depth_icon: str = "W" if depth_trigger else "O"
         depth_color: str = BRIGHT_RED if depth_trigger else GREEN
         depth_msg: str = (
-            f"{effective_depth_pass_hits} algos passed threshold vs. required {required_depth}"
+            f"{stage}: {effective_depth_pass_hits} algos passed threshold vs. required {required_depth}"
         )
         self.pretty.write(depth_icon, "KeyWrdChk Depth", depth_msg, color=depth_color)
 
         breadth_icon: str = "W" if breadth_trigger else "O"
         breadth_color: str = BRIGHT_RED if breadth_trigger else GREEN
         breadth_msg: str = (
-            f"{effective_breadth_score_hits} algos had a score vs. required {required_breadth}"
+            f"{stage}: {effective_breadth_score_hits} algos had a score vs. required {required_breadth}"
         )
         self.pretty.write(
             breadth_icon, "KeyWrdChk Breadth", breadth_msg, color=breadth_color
@@ -634,7 +714,7 @@ class Accumulator(SingletonMixin):
         # Results table (only when phrases were detected)
         if self.last_phrase_table_for_md:
             by_phrase: Dict[str, List[ResultsForPrint]] = defaultdict(list)
-            algo_order: list[str] = []
+            algo_order: list[str] = list(s["algo_order"])
             for r in self.last_phrase_table_for_md:
                 by_phrase[r.phrase].append(r)
                 if r.algo and r.algo not in algo_order:
@@ -731,6 +811,8 @@ class Accumulator(SingletonMixin):
         required_depth: int,
         required_breadth: int,
         stage: str = "",
+        *,
+        score_rows: list[InternalResult] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """
         Consolidate phrase-level results into a single row for presentation.
@@ -743,7 +825,7 @@ class Accumulator(SingletonMixin):
         compliance_config_slot: str = self.helpers.get_compliance_config_slot(stage)
         raw: Any = self.cfg.get(f"{compliance_config_slot}.PIPELINE.ALGOS_TO_PROCESS")
         algos_to_process: OrderedDict[str, bool] = self.helpers.make_ordered_dict(raw)
-        for r in self.raw_results:
+        for r in self.raw_results if score_rows is None else score_rows:
             if r.algo is None:
                 continue
             if r.score is not None:

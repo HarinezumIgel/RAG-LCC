@@ -38,7 +38,6 @@ class StubConfig:
                         "PROVIDER": "vllm",
                         "BASE_URL": "http://localhost:8000/v1/chat/completions",
                         "STREAMING_REQ": True,
-                        "USE_GPU": True,
                     }
                 }
             }
@@ -82,8 +81,8 @@ def test_get_active_endpoint_args_uses_active_endpoint_impl(
 @pytest.mark.parametrize(
     ("endpoint", "expected"),
     [
-        ("ollama", "qwen2.5:14b"),
-        ("vllm", "openai/qwen2_5_14b_instruct"),
+        ("ollama", "qwen2.5:7b"),
+        ("vllm", "openai/qwen2_5_7b_instruct"),
     ],
 )
 def test_judge_model_resolves_for_active_endpoint(endpoint: str, expected: str) -> None:
@@ -105,7 +104,7 @@ def test_judge_model_resolves_for_active_endpoint(endpoint: str, expected: str) 
     assert args["model_name"] == expected
     assert args["LICENSE"] == "Apache-2.0"
     assert args["LICENSE_URL"] == (
-        "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct/resolve/main/LICENSE"
+        "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/resolve/main/LICENSE"
     )
     assert args["USED_BY"] == ["RAGChat", "RAGChatService"]
     assert args["TOKEN_BUDGET_RESERVED_OUTPUT"] == 256

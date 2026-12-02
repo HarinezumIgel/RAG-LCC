@@ -6,6 +6,141 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [Released] — 2026-12-02
+
+### Changed - Ungrounded summaries
+
+- Show generated summaries with an unverified warning when no source passage
+  matches, instead of replacing them with a grounding failure message.
+
+### Fixed - Source link heading
+
+- Label original, unhighlighted document links as **Sources**, reserving
+  **Marked sources** for highlighted documents. Link expiry notices are unchanged.
+
+### Fixed - Existing collection lookup
+
+- RAGChat and RAGChatService abort during startup if the configured document
+  collection does not exist, including case-only typos, instead of silently
+  creating empty Chroma collections inside an existing directory.
+  Per-query lookups remain existing-only. RAGLoad and chat-history storage
+  retain their collection-creation paths.
+- After startup, a missing collection fails only the current turn: the CLI
+  returns to its prompt and the service returns a recoverable warning, allowing
+  the user to select an existing collection and retry.
+- Apply RAGChatService CLI overrides before importing service components, so
+  startup validation checks the requested collection rather than the default.
+
+### Changed - Query rewrite diagrams
+
+- Align the shared rewrite and ENGLISH_ALL_MULTILEG diagrams with current
+  reference-resolution gates, splitter validation and narrow fallback checks.
+- Document whitespace-normalized entity grounding and self-contained split
+  questions; regenerate the affected PNG diagrams locally.
+
+### Added and fixed - PDF and Markdown picture OCR extraction
+
+- Extract text from embedded PDF pictures and referenced local Markdown images
+  with Tesseract. Store separate OCR chunks with source-location metadata for
+  retrieval and grounding; normalization and masking also apply to OCR text.
+- Show a separate embedded-picture OCR page counter and the current physical
+  page/picture while OCR runs, instead of leaving the completed text-extraction
+  counter as the last visible progress line.
+- Reuse available printed page labels for embedded-picture OCR chunks while
+  retaining physical page numbers for grounding. Re-ingest affected PDFs to
+  update existing chunks; pages without an available label use the physical index.
+
+### Added - RAGChat terminal clear command
+
+- Use `clear:` in the RAGChat CLI to clear visible terminal output without
+  ending or resetting the chat. This command is not available in RAGChatService.
+
+### Fixed - Query rewrite
+
+- Recognize narrow hyphenated identifiers containing digits, such as
+  `manual-dut2-pro`, as complete subjects and history mentions even when spaCy
+  splits them into adjectives. Later singular references can resolve to the
+  full name; equally plausible identifiers still require clarification.
+- At Query Rewrite debug level 2900, report whether the original query contains
+  recognized technical identifiers and list their literal names alongside the
+  unchanged spaCy token analysis.
+- Reject rewrite responses with invalid fields (for example a text or
+  out-of-range `confidence`, an unexpected `null`, or a blank standalone
+  rewrite) with a warning and keep the original query.
+- Possessives and reflexives bound in the question itself, such as "Do hedgehogs
+  clean their spines?", no longer count as unresolved references.
+- Expanded English groups read "cats, dogs and fish"; rewrite prompt grammar and
+  examples were corrected.
+- The subject-resolution prompt can be selected per rewrite model role with
+  `PROMPT_SUBJECT_QUERY_RESOLUTION`.
+
+### Changed - Architecture and query-flow documentation
+
+- Refresh the diagrams and descriptions to match how follow-up questions use
+  conversation history and continue through retrieval.
+
+### Changed - Follow-up questions
+
+- Improve follow-up handling by using relevant recent conversation details
+  when a question refers to an earlier subject.
+- If a follow-up could refer to more than one earlier subject, ask the user
+  to choose instead of guessing, then continue the original question.
+- Let users choose whether follow-ups use recent context, the latest answer,
+  or no rewriting.
+
+### Changed - Structured summary failure hint
+
+- Preserve the parsing or schema error for invalid structured summaries and
+  suggest `summary_length=short`, a possible output-token limit, and backend
+  `finish_reason` and schema checks. Truncation is not assumed to be the cause.
+
+### Fixed - RAGChat configuration warning
+
+- Define the CLI default for `SHOW_CLI_LIKE_ALGO_RESULTS` as `False`; the
+  service retains its `True` override.
+
+### Changed - Retrieval orchestration debug output
+
+- Show orchestration progress and indexed-query diagnostics when debug level
+  2800 is selected by the session's comparison mode. Warnings, errors and
+  confidence tracking remain active when the level is not selected.
+
+### Changed - Clarification and settings display
+
+- Show clarification reasons on a new line without a blank line and group query-rewrite
+  settings separately from chat-history settings, including the rewrite switch.
+- Distinguish invalid rewrite output from a missing referent, and log the
+  rejected reference-resolution fields at query-rewrite debug level.
+- Include the proposed rewrite when unsupported words cause it to be rejected.
+- Display query-rewrite diagnostics and results in brown or bright brown.
+
+### Fixed - Answer display
+
+- Preserve the rendered-query code block in the terminal and distinguish the
+  generated answer in API clients with a Markdown blockquote.
+
+### Changed - Debug level numbering
+
+- Multiply every nonzero debug level by 100 (for example, Standard 30 is now
+  3000). Existing configuration, CLI and API values must be updated; `0`
+  remains silent.
+
+### Changed - Markdown debug logging
+
+- Add a `Markdown` debug level at 15000 to enable `markdown_it` DEBUG output
+  independently of lower debug levels, including when debug settings change
+  during a session.
+
+## [Released] — 2026-11-21
+
+### Changed - Ollama GPU configuration documentation
+
+- Clarify `_MODELS["ollama"]["_OLLAMA"].OLLAMA_USES_GPU` as the central switch
+  for Ollama LLM generation calls: `False` sends `num_gpu=0` and `True` leaves
+  placement to the Ollama server.
+- Document that vLLM ignores `OLLAMA_USES_GPU` and that embedding/reranking
+  device selection is controlled separately by `USE_CPU` and `EMBEDDER_BITS`.
+
 ## [Released] — 2026-11-20
 
 ### Fixed - Confidence for partially grounded answers
@@ -331,7 +466,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - CONFIGURATION_REFERENCE: lookup order matches `Config._load_from_constants()`
   and `CliOverridePolicy`; added `Config_ContextSummarizer` /
   `SUMMARY_WORD_LIMITS`, `_GROUNDING` relaxed keys, `_GROUNDING_MARKING`,
-  `_REGEX_INDEX` keys, `_CACHE_PATH_ABSOLUTE`, provider `PROVIDER` /
+  `_REGEX_INDEX` keys, provider `PROVIDER` /
   `REQUEST_TIMEOUT` / `MODEL_LICENSES_NOTE`, model `TAG` / `UPSTREAM_SOURCE`,
   debug levels 28/33, and API fields `file` / `path` / `summary_length` /
   `summary_temperature` / `chunk_overlap`; `_ACTIVE_*` defaults corrected.

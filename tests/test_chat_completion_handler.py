@@ -215,6 +215,30 @@ class StubChatter:
         return (self._run_returns, self._answer if self._run_returns else None)
 
 
+class FinalQueryBlockedChatter(StubChatter):
+    """Run the real final-query gate in place of retrieval for handler tests."""
+
+    cfg = StubConfig()
+
+    def __init__(self, ai_helpers):
+        super().__init__()
+        self.ai_helpers = ai_helpers
+
+    def run(self, session, *, apiChunkHandler=None, is_streaming=None):
+        from Chat.Query.QueryNormalizer import QueryNormalizer
+
+        host = types.SimpleNamespace(
+            aiHelpers=self.ai_helpers,
+            cfg=types.SimpleNamespace(get_bool=lambda *_args: False),
+            pretty=MagicMock(),
+            _log_final_query_check=MagicMock(),
+        )
+        assert QueryNormalizer._check_gates(host, session, session.query)
+        if apiChunkHandler is not None:
+            apiChunkHandler(session.clarification_response)
+        return True, session.clarification_response
+
+
 # ---------------------------------------------------------------------------
 # Helpers for async tests
 # ---------------------------------------------------------------------------
@@ -371,13 +395,13 @@ class TestChatCompletionRequest:
             final_chunks_to_llm="50",
             per_file_limit="3",
             max_tokens="1024",
-            debug_level="10",
+            debug_level="1000",
         )
         assert req.retriever_k == 200
         assert req.final_chunks_to_llm == 50
         assert req.per_file_limit == 3
         assert req.max_tokens == 1024
-        assert req.debug_level == 10
+        assert req.debug_level == 1000
 
     def test_string_float_coerced(self):
         """OpenWebUI sends custom params as strings — floats must be coerced."""
@@ -997,7 +1021,11 @@ class TestHandleRequest:
         answer="The answer.",
     ):
         if chatter is None:
-            chatter = StubChatter(run_returns=run_returns, answer=answer)
+            chatter = (
+                FinalQueryBlockedChatter(ai_helpers)
+                if isinstance(ai_helpers, StubAIHelpersBlock)
+                else StubChatter(run_returns=run_returns, answer=answer)
+            )
         if ai_helpers is None:
             ai_helpers = StubAIHelpers()
         if rag is None:
@@ -1112,11 +1140,50 @@ class TestHandleRequest:
         assert session.chunk_overlap == 0
 
     @pytest.mark.parametrize("stream", [False, True])
-    def test_markdown_table_reaches_openwebui_unchanged(self, stream, monkeypatch):
+    @pytest.mark.parametrize("with_rendered_query", [False, True])
+    def test_markdown_table_reaches_openwebui_unchanged(
+        self, stream, with_rendered_query, monkeypatch
+    ):
         monkeypatch.setenv("SERVE_RAGCHATSERVICE_GROUNDED_DOCS", "0")
         table = (
             "| Animal | Mammal |\n| --- | --- |\n" "| Hedgehogs | yes |\n| Fish | N/A |"
         )
+        if with_rendered_query:
+            from Chat.Chatter import Chatter
+            from markdown_it import MarkdownIt
+
+            session = types.SimpleNamespace(
+                effective_query="How heavy are camels?",
+                rewritten_query="How heavy are camels?",
+                retrieval_queries_used=[
+                    "How heavy are camels?",
+                    "Wie schwer sind Kamele?",
+                ],
+                keyword_action_split=types.SimpleNamespace(
+                    action_part="Create a Mermaid diagram.",
+                    answer_instruction="Using only the retrieved context, create a Mermaid diagram.",
+                ),
+                resolved_subject_query="How heavy are camels?",
+            )
+            rendered_query = (
+                "Complete user request:\ncreate a mermaid diagram\n\n"
+                "Self-contained answer instruction:\n"
+                "Using only the retrieved context, create a Mermaid diagram.\n\n"
+                "Requested operation to execute on the retrieved evidence:\n"
+                "Create a Mermaid diagram.\n\n"
+                "Resolved information subject:\nHow heavy are camels?"
+            )
+            table = (
+                Chatter._build_query_notice(
+                    object.__new__(Chatter),
+                    session,
+                    "create a mermaid diagram",
+                    rendered_query=rendered_query,
+                )
+                + table
+            )
+            tokens = MarkdownIt().parse(table)
+            assert not any(token.type == "html_block" for token in tokens)
 
         class MarkdownChatter(StubChatter):
             cfg = StubConfig()
@@ -1389,7 +1456,7 @@ class TestHandleRequest:
         assert body["choices"][0]["message"]["role"] == "assistant"
         assert body["model"] == "AnimalDocs"
 
-    def test_grounded_document_link_precedes_answer(self, monkeypatch):
+    def test_grounded_document_link_follows_answer(self, monkeypatch):
         monkeypatch.setenv("SERVE_RAGCHATSERVICE_GROUNDED_DOCS", "1")
         link_block = "[Grounded document](https://example.test/marked/source.pdf)\n\n"
         monkeypatch.setattr(
@@ -1403,9 +1470,62 @@ class TestHandleRequest:
 
         assert isinstance(response, JSONResponse)
         content = json.loads(response.body)["choices"][0]["message"]["content"]
-        assert content.startswith(link_block)
-        assert content.index("Grounded document") < content.index(
-            "The grounded answer."
+        assert content.index("The grounded answer.") < content.index(
+            "Grounded document"
+        )
+
+    @pytest.mark.parametrize(
+        ("supported", "isatty"), [(True, True), (False, True), (True, False)]
+    )
+    def test_service_marked_document_cli_link_is_usable(
+        self, monkeypatch, capsys, supported, isatty
+    ):
+        import Chat.MarkedDocsViewer as viewer
+        from Api.MarkedDocsService import marked_document_response
+        from Api.MarkedDocsStore import MarkedDocsStore
+        from urllib.parse import parse_qs, urlsplit
+
+        store = MarkedDocsStore()
+        written = []
+
+        class Recorder:
+            def write(self, *args, **kwargs):
+                written.append(args)
+                return "shown"
+
+        class MarkedChatter(StubChatter):
+            def run(self, session, *, apiChunkHandler=None, is_streaming=None):
+                session.marked_documents = [("Hedgehogs.pdf", b"marked contents")]
+                return True, "Answer"
+
+        monkeypatch.setattr(
+            "Api.ChatCompletionHandler.get_marked_docs_store", lambda: store
+        )
+        monkeypatch.setattr("Api.ChatCompletionHandler.PrettyWriter", Recorder)
+        monkeypatch.setattr(viewer, "supports_osc8", lambda: supported)
+        monkeypatch.setattr(viewer.sys.stdout, "isatty", lambda: isatty)
+
+        response = self._run_handle(_base_req(stream=False), chatter=MarkedChatter())
+
+        content = json.loads(response.body)["choices"][0]["message"]["content"]
+        url = content.split("](", 1)[1].split(")", 1)[0]
+        assert parse_qs(urlsplit(url).query)["token"] == [store.session_token]
+        output = capsys.readouterr().out
+        if supported and isatty:
+            assert output.endswith(
+                f"   \033]8;;{url}\033\\{url.partition('?')[0]}\033]8;;\033\\\n"
+            )
+        else:
+            assert output.endswith(f"   {url}\n")
+        assert all(store.session_token not in str(args) for args in written)
+        parts = urlsplit(url)
+        served = marked_document_response(
+            parts.path.rsplit("/", 1)[1], store, parse_qs(parts.query)["token"][0]
+        )
+        assert served.status_code == 200 and served.body == b"marked contents"
+        assert (
+            marked_document_response(parts.path.rsplit("/", 1)[1], store).status_code
+            == 404
         )
 
     def test_grounded_html_answer_link_is_included(self, monkeypatch):
@@ -1425,9 +1545,154 @@ class TestHandleRequest:
 
         content = json.loads(response.body)["choices"][0]["message"]["content"]
         assert link_block in content
-        assert content.index("Open formatted HTML answer") < content.index(
-            "The grounded answer."
+        assert content.index("The grounded answer.") < content.index(
+            "Open formatted HTML answer"
         )
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("trailing_newline", [False, True])
+    def test_response_sections_are_ordered_for_streaming_and_buffered(
+        self, stream, trailing_newline, monkeypatch
+    ):
+        from Chat.Chatter import AnswerMarkdownBox, Chatter
+        from Chat.ConfidenceEvaluator import AnswerConfidenceResult
+        from markdown_it import MarkdownIt
+
+        monkeypatch.setenv("SERVE_RAGCHATSERVICE_GROUNDED_DOCS", "0")
+        for module in ("Api.ChatCompletionHandler", "Api.ChatResponseStreamer"):
+            monkeypatch.setattr(
+                f"{module}.register_grounded_answer",
+                lambda *_: "\n\n[Grounded link](https://example.test/answer)",
+            )
+            monkeypatch.setattr(
+                f"{module}.register_marked_documents",
+                lambda *_: "\n\n[Sources](https://example.test/source)",
+            )
+
+        confidence = AnswerConfidenceResult("HIGH", 0.9, {}, "C_final=0.90")
+        confidence_notice = Chatter._build_answer_confidence_notice(
+            confidence, monospace=True
+        )
+        query = (
+            "Original query\nRewritten query\nSelf-contained answer instruction\n"
+            "Requested operation to execute on the retrieved evidence\n"
+            "Resolved information subject\n\n---\n\n"
+        )
+        body = "| Answer |\n| --- |\n| hedgehogs |" + ("\n" if trailing_newline else "")
+
+        class OutputConfig(StubConfig):
+            def get_bool(self, key, default=False):
+                return key == "SHOW_CLI_LIKE_ALGO_RESULTS" or default
+
+        class OutputChatter(StubChatter):
+            cfg = OutputConfig()
+            helpers = types.SimpleNamespace(
+                build_document_metadata_md=lambda _: "\n\nMetadata"
+            )
+
+            def run(self, session, *, apiChunkHandler=None, is_streaming=None):
+                session.final_prompt_check_md = "**Query compliance check**"
+                session.final_answer_check_md = "**Answer compliance check**"
+                session.answer_confidence_result = confidence
+                session.last_chosen_chunks = []
+                session.last_answer_content = body
+                box = AnswerMarkdownBox()
+                if apiChunkHandler is not None:
+                    apiChunkHandler(query)
+                    apiChunkHandler(box.append(body[:10]))
+                    apiChunkHandler(box.append(body[10:]))
+                    apiChunkHandler(box.finish())
+                full_box = AnswerMarkdownBox()
+                return (
+                    True,
+                    query
+                    + full_box.append(body)
+                    + full_box.finish()
+                    + confidence_notice,
+                )
+
+        rag = StubRAG()
+        rag.helperInstance = OutputChatter.helpers
+
+        async def collect():
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                response = await handleRequest(
+                    req=_base_req(stream=stream, mark_text=False),
+                    chatter=OutputChatter(),
+                    rag=rag,
+                    aiHelpers=StubAIHelpers(),
+                    queryParts=StubQueryParts(),
+                    cfg=OutputConfig(),
+                    lock=asyncio.Lock(),
+                    executor=executor,
+                )
+                if isinstance(response, StreamingResponse):
+                    events = [
+                        json.loads(chunk.removeprefix("data: ").strip())
+                        async for chunk in response.body_iterator
+                        if isinstance(chunk, str) and "[DONE]" not in chunk
+                    ]
+                    return "".join(
+                        event["choices"][0]["delta"].get("content", "")
+                        for event in events
+                    )
+                return json.loads(response.body)["choices"][0]["message"]["content"]
+
+        content = _run(collect())
+        labels = [
+            "Original query",
+            "Rewritten query",
+            "Self-contained answer instruction",
+            "Requested operation to execute",
+            "Resolved information subject",
+            "| Answer |",
+            "Grounded link",
+            "Sources",
+            "Metadata",
+            "Query compliance check",
+            "Answer compliance check",
+            "Answer confidence:",
+            "C_final=0.90",
+        ]
+        positions = [content.index(label) for label in labels]
+        assert positions == sorted(positions)
+        assert content.count("Answer confidence:") == 1
+        assert "\033" not in content
+        tokens = MarkdownIt("commonmark").enable("table").parse(content)
+        start = next(
+            i for i, token in enumerate(tokens) if token.type == "blockquote_open"
+        )
+        end = next(
+            i for i, token in enumerate(tokens) if token.type == "blockquote_close"
+        )
+        assert any(token.type == "table_open" for token in tokens[start:end])
+        assert any(token.content == "hedgehogs" for token in tokens[start:end])
+        inline = [child for token in tokens for child in (token.children or [])]
+        links = [child for child in inline if child.type == "link_open"]
+        assert {link.attrGet("href") for link in links} == {
+            "https://example.test/answer",
+            "https://example.test/source",
+        }
+
+    def test_grounded_html_uses_unboxed_answer(self, monkeypatch):
+        class BoxedChatter(StubChatter):
+            def run(self, session, *, apiChunkHandler=None, is_streaming=None):
+                session.last_answer_content = "The original answer."
+                return True, "### Answer\n\n> The original answer."
+
+        register = MagicMock(return_value="")
+        monkeypatch.setattr(
+            "Api.ChatCompletionHandler.register_grounded_answer", register
+        )
+        chatter = BoxedChatter()
+
+        response = self._run_handle(_base_req(stream=False), chatter=chatter)
+
+        assert (
+            "### Answer"
+            in json.loads(response.body)["choices"][0]["message"]["content"]
+        )
+        assert register.call_args.args[2] == "The original answer."
 
     def test_non_streaming_response_shape(self):
         resp = self._run_handle(_base_req(stream=False))
@@ -1519,6 +1784,13 @@ class TestHandleRequest:
 
     # --- prompt compliance blocked ------------------------------------------
 
+    def test_handler_does_not_check_original_before_dispatch(self):
+        checks = MagicMock(spec=StubAIHelpers)
+        response = self._run_handle(_base_req(stream=False), ai_helpers=checks)
+        assert isinstance(response, JSONResponse)
+        checks.check_user_prompt_with_filter_chain.assert_not_called()
+        checks.check_prompt_with_llm_guard.assert_not_called()
+
     def test_compliance_block_non_streaming_returns_json(self):
         req = _base_req(stream=False)
         resp = self._run_handle(req, ai_helpers=StubAIHelpersBlock(["buffer overflow"]))
@@ -1529,9 +1801,40 @@ class TestHandleRequest:
         assert "I'm sorry" in content
 
     def test_compliance_block_streaming_returns_stream(self):
-        req = _base_req(stream=True)
-        resp = self._run_handle(req, ai_helpers=StubAIHelpersBlock(["buffer overflow"]))
-        assert isinstance(resp, StreamingResponse)
+        from Api.ChatCompletionHandler import _streamGenerator
+
+        async def collect():
+            lock = asyncio.Lock()
+            await lock.acquire()
+            session = types.SimpleNamespace(
+                query="resolved subject",
+                is_service=True,
+                final_prompt_check_md="",
+                final_query_compliance_blocked=False,
+                indexed_query_error=None,
+            )
+            chatter = FinalQueryBlockedChatter(StubAIHelpersBlock(["buffer overflow"]))
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                chunks = [
+                    chunk
+                    async for chunk in _streamGenerator(
+                        chatter,
+                        session,
+                        "request",
+                        "model",
+                        asyncio.get_running_loop(),
+                        executor,
+                        lock,
+                    )
+                ]
+            assert not lock.locked()
+            return "".join(chunks)
+
+        content = _run(collect())
+        assert "buffer overflow" in content
+        assert "can't help" in content
+        assert "[Answer blocked by compliance check]" not in content
+        assert "[DONE]" in content
 
     def test_compliance_block_multiple_phrases(self):
         req = _base_req(stream=False)
@@ -1572,20 +1875,56 @@ class TestHandleRequest:
 
     # --- collection not found -----------------------------------------------
 
-    def test_collection_not_found_returns_friendly_message(self):
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_collection_not_found_returns_friendly_message(self, stream):
         from Commons.Exceptions import CollectionNotFoundError
 
-        class MissingRAG:
+        class MissingRAG(StubRAG):
             def set_vector_store(self, session):
-                raise CollectionNotFoundError("internal collection detail")
+                if session.collection_name == "missing":
+                    raise CollectionNotFoundError("internal collection detail")
 
-        req = _base_req(stream=False)
-        resp = self._run_handle(req, rag=MissingRAG())
-        body = json.loads(resp.body)
-        content = body["choices"][0]["message"]["content"]
+        rag = MissingRAG()
+        chatter = StubChatter()
+        chatter.run = MagicMock(wraps=chatter.run)
+        req = _base_req(stream=stream, model="missing")
+        resp = self._run_handle(req, rag=rag, chatter=chatter)
+        if stream:
+            assert isinstance(resp, StreamingResponse)
+            stream_response = resp
+
+            async def collect():
+                chunks = []
+                async for chunk in stream_response.body_iterator:
+                    chunks.append(
+                        chunk.decode() if isinstance(chunk, bytes) else str(chunk)
+                    )
+                return "".join(chunks)
+
+            events = _run(collect())
+            content = "".join(
+                json.loads(event[6:])["choices"][0]["delta"].get("content", "")
+                for event in events.splitlines()
+                if event.startswith("data: ") and "[DONE]" not in event
+            )
+            assert "data: [DONE]" in events
+        else:
+            body = json.loads(resp.body)
+            content = body["choices"][0]["message"]["content"]
         assert "collection unavailable" in content.lower()
+        assert "select an existing collection" in content.lower()
         assert "internal collection detail" not in content
         assert "Reference: ragchat-" in content
+        chatter.run.assert_not_called()
+
+        resp = self._run_handle(
+            _base_req(stream=False, model="existing"),
+            rag=rag,
+            chatter=chatter,
+        )
+        body = json.loads(resp.body)
+        assert "The hedgehog answer." in body["choices"][0]["message"]["content"]
+        chatter.run.assert_called_once()
 
     @pytest.mark.parametrize("stream", [False, True])
     def test_embed_model_mismatch_advises_selecting_compatible_collection(self, stream):
@@ -1696,6 +2035,72 @@ class TestHandleRequest:
         assert "compliance check" not in result
         assert '"finish_reason":"stop"' in result
         assert "[DONE]" in result
+
+    def test_streamed_guard_failure_is_reported(self):
+        from Api.ChatCompletionHandler import _streamGenerator
+        from Commons.Exceptions import LLMComplianceCheckError
+
+        class GuardFailure(StubChatter):
+            cfg = StubConfig()
+
+            def run(self, session, **kwargs):
+                raise LLMComplianceCheckError("guard backend failed")
+
+        async def collect():
+            lock = asyncio.Lock()
+            await lock.acquire()
+            session = types.SimpleNamespace(indexed_query_error=None)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                chunks = [
+                    chunk
+                    async for chunk in _streamGenerator(
+                        GuardFailure(),
+                        session,
+                        "request",
+                        "model",
+                        asyncio.get_running_loop(),
+                        executor,
+                        lock,
+                    )
+                ]
+            assert not lock.locked()
+            return "".join(chunks)
+
+        result = _run(collect())
+        assert "Compliance check could not be completed" in result
+        assert "guard backend failed" not in result
+        assert "[DONE]" in result
+
+    def test_streamed_unexpected_worker_failure_does_not_finish_as_success(self):
+        from Api.ChatCompletionHandler import _streamGenerator
+
+        class BrokenChatter(StubChatter):
+            cfg = StubConfig()
+
+            def run(self, session, **kwargs):
+                raise RuntimeError("filter failed")
+
+        async def collect():
+            lock = asyncio.Lock()
+            await lock.acquire()
+            session = types.SimpleNamespace(indexed_query_error=None)
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    async for _chunk in _streamGenerator(
+                        BrokenChatter(),
+                        session,
+                        "request",
+                        "model",
+                        asyncio.get_running_loop(),
+                        executor,
+                        lock,
+                    ):
+                        pass
+            finally:
+                assert not lock.locked()
+
+        with pytest.raises(RuntimeError, match="filter failed"):
+            _run(collect())
 
     def test_vllm_backend_error_returns_backend_specific_message(self):
         from Commons.Exceptions import VllmNotRunning

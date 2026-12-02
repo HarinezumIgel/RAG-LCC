@@ -86,15 +86,16 @@ class CommandProcessor:
             "Query",
         )
         rewrite_hint = (
-            f"type {BOLD}new: your question{RESET}{ORANGE} to start a new topic  · "
+            f"type {BOLD}new: your question{RESET}{ORANGE} to start a new topic\n"
             if self.session.use_chat_context
             else ""
         )
         print(
             f"{ORANGE}{rewrite_hint}type {BOLD}summarize: [file name or path]{RESET}{ORANGE} "
-            f"(alias: summary:) to summarize a file (no argument: pinned document; "
-            f"no pin: open the path picker)"
-            f"  · b: back to settings / ↵ to enter query / ↵↵ to quit RAGChat{RESET}"
+            f"(alias: summary:) to summarize a file\n"
+            f"  No argument: use the pinned document, or open the path picker if none is pinned.\n"
+            f"{BOLD}clear:{RESET}{ORANGE} clear terminal output  ·  b: back to settings\n"
+            f"↵ to enter query  ·  ↵↵ to quit RAGChat{RESET}"
         )
         web_mode = str(os.environ.get("WEB_SEARCH_MODE", "0")).strip().lower()
         web_active = self.session.web_search and web_mode == "1"

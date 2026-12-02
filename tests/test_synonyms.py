@@ -210,13 +210,13 @@ class TestDisabled:
 
     def test_debug_message_when_disabled(self):
         pw = StubPrettyWriter()
-        s = _make_synonyms({"_WORDNET.ENABLED": False, "DEBUG_LEVEL": 10}, pretty=pw)
+        s = _make_synonyms({"_WORDNET.ENABLED": False, "DEBUG_LEVEL": 1000}, pretty=pw)
         s.expand(["password"])
         assert any("disabled" in msg[2].lower() for msg in pw.messages)
 
     def test_disabled_message_only_once(self):
         pw = StubPrettyWriter()
-        s = _make_synonyms({"_WORDNET.ENABLED": False, "DEBUG_LEVEL": 10}, pretty=pw)
+        s = _make_synonyms({"_WORDNET.ENABLED": False, "DEBUG_LEVEL": 1000}, pretty=pw)
         s.expand(["a"])
         s.expand(["b"])
         disabled_msgs = [m for m in pw.messages if "disabled" in m[2].lower()]
@@ -544,7 +544,7 @@ class TestDebugOutput:
         syn_mod._wn = wn
 
         pw = StubPrettyWriter()
-        s = _make_synonyms({"DEBUG_LEVEL": 10}, pretty=pw)
+        s = _make_synonyms({"DEBUG_LEVEL": 1000}, pretty=pw)
         s._available = True
         s.expand(["password"])
         debug_msgs = [m for m in pw.messages if m[0] == "D" and "Expanded" in m[2]]
@@ -562,7 +562,7 @@ class TestDebugOutput:
         pw = StubPrettyWriter()
         s = _make_synonyms(
             {
-                "DEBUG_LEVEL": 55,
+                "DEBUG_LEVEL": 5500,
                 "_WORDNET.STOPLIST": [],
                 "_WORDNET.POS_FILTER": [],
             },

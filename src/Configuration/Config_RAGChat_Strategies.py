@@ -39,8 +39,7 @@ _STRATEGIES: dict[str, dict[str, int | float | bool | str]] = {
         "use_chat_context": True,  # Include previous conversation turns in retrieval and rewrite context
         "turns": 5,  # Max stored chat turns before pruning
         "prune_batch": 5,  # Oldest turns summarized per prune pass
-        "max_history_turns": 3,  # Recent turns sent to the query rewriter
-        "TOPIC_SUMMARY_MODE": "last",  # "last" = most recent ASSISTANT turn; "all" = all turns joined
+        "max_history_turns": 3,  # Recent turns considered by salient referent analysis
     },
     "BALANCED_FILE_CAP": {  # Balanced precision / recall with per-file chunk cap
         "final_chunks_to_llm": 40,  # Moderate selection window
@@ -59,8 +58,7 @@ _STRATEGIES: dict[str, dict[str, int | float | bool | str]] = {
         "use_chat_context": True,  # Include previous conversation turns in retrieval and rewrite context
         "turns": 10,  # Max stored chat turns before pruning
         "prune_batch": 5,  # Oldest turns summarized per prune pass
-        "max_history_turns": 3,  # Recent turns sent to the query rewriter
-        "TOPIC_SUMMARY_MODE": "last",  # "last" = most recent ASSISTANT turn; "all" = all turns joined
+        "max_history_turns": 3,  # Recent turns considered by salient referent analysis
     },
     "DEFAULT": {  # General-purpose balanced retrieval
         "final_chunks_to_llm": 50,  # Moderate selection window
@@ -79,8 +77,7 @@ _STRATEGIES: dict[str, dict[str, int | float | bool | str]] = {
         "use_chat_context": True,  # Include previous conversation turns in retrieval and rewrite context
         "turns": 10,  # Max stored chat turns before pruning
         "prune_batch": 5,  # Oldest turns summarized per prune pass
-        "max_history_turns": 3,  # Recent turns sent to the query rewriter
-        "TOPIC_SUMMARY_MODE": "last",  # "last" = most recent ASSISTANT turn; "all" = all turns joined
+        "max_history_turns": 3,  # Recent turns considered by salient referent analysis
     },
     "WIDE": {  # Recall-oriented — exploratory search across many chunks
         "final_chunks_to_llm": 60,  # Large selection window — more context for the LLM
@@ -99,8 +96,7 @@ _STRATEGIES: dict[str, dict[str, int | float | bool | str]] = {
         "use_chat_context": True,  # Include previous conversation turns in retrieval and rewrite context
         "turns": 10,  # Max stored chat turns before pruning
         "prune_batch": 5,  # Oldest turns summarized per prune pass
-        "max_history_turns": 3,  # Recent turns sent to the query rewriter
-        "TOPIC_SUMMARY_MODE": "last",  # "last" = most recent ASSISTANT turn; "all" = all turns joined
+        "max_history_turns": 3,  # Recent turns considered by salient referent analysis
     },
     "ULTRA_WIDE": {  # Diagnostic / exploratory — very high recall, high cost
         "final_chunks_to_llm": 1500,  # Very large selection window (high computational cost)
@@ -119,8 +115,7 @@ _STRATEGIES: dict[str, dict[str, int | float | bool | str]] = {
         "use_chat_context": True,  # Include previous conversation turns in retrieval and rewrite context
         "turns": 10,  # Max stored chat turns before pruning
         "prune_batch": 5,  # Oldest turns summarized per prune pass
-        "max_history_turns": 3,  # Recent turns sent to the query rewriter
-        "TOPIC_SUMMARY_MODE": "last",  # "last" = most recent ASSISTANT turn; "all" = all turns joined
+        "max_history_turns": 3,  # Recent turns considered by salient referent analysis
     },
 }
 

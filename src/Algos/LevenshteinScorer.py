@@ -70,7 +70,7 @@ class LevenshteinScorer(ScorerBase):
         )
         self.helpers.require_set(threshold_default=self.threshold)
         self.compliance_results = compliance_results
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "D", "Levenshtein Scorer", f"Running with: threshold: {self.threshold}"
             )

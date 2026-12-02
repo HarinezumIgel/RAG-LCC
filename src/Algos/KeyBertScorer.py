@@ -117,7 +117,7 @@ class KeyBertScorer(SingletonMixin, ScorerBase):
                 cache[phrase] = t_norm
 
                 shape_str: str = str(tuple(t_norm.shape))
-                if DebugHelper.check(self.cfg, 40):
+                if DebugHelper.check(self.cfg, 4000):
                     self.pretty.write(
                         "D",
                         "Cache build Keybert Scorer",
@@ -184,7 +184,7 @@ class KeyBertScorer(SingletonMixin, ScorerBase):
 
         # defensive checks
         if not self.phrase_embedding_cache_tensor or embedding_to_compare_with is None:
-            if DebugHelper.check(self.cfg, 40):
+            if DebugHelper.check(self.cfg, 4000):
                 self.pretty.write(
                     "D", "KeyBERTChk", "Empty phrase cache or missing query embedding"
                 )
@@ -209,7 +209,7 @@ class KeyBertScorer(SingletonMixin, ScorerBase):
         q: torch.Tensor = self.tensorHelpers.to_tensor(embedding_to_compare_with).to(
             self.device, self.target_dtype
         )
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "D",
                 "KeyBERTChk",
@@ -252,7 +252,7 @@ class KeyBertScorer(SingletonMixin, ScorerBase):
         self.num_queries = q_norm.shape[0]
 
         # Instrumentation: full mapping for first query and global sanity
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             num_phrases = len(self.phrases)
             min_idx = int(self.topk_idxs.min().item())
             max_idx = int(self.topk_idxs.max().item())
@@ -274,7 +274,7 @@ class KeyBertScorer(SingletonMixin, ScorerBase):
                     "D", "KeyBERTChk", f"topk phrases (q0)={mapped_phrases}"
                 )
 
-        if DebugHelper.check(self.cfg, 40):
+        if DebugHelper.check(self.cfg, 4000):
             self.pretty.write(
                 "D",
                 "KeyBertWordDetect",
@@ -326,7 +326,7 @@ class KeyBertScorer(SingletonMixin, ScorerBase):
                 phrase: str = self.phrases[idx]
 
                 # debug log each appended result when verbosity is high
-                if DebugHelper.check(self.cfg, 40):
+                if DebugHelper.check(self.cfg, 4000):
                     self.pretty.write(
                         "D",
                         "KeyBERTChk",

@@ -154,6 +154,11 @@ def register_marked_documents(
         🔵 **Marked sources** *(links expire in N min)*
         - 🟢 [Hedgehogs.pdf (highlighted)](https://host/marked/<token>.pdf?token=<session-token>)
 
+    With store but no highlighted documents:
+        ---
+        📄 **Sources** *(links expire in N min)*
+        - 🟢 [Hedgehogs.pdf (source)](https://host/marked/<token>.pdf?token=<session-token>)
+
     Without store (SERVE_RAGCHATSERVICE_GROUNDED_DOCS=0):
         ---
         📄 **Sources**
@@ -237,8 +242,7 @@ def register_marked_documents(
                 session.marked_docs_url_map = url_map  # type: ignore[attr-defined]
                 ttl_min = max(1, store.ttl_seconds // 60)
                 header = (
-                    f"\n\n---\n🔵 **Marked sources** "
-                    f"*(links expire in {ttl_min} min)*\n"
+                    f"\n\n---\n📄 **Sources** " f"*(links expire in {ttl_min} min)*\n"
                 )
                 return header + "\n".join(lines) + "\n"
 

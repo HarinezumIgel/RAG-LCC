@@ -8,7 +8,7 @@ from typing import Any
 
 from Chat.RagRetrievalContext import RagRetrievalContext
 from Globals.Session import Session
-from Gui.Colors import CYAN
+from Gui.Colors import CYAN, ORANGE
 from Helpers.DebugHelper import DebugHelper
 
 
@@ -22,9 +22,10 @@ class DocumentMarkingService(RagRetrievalContext):
         Orange highlights = verbatim chunk fragments that grounded the answer.
         Summaries omit yellow spans when summary_support_only is enabled.
         """
-        self.pretty.write(
-            "W", "VisualMarker", f"_mark_sources called: {len(chosen)} chunk(s)"
-        )
+        if DebugHelper.check(self.cfg, 3300):
+            self.pretty.write(
+                "D", "VisualMarker", f"_mark_sources called: {len(chosen)} chunk(s)"
+            )
 
         grouped = self._group_chunks_by_file(chosen)
         if not grouped:
@@ -42,6 +43,30 @@ class DocumentMarkingService(RagRetrievalContext):
         grounded_snippets = Grounder().build_grounded_snippets(
             mySession, chosen, answer_mark_color
         )
+        if summary:
+            related = Grounder().build_related_summary_image_snippets(
+                mySession, chosen, highlight_color
+            )
+            added = 0
+            for path, snippets in related.items():
+                existing = grounded_snippets.setdefault(path, [])
+                for snippet in snippets:
+                    if any(
+                        item.page_number == snippet.page_number
+                        and item.image_bbox == snippet.image_bbox
+                        for item in existing
+                    ):
+                        continue
+                    existing.append(snippet)
+                    added += 1
+            if added:
+                self.pretty.write(
+                    "I",
+                    "VisualMarker",
+                    "Image outlines in the retrieval color indicate related OCR terms, "
+                    "not verified summary claims.",
+                    color=CYAN,
+                )
         if summary and self.cfg.get_bool(
             "_GROUNDING_MARKING.summary_support_only", True
         ):
@@ -50,13 +75,13 @@ class DocumentMarkingService(RagRetrievalContext):
                 self.pretty.write(
                     "W",
                     "VisualMarker",
-                    "No verified source passages for this summary; zero new highlights.",
+                    "No verified source passages or related image OCR for this summary; zero new highlights.",
                 )
         started = time.perf_counter()
         produced = self._produce_marked_bytes(
             grouped, grounded_snippets, highlight_color
         )
-        if DebugHelper.check_session(mySession, 33):
+        if DebugHelper.check_session(mySession, 3300):
             self.pretty.write(
                 "D",
                 "Grounding",
@@ -126,12 +151,12 @@ class DocumentMarkingService(RagRetrievalContext):
 
         grounded_paths = set(grounded_snippets.keys())
         only_grounded = bool(grounded_paths)
-        if DebugHelper.check(self.cfg, 33):
-            total_orange = sum(len(v) for v in grounded_snippets.values())
+        if DebugHelper.check(self.cfg, 3300):
+            total_source_marks = sum(len(v) for v in grounded_snippets.values())
             self.pretty.write(
                 "D",
                 "Grounding",
-                f"grounded_paths={len(grounded_paths)}  total_orange_snippets={total_orange}  "
+                f"source_paths={len(grounded_paths)}  source_marks={total_source_marks}  "
                 f"only_grounded={only_grounded}  grouped_files={list(grouped.keys())}",
                 color=CYAN,
             )
@@ -139,7 +164,7 @@ class DocumentMarkingService(RagRetrievalContext):
         jobs: list[tuple[str, Any, list[Any]]] = []
         for src_path, snippets in grouped.items():
             if only_grounded and src_path not in grounded_paths:
-                if DebugHelper.check(self.cfg, 33):
+                if DebugHelper.check(self.cfg, 3300):
                     self.pretty.write(
                         "D",
                         "Grounding",
@@ -151,12 +176,12 @@ class DocumentMarkingService(RagRetrievalContext):
             if marker is None:
                 continue
             all_snippets = list(snippets) + grounded_snippets.get(src_path, [])
-            if DebugHelper.check(self.cfg, 33):
+            if DebugHelper.check(self.cfg, 3300):
                 self.pretty.write(
                     "D",
                     "Grounding",
                     f"marking {os.path.basename(src_path)!r}: "
-                    f"yellow={len(snippets)}  orange={len(grounded_snippets.get(src_path, []))}  "
+                    f"retrieved={len(snippets)}  source_marks={len(grounded_snippets.get(src_path, []))}  "
                     f"marker={type(marker).__name__}",
                     color=CYAN,
                 )
@@ -164,7 +189,41 @@ class DocumentMarkingService(RagRetrievalContext):
 
         results: dict[str, bytes] = self._mark_pdfs_in_parallel(jobs, highlight_color)
         produced: list[tuple[str, bytes]] = []
+        produced_image_paths: set[str] = set()
         for src_path, marker, all_snippets in jobs:
+            project_root = (
+                Path(self.cfg.get_str("_ABSOLUTE_PATH")).resolve()
+                if Path(src_path).suffix.lower() == ".md"
+                else None
+            )
+            if project_root is not None:
+                scoped_snippets: list[Any] = []
+                for snippet in all_snippets:
+                    image_path_value = snippet.image_asset_path
+                    if not image_path_value:
+                        scoped_snippets.append(snippet)
+                        continue
+                    try:
+                        Path(image_path_value).resolve().relative_to(project_root)
+                    except (OSError, ValueError):
+                        self.pretty.write(
+                            "W",
+                            "VisualMarker",
+                            f"Ignoring grounded Markdown image outside project root (_ABSOLUTE_PATH): "
+                            f"{image_path_value}",
+                            color=ORANGE,
+                        )
+                        if DebugHelper.check(self.cfg, 3000):
+                            self.pretty.write(
+                                "D",
+                                "VisualMarker",
+                                f"Rejected image path {image_path_value} "
+                                f"(_ABSOLUTE_PATH={project_root})",
+                                color=CYAN,
+                            )
+                        continue
+                    scoped_snippets.append(snippet)
+                all_snippets = scoped_snippets
             data = results.get(src_path)
             if data is None:
                 try:
@@ -203,6 +262,68 @@ class DocumentMarkingService(RagRetrievalContext):
                         f"{Path(src_path).name}: {count} new highlights on physical pages {pages}.",
                     )
             produced.append((src_path, data))
+            if Path(src_path).suffix.lower() != ".md":
+                continue
+            image_paths = dict.fromkeys(
+                snippet.image_asset_path
+                for snippet in all_snippets
+                if snippet.image_asset_path
+            )
+            for image_path_value in image_paths:
+                if not image_path_value:
+                    continue
+                image_path = Path(image_path_value)
+                if project_root is None:
+                    continue
+                try:
+                    resolved_image_path = image_path.resolve()
+                    resolved_image_path.relative_to(project_root)
+                except (OSError, ValueError):
+                    self.pretty.write(
+                        "W",
+                        "VisualMarker",
+                        f"Ignoring grounded Markdown image outside project root (_ABSOLUTE_PATH): {image_path}",
+                        color=ORANGE,
+                    )
+                    if DebugHelper.check(self.cfg, 3000):
+                        self.pretty.write(
+                            "D",
+                            "VisualMarker",
+                            f"Rejected image path {image_path} (_ABSOLUTE_PATH={project_root})",
+                            color=CYAN,
+                        )
+                    continue
+                canonical_image_path = str(resolved_image_path)
+                if canonical_image_path in produced_image_paths:
+                    continue
+                image_marker = VisualMarkerFactory.for_path(resolved_image_path)
+                if image_marker is None:
+                    self.pretty.write(
+                        "W",
+                        "VisualMarker",
+                        f"No image marker for {resolved_image_path}",
+                    )
+                    continue
+                image_snippet = next(
+                    snippet
+                    for snippet in all_snippets
+                    if snippet.image_asset_path == image_path_value
+                )
+                try:
+                    image_data = image_marker.mark_to_bytes(
+                        resolved_image_path,
+                        [image_snippet],
+                        highlight_color=highlight_color,
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self.pretty.write(
+                        "W",
+                        "VisualMarker",
+                        f"Failed to mark Markdown image {resolved_image_path}: {exc}",
+                    )
+                    continue
+                produced.append((canonical_image_path, image_data))
+                produced_image_paths.add(canonical_image_path)
         return produced
 
     def _mark_pdfs_in_parallel(
@@ -251,7 +372,7 @@ class DocumentMarkingService(RagRetrievalContext):
                 return path, None
 
         workers = min(max_workers, len(pdf_jobs))
-        if DebugHelper.check(self.cfg, 33):
+        if DebugHelper.check(self.cfg, 3300):
             self.pretty.write(
                 "D",
                 "Grounding",

@@ -153,7 +153,7 @@ class ClassifyCSVReader:
             if fp:
                 normed = os.path.normpath(fp)
                 paths.add(normed)
-                if debugLevel >= 3:
+                if debugLevel >= 300:
                     infoRows.append((normed,) + matchedRow[1:])
 
         skipped = totalRows - len(matched)

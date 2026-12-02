@@ -20,7 +20,7 @@ import os
 
 from Compliance.path_validation import validate_absolute_path
 
-_VERSION = "v0.5.2.2.1/1662 2026-11-20"
+_VERSION = "v0.5.2.2.2/1710 2026-12-02"
 
 # -----------------------------------------------------------------------------
 # Adjust these hashes when you changed any of these files:
@@ -67,10 +67,6 @@ _ABSOLUTE_PATH = validate_absolute_path(  # pyright: ignore[reportConstantRedefi
 # Shared project-local cache root for Argos/NLTK/spaCy script assets.
 # Relative values are resolved against _ABSOLUTE_PATH by consumers.
 _CACHE_PATH = ".caches"
-
-_CACHE_PATH_ABSOLUTE = os.path.join(
-    _ABSOLUTE_PATH, _CACHE_PATH
-)  # pyright: ignore[reportConstantRedefinition]
 
 # -----------------------------------------------------------------------------
 # Paths for document loading and processing. Root folder for documents
@@ -128,34 +124,36 @@ _OFFICE_DOC_EXTRACTION = {
 _CONSIDER_AS_TEXT_FILE = ["txt", "md", "py", "c", "h", "cpp", "csv", "log"]
 # -----------------------------------------------------------------------------
 # Debug settings.
-# Format: 30 / le 30  (<= 30)   ge 30  (>= 30)   is 30  (== 30)   none / ""  (silent)
-# Can also be set via --debug-level CLI arg or in-chat with: set debug ge 30
+# Format: 3000 / le 3000 (<= 3000)  ge 3000 (>= 3000)  is 3000 (== 3000)  none / "" (no debug)
+# Can also be set via --debug-level CLI arg or in-chat with: debug_level=ge 3000
 # -----------------------------------------------------------------------------
 _ALLOWED_DEBUG_LEVELS = {
-    "None": 0,  # Completely silent
-    "Basic": 10,  # Pass/fail outcomes across all subsystems
-    "Service": 20,  # API request dump, service lifecycle
-    "Retrieval Orchestration": 28,  # Stage-by-stage retrieval orchestration flow
-    "Query Rewrite": 29,  # Rewrite decisions and topic-detect results
-    "Standard": 30,  # Pipeline flow: session state, retrieval decisions
+    "None": 0,  # No debug output; the selected flow explanation remains visible
+    "Basic": 1000,  # Pass/fail outcomes across all subsystems
+    "Service": 2000,  # API request dump, service lifecycle
+    "Retrieval Orchestration": 2800,  # Stage-by-stage retrieval orchestration flow
+    "Query Rewrite": 2900,  # Rewrite decisions, topic detection, and spaCy query tags
+    "Standard": 3000,  # Pipeline flow: session state, retrieval decisions
+    "Chat History Metadata": 3010,  # Scoped history text, metadata and annotations
     # Text fed to banned-phrase filter chain + system-message hint.
-    "Prompt Check Input": 31,
+    "Prompt Check Input": 3100,
     # Full retrieved chunk text + metadata (file, chunk_id, hash, scores).
-    "Chunk Content": 32,
+    "Chunk Content": 3200,
     # Answer grounding: translated answer text (or no-translation-needed status),
     # per-chunk sentence matches, snippet counts, marker type.
-    "Grounding": 33,
-    "Summary Details": 34,  # Intermediate batch and aggregation summaries
-    "Algos": 40,  # Scorer internals, masker, accumulator, keyword extraction
-    "Components": 55,  # Synonyms detail, argostranslate, transformers, URL logging
-    "Chat Prompt": 60,  # Full prompt text sent to LLM
-    "Extracted Content": 70,  # Raw document content from classification
-    "LLM Response": 80,  # Raw LLM request/response detail
-    "Streaming": 100,  # Per-chunk raw streaming output
+    "Grounding": 3300,
+    "Summary Details": 3400,  # Intermediate batch and aggregation summaries
+    "Algos": 4000,  # Scorer internals, masker, accumulator, keyword extraction
+    "Components": 5500,  # Synonyms detail, argostranslate, transformers, URL logging
+    "Chat Prompt": 6000,  # Full prompt text sent to LLM
+    "Extracted Content": 7000,  # Raw document content from classification
+    "LLM Response": 8000,  # Raw LLM request/response detail
+    "Streaming": 10000,  # Per-chunk raw streaming output
+    "Markdown": 15000,  # markdown-it parser debug output
 }
 
 DEBUG_LEVEL = (
-    30  # Default: <=30. Examples: none (silent)  ge 30 (>=30)  is 33 (Grounding only)
+    3000  # Default: <=3000. Examples: none (silent)  ge 3000  is 3300 (Grounding only)
 )
 
 # Enable urllib (http requests) debugging
@@ -221,7 +219,7 @@ _LANGUAGE_DETECTION: dict[str, int | float] = {
 # RAGChat overrides this with a {"debug": …, "no_debug": …} dict (Config_RAGChat.py)
 # so the width switches automatically when debug_level is toggled in-session.
 # -----------------------------------------------------------------------------
-TERMINAL_LINE_SIZE = 140
+TERMINAL_LINE_SIZE = 160
 
 # -----------------------------------------------------------------------------
 # LLM answer display

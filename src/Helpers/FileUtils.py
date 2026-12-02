@@ -14,7 +14,8 @@ import json5
 import nltk  # type: ignore[reportMissingTypeStubs]
 from nltk.corpus import stopwords  # type: ignore[reportMissingTypeStubs]
 
-from Commons.DriveRootGuard import is_drive_root, resolve_guard_path
+from Commons.DriveRootGuard import (HomeShorthandPathError, is_drive_root,
+                                    require_direct_path, resolve_guard_path)
 from Commons.Exceptions import ConfigurationError, NLTKStopwordsMissingError
 from Compliance.path_validation import validate_absolute_path
 from Config.Config import Config
@@ -53,7 +54,12 @@ def _validated_absolute_path_or_raise(path_value: str, setting_name: str) -> str
             f"{setting_name} must be a direct path; indirection values ('$...') are not allowed."
         )
 
-    resolved_path = resolve_guard_path(raw_path)
+    try:
+        resolved_path = resolve_guard_path(raw_path)
+    except HomeShorthandPathError as exc:
+        raise ConfigurationError(
+            f"Invalid {setting_name}: {exc} Update the configured path."
+        ) from exc
     try:
         return validate_absolute_path(
             resolved_path,
@@ -118,10 +124,16 @@ def resolve_cache_root_absolute(cfg: Config | None = None) -> Path:
             "indirection values ('$...') are not allowed."
         )
 
-    resolved_cache_root = resolve_guard_path(
-        configured_cache_path,
-        base_dir=project_root,
-    )
+    try:
+        resolved_cache_root = resolve_guard_path(
+            configured_cache_path,
+            base_dir=project_root,
+        )
+    except HomeShorthandPathError as exc:
+        raise ConfigurationError(
+            f"Invalid Config_Global._CACHE_PATH: {exc} "
+            "Update _CACHE_PATH in src/Configuration/Config_Global.py."
+        ) from exc
 
     validated_cache_root = _validated_absolute_path_or_raise(
         resolved_cache_root,
@@ -210,14 +222,15 @@ class FileUtils:
             os.environ["HF_DEBUG"] = "1"
             os.environ["HF_HUB_LOG_LEVEL"] = "DEBUG"
             os.environ["TRANSFORMERS_VERBOSITY"] = "DEBUG"
-        if DebugHelper.check(self.cfg, 55):
+        if DebugHelper.check(self.cfg, 5500):
             self.pretty.write(
                 "I", "", f"DEBUG mode is set to {DebugHelper.level(self.cfg)}."
             )
             logging.basicConfig(level=logging.DEBUG)
         self.configure_network_debug(
-            self.cfg.get_bool("URL_DEBUG") or DebugHelper.check(self.cfg, 55)
+            self.cfg.get_bool("URL_DEBUG") or DebugHelper.check(self.cfg, 5500)
         )
+        self.configure_markdown_debug(DebugHelper.check(self.cfg, 15000))
 
     @staticmethod
     def configure_network_debug(enabled: bool) -> None:
@@ -231,6 +244,14 @@ class FileUtils:
             logging.getLogger("urllib3").setLevel(logging.WARNING)
             logging.getLogger("urllib3.connectionpool").setLevel(logging.WARNING)
             logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+    @staticmethod
+    def configure_markdown_debug(enabled: bool) -> None:
+        if enabled:
+            logging.basicConfig(level=logging.DEBUG)
+            logging.getLogger("markdown_it").setLevel(logging.DEBUG)
+        else:
+            logging.getLogger("markdown_it").setLevel(logging.WARNING)
 
     # Text utilities
     def count_words(self, text: str) -> int:
@@ -711,15 +732,14 @@ class FileUtils:
         """
         return self.delete_file_or_dir(path)
 
-    def is_safe_delete_path(self, filepath: str) -> bool:
-        """Return True when *filepath* passes the jailbreak delete guard."""
-        if not filepath:
+    def is_safe_path(self, filepath: str) -> bool:
+        """Return True when a file or directory path passes the guard."""
+        if not filepath or not filepath.strip():
             self.pretty.write("E", "", "No filepath specified.")
             return False
 
-        normalized_target = resolve_guard_path(filepath)
-        raw_absolute_path = self.cfg.get_str("_ABSOLUTE_PATH").strip()
-        if raw_absolute_path.startswith("$"):
+        raw_absolute_path = self.cfg.get_str("_ABSOLUTE_PATH")
+        if raw_absolute_path.lstrip().startswith("$"):
             self.pretty.write(
                 "E",
                 "Path Guard",
@@ -727,34 +747,62 @@ class FileUtils:
                 "A direct absolute path is required.",
             )
             return False
-        project_root = resolve_guard_path(raw_absolute_path)
-
-        # If project root could not be resolved, refuse all deletions
-        if not raw_absolute_path or not project_root:
+        # If project root could not be resolved, refuse the path operation.
+        if not raw_absolute_path.strip():
             self.pretty.write(
                 "E",
                 "Path Guard",
                 "Cannot resolve project root (_ABSOLUTE_PATH). "
-                "Refusing all deletions as a safety measure.",
+                "Refusing path operation as a safety measure.",
             )
             return False
 
+        for label, path in (
+            ("Target path", filepath),
+            ("Config_Global._ABSOLUTE_PATH", raw_absolute_path),
+        ):
+            try:
+                require_direct_path(path)
+            except HomeShorthandPathError as exc:
+                self.pretty.write("E", "Path Guard", f"{label}: {exc}")
+                return False
+        target_path = os.path.join(os.getcwd(), filepath)
+        root_path = os.path.join(os.getcwd(), raw_absolute_path)
+        if not os.path.isabs(target_path) or not os.path.isabs(root_path):
+            self.pretty.write(
+                "E", "Path Guard", "Refusing ambiguous drive-relative path."
+            )
+            return False
+
+        normalized_target = resolve_guard_path(target_path)
+        project_root = resolve_guard_path(root_path)
+        if normalized_target != os.path.normpath(
+            target_path
+        ) or project_root != os.path.normpath(root_path):
+            self.pretty.write(
+                "E", "Path Guard", "Refusing path altered by normalization."
+            )
+            return False
         # Refuse if the configured project root is itself a drive/fs root
-        if is_drive_root(project_root):
+        if is_drive_root(raw_absolute_path, resolve_traversal=False) or is_drive_root(
+            project_root, resolve_traversal=False
+        ):
             self.pretty.write(
                 "E",
                 "Path Guard",
                 f"Project root resolves to a drive or filesystem root ('{project_root}'). "
-                "Refusing all deletions as a safety measure.",
+                "Refusing path operation as a safety measure.",
             )
             return False
 
         # Block drive roots / very short paths (e.g. "C:\" or "/")
-        if is_drive_root(normalized_target):
+        if is_drive_root(filepath, resolve_traversal=False) or is_drive_root(
+            normalized_target, resolve_traversal=False
+        ):
             self.pretty.write(
                 "E",
                 "Path Guard",
-                f"Refusing to delete root or drive path '{normalized_target}'. "
+                f"Refusing root or drive path '{normalized_target}'. "
                 "This looks like a path jailbreak attempt.",
             )
             return False
@@ -767,7 +815,7 @@ class FileUtils:
             self.pretty.write(
                 "E",
                 "Path Guard",
-                f"Refusing to delete '{normalized_target}': path is outside the project root "
+                f"Refusing '{normalized_target}': path is outside the project root "
                 f"'{project_root}'. This looks like a path jailbreak attempt.",
             )
             return False
@@ -797,7 +845,7 @@ class FileUtils:
             return False
 
         try:
-            return bool(self.is_safe_delete_path(filepath))
+            return bool(self.is_safe_path(filepath))
         except Exception as exc:
             _emit(f"Delete guard helper failed for '{filepath}': {exc}")
             return False
@@ -816,7 +864,7 @@ class FileUtils:
             bool: True if deletion succeeded or if the file/directory does not exist,
                 False if an error occurred.
         """
-        if not self.is_safe_delete_path(filepath):
+        if not self.is_safe_path(filepath):
             return False
 
         if os.path.exists(filepath):
@@ -871,7 +919,7 @@ class FileUtils:
         """
         Normalize a path to absolute, using forward slashes.
         """
-        p: Path = Path(path_str).expanduser().resolve()
+        p: Path = Path(require_direct_path(path_str)).resolve()
         # Always use forward slashes
         return p.as_posix()
 

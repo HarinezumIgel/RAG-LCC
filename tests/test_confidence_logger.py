@@ -1,13 +1,22 @@
+import ast
+import asyncio
+import logging
+import os
+from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from Helpers.ConfidenceLogger import ConfidenceLogger
+from Helpers.PerfLogger import PerfLogger
+from Gui.Informer import Informer
 
 
 @pytest.fixture(autouse=True)
-def _reset_confidence_logger_singleton() -> None:
+def _reset_confidence_logger_singleton() -> Iterator[None]:
     ConfidenceLogger._reset()
     yield
     ConfidenceLogger._reset()
@@ -225,3 +234,212 @@ def test_flat_csv_round_trip_preserves_events_and_nested_settings(
     assert rows[1]["session_extraOllamaOptions.seed"] == "42"
     assert rows[0]["orchestration.Retrieve"] == "HIGH"
     assert not any(value.startswith(("{", "[", "<list")) for value in rows[0].values())
+
+
+def test_written_csv_path_only_after_successful_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logger = ConfidenceLogger()
+    logger.enabled = True
+    logger.csv_enabled = True
+    path = tmp_path / "confidence.csv"
+    monkeypatch.setattr(logger, "_confidence_csv_path", lambda: str(path))
+    assert logger.written_csv_path() is None
+    logger.flush_turn_csv(SimpleNamespace(query="hedgehogs"), outcome="ok")
+    assert path.is_file()
+    assert logger.written_csv_path() == str(path)
+    path.unlink()
+    assert logger.written_csv_path() is None
+
+
+@pytest.mark.parametrize(
+    "enabled,csv_enabled,write_fails",
+    [
+        (False, True, False),
+        (True, False, False),
+        (True, True, True),
+    ],
+)
+def test_written_csv_path_does_not_claim_disabled_or_failed_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    csv_enabled: bool,
+    write_fails: bool,
+) -> None:
+    logger = ConfidenceLogger()
+    logger.enabled = enabled
+    logger.csv_enabled = csv_enabled
+    path = tmp_path / "old-confidence.csv"
+    path.write_text("older data", encoding="utf-8")
+    monkeypatch.setattr(logger, "_confidence_csv_path", lambda: str(path))
+    writer = Mock()
+    monkeypatch.setattr(logger.pretty, "write", writer)
+    if write_fails:
+        monkeypatch.setattr(
+            logger.csvWriter,
+            "append_dynamic_row",
+            Mock(side_effect=OSError("disk full")),
+        )
+
+    logger.flush_turn_csv(SimpleNamespace(query="hedgehogs"), outcome="ok")
+    assert logger.written_csv_path() is None
+    if write_fails:
+        assert any("disk full" in str(call.args[2]) for call in writer.call_args_list)
+
+
+def test_informer_reports_existing_diagnostic_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    confidence = ConfidenceLogger()
+    confidence.enabled = True
+    confidence.csv_enabled = True
+    confidence_path = tmp_path / "confidence.csv"
+    monkeypatch.setattr(
+        confidence, "_confidence_csv_path", lambda: str(confidence_path)
+    )
+    PerfLogger._reset()
+    perf = PerfLogger()
+    file_logger = logging.getLogger("PerfLogger")
+    previous_handlers = file_logger.handlers[:]
+    previous_level = file_logger.level
+    previous_propagate = file_logger.propagate
+    for handler in previous_handlers:
+        file_logger.removeHandler(handler)
+    monkeypatch.setattr("Helpers.PerfLogger._LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(PerfLogger, "_is_enabled", staticmethod(lambda: True))
+    informer = object.__new__(Informer)
+    informer.pretty = Mock()
+    informer.csvWriter = Mock()
+    informer.csvWriter.convert_csv2xlsx.return_value = None
+
+    try:
+        informer.show_chat_results()
+        assert not any(
+            call.args[1] == "Logs" for call in informer.pretty.write.call_args_list
+        )
+        confidence.flush_turn_csv(SimpleNamespace(query="hedgehogs"), outcome="ok")
+        perf.log("test", None, "start")
+        performance_path = perf.written_log_path()
+        assert performance_path is not None
+        assert Path(performance_path).is_file()
+        informer.pretty.reset_mock()
+        informer.show_chat_results()
+        informer.pretty.write.assert_any_call(
+            "I", "Logs", f"Confidence log CSV: {confidence_path}"
+        )
+        informer.pretty.write.assert_any_call(
+            "I", "Logs", f"Performance log: {performance_path}"
+        )
+        informer.processedCounter = Mock()
+        informer.humanReviewCounter = Mock()
+        informer.failedCounter = Mock()
+        informer.ignoredCounter = Mock()
+        for counter in (
+            informer.processedCounter,
+            informer.humanReviewCounter,
+            informer.failedCounter,
+            informer.ignoredCounter,
+        ):
+            counter.get.return_value = 0
+        informer.use_exclusions = False
+        informer.pretty.reset_mock()
+        informer.show_results()
+        informer.pretty.write.assert_any_call(
+            "I", "Logs", f"Performance log: {performance_path}"
+        )
+        assert not any(
+            "Confidence log CSV:" in str(call.args)
+            for call in informer.pretty.write.call_args_list
+        )
+    finally:
+        for handler in file_logger.handlers[:]:
+            file_logger.removeHandler(handler)
+            handler.close()
+        for handler in previous_handlers:
+            file_logger.addHandler(handler)
+        file_logger.setLevel(previous_level)
+        file_logger.propagate = previous_propagate
+        PerfLogger._reset()
+
+
+def test_performance_path_not_created_when_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    PerfLogger._reset()
+    try:
+        perf = PerfLogger()
+        monkeypatch.setattr("Helpers.PerfLogger._LOG_DIR", str(tmp_path))
+        monkeypatch.setattr(PerfLogger, "_is_enabled", staticmethod(lambda: False))
+        perf.log("test", None, "start")
+        assert perf.written_log_path() is None
+        assert not list(tmp_path.iterdir())
+    finally:
+        PerfLogger._reset()
+
+
+def test_ragchat_results_use_informer() -> None:
+    path = Path(__file__).parents[1] / "src" / "Apps" / "RAGChat.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    method = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_show_results"
+    )
+    namespace: dict[str, Any] = {}
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"),
+        namespace,
+    )
+    informer = Mock()
+    namespace["_show_results"](SimpleNamespace(inf=informer))
+    informer.show_chat_results.assert_called_once()
+
+
+def test_service_shutdown_uses_informer(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = Path(__file__).parents[1] / "src" / "Apps" / "RAGChatService.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    method = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "lifespan"
+    )
+    method.decorator_list = []
+    method.returns = None
+    for arg in method.args.args:
+        arg.annotation = None
+    informer, executor = Mock(), Mock()
+    chatter = Mock()
+    namespace: dict[str, Any] = {
+        "Globals": Mock,
+        "Helpers": Mock,
+        "FileUtils": Mock,
+        "Informer": Mock(return_value=informer),
+        "HFDownloader": Mock,
+        "QueryParts": Mock,
+        "AIHelpers": Mock,
+        "RAGChatImpl": Mock,
+        "Chatter": Mock(return_value=chatter),
+        "asyncio": asyncio,
+        "ThreadPoolExecutor": Mock(return_value=executor),
+        "PrettyWriter": Mock,
+        "os": os,
+    }
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"),
+        namespace,
+    )
+    service = SimpleNamespace(cfg=SimpleNamespace(get_int=Mock(return_value=1)))
+    monkeypatch.setenv("RAG_LCC_NW_TRACE", "0")
+
+    async def run_lifespan() -> None:
+        lifespan = namespace["lifespan"](service, None)
+        await lifespan.__anext__()
+        with pytest.raises(StopAsyncIteration):
+            await lifespan.__anext__()
+
+    asyncio.run(run_lifespan())
+    informer.show_chat_results.assert_called_once()
+    executor.shutdown.assert_called_once_with(wait=False)

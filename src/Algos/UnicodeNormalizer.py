@@ -1,8 +1,6 @@
 import re
 import unicodedata
 
-from Gui.PrettyWriter import PrettyWriter
-
 
 class UnicodeNormalizer:
     """
@@ -16,9 +14,6 @@ class UnicodeNormalizer:
     - Whitespace normalization
     """
 
-    def __init__(self) -> None:
-        self.pretty: PrettyWriter = PrettyWriter()
-
     def normalize(self, text: str, *, preserve_newlines: bool = False) -> str:
         """
         Apply the full normalization pipeline:
@@ -29,11 +24,6 @@ class UnicodeNormalizer:
         if not text:
             return ""
 
-        self.pretty.write(
-            "I",
-            "UnicodeNormalizer",
-            "NFKC: Compatibility Decomposition + Canonical Composition",
-        )
         out: str = unicodedata.normalize("NFKC", text)
         out = out.casefold()
         out = self._normalize_whitespace(out, preserve_newlines=preserve_newlines)

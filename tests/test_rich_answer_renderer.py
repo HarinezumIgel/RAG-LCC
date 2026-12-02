@@ -10,13 +10,110 @@ from rich.console import Console
 from rich.text import Text
 
 from Grounding.Grounder import Grounder
-from Gui.Colors import ORANGE, TURQUOISE, YELLOW
+from Gui.Colors import BRIGHT_CYAN, ORANGE, TURQUOISE, YELLOW
 from Gui.RichAnswerRenderer import ANSWER_META_SEPARATOR, RichAnswerRenderer
 from Gui.Symbols import Symbols
 
 
 def _plain(text: str) -> str:
     return re.sub(r"\033\[[0-9;]*m", "", text)
+
+
+@pytest.mark.parametrize("background", ["", "\033[48;5;238m"])
+def test_query_notice_is_compact_colored_and_does_not_color_the_answer(background: str):
+    from Chat.Chatter import Chatter
+    from Chat.Query.KeywordActionSplitter import KeywordActionSplit
+    from Globals.Session import Session
+
+    session = Session()
+    session.query = "Do they eat meat?"
+    session.rewritten_query = session.final_retrieval_query = (
+        "Do cats and fish eat meat?"
+    )
+    session.retrieval_queries_used = [
+        session.final_retrieval_query,
+        "cats fish meat diet",
+        "Katzen Fische Fleisch",
+    ]
+    session.keyword_action_split = KeywordActionSplit(
+        retrieval_queries=[session.final_retrieval_query],
+        subject_query=session.final_retrieval_query,
+        action_part="Create a table.",
+        answer_instruction="Using only the retrieved context, create a table.",
+        entities=[],
+        key_words=[],
+    )
+    session.resolved_subject_query = session.final_retrieval_query
+    rendered_query = (
+        "Complete user request:\nDo they eat meat?\n\n"
+        "Self-contained answer instruction:\nCreate a table.\n\n"
+        "Resolved information subject:\nDo cats and fish eat meat?"
+    )
+    notice = Chatter._build_query_notice(
+        object.__new__(Chatter),
+        session,
+        session.query,
+        rendered_query=rendered_query,
+    )
+    assert "\033" not in notice
+    output = io.StringIO()
+    console = Console(
+        file=output,
+        width=120,
+        force_terminal=True,
+        color_system="truecolor",
+    )
+    foreground = "\033[38;2;220;220;220m" if background else ""
+
+    RichAnswerRenderer(console).render(
+        notice + "Answer body.",
+        120,
+        background=background,
+        foreground=foreground,
+    )
+
+    lines = output.getvalue().splitlines()
+    expected_colors = [
+        ("Original query:", Color.from_rgb(64, 224, 208)),
+        ("Rewritten query:", Color.from_rgb(64, 224, 208)),
+        ("Expanded / alternate", Color.from_ansi(252)),
+        ("cats fish meat diet", Color.from_ansi(252)),
+        ("Katzen Fische Fleisch", Color.from_ansi(252)),
+        ("Action:", Color.from_ansi(14)),
+        ("Answer body.", Color.from_rgb(220, 220, 220) if background else None),
+    ]
+    notice_rows: list[int] = []
+    for label, expected_color in expected_colors:
+        index = next(i for i, line in enumerate(lines) if label in _plain(line))
+        decoded = Text.from_ansi(lines[index])
+        style = decoded.get_style_at_offset(console, decoded.plain.index(label))
+        assert style.color == expected_color
+        if label in {"Original query:", "Rewritten query:"}:
+            assert style.bold
+        if label != "Answer body.":
+            notice_rows.append(index)
+    assert notice_rows == sorted(notice_rows)
+    assert notice_rows[2] > notice_rows[1] + 1
+    assert notice_rows[5] > notice_rows[4] + 1
+    plain_output = _plain(output.getvalue())
+    assert "```" not in plain_output
+    assert "Complete user request:" not in plain_output
+    assert (
+        plain_output.index("Self-contained answer instruction:")
+        < plain_output.index(
+            "Requested operation to execute on the retrieved evidence:"
+        )
+        < plain_output.index("Resolved information subject:")
+    )
+    for label, icon in (
+        ("Expanded / alternate", Symbols.sym_icon("RETRIEVAL")),
+        ("Action:", Symbols.sym_icon("ACTION")),
+        ("Self-contained answer instruction:", Symbols.sym_icon("INSTRUCTION")),
+        ("Requested operation to execute", Symbols.sym_icon("OPERATION")),
+        ("Resolved information subject:", Symbols.sym_icon("SUBJECT")),
+    ):
+        line = next(_plain(line) for line in lines if label in _plain(line))
+        assert line.lstrip().startswith(icon)
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -85,6 +182,57 @@ def test_rich_renderer_displays_markdown_table_list_and_mermaid_source():
     assert rendered.count("•") >= 2
     assert "flowchart LR" in rendered
     assert "A[Hedgehogs] --> B[Gardens]" in rendered
+
+
+def test_terminal_answer_is_bright_cyan_with_configured_background():
+    from Chat.Chatter import Chatter
+    from Config.Config import Config
+    from unittest.mock import MagicMock
+
+    output = io.StringIO()
+    console = Console(file=output, width=80, force_terminal=True, color_system="256")
+    chatter = object.__new__(Chatter)
+    chatter.cfg = MagicMock(spec=Config)
+    chatter.cfg.get.return_value = {"bg": "ANSWER_BG", "fg": "ANSWER_FG"}
+    chatter.answer_renderer = RichAnswerRenderer(console)
+    Chatter.print_llm_answer(chatter, "Answer text.", 80, color=BRIGHT_CYAN)
+    line = next(
+        line for line in output.getvalue().splitlines() if "Answer text." in line
+    )
+    text = Text.from_ansi(line)
+    style = text.get_style_at_offset(console, text.plain.index("Answer text."))
+    assert style.color == Color.from_ansi(14)
+    assert style.bgcolor == Color.from_ansi(238)
+
+
+def test_terminal_sections_keep_first_icon_and_use_full_width_brown_separators():
+    from Chat.Chatter import Chatter
+    from Config.Config import Config
+    from unittest.mock import MagicMock
+
+    output = io.StringIO()
+    console = Console(
+        file=output, width=60, force_terminal=True, color_system="truecolor"
+    )
+    chatter = object.__new__(Chatter)
+    chatter.cfg = MagicMock(spec=Config)
+    chatter.cfg.get.return_value = {"bg": "ANSWER_BG", "fg": "ANSWER_FG"}
+    chatter.answer_renderer = RichAnswerRenderer(console)
+    Chatter.print_llm_answer(chatter, "Query details", 40)
+    Chatter.print_llm_answer(chatter, "Answer", 40, section_separator=True)
+    Chatter.print_llm_answer(chatter, "Confidence", 40, section_separator=True)
+
+    lines = [Text.from_ansi(line) for line in output.getvalue().splitlines()]
+    assert sum(Symbols.sym_icon("CHAT").strip() in line.plain for line in lines) == 1
+    separators = [line for line in lines if line.plain == " " * 60]
+    assert len(separators) == 2
+    for line in separators:
+        assert line.get_style_at_offset(console, 0).bgcolor == Color.from_rgb(
+            198, 168, 137
+        )
+        assert line.get_style_at_offset(console, 59).bgcolor == Color.from_rgb(
+            198, 168, 137
+        )
 
 
 @pytest.mark.parametrize("marked", [False, True])

@@ -6,7 +6,6 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, List, Optional, Union, cast
 
 from fastapi import HTTPException, Request
@@ -14,7 +13,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from AI.AIHelpers import AIHelpers
-from Algos.ComplianceAlgoResult import ResultsForPrint
 from Api.ChatRequestSessionMapper import (_ALLOWED_STRATEGIES,
                                           _OLLAMA_OPTIONS_KEYS,
                                           _OLLAMA_TOP_LEVEL_KEYS,
@@ -38,13 +36,10 @@ from Chat.RAGChatImpl import RAGChatImpl
 from Commons.Exceptions import (CollectionNotFoundError, EmbedModelMismatch,
                                 LLMResultError, OllamaNotRunning,
                                 VllmNotRunning)
-from Compliance.BannedPhraseCollector import BannedPhraseCollector
 from Config.Config import Config
 from Globals.Session import Session
 from Gui.Colors import CYAN, GREEN, MAGENTA, YELLOW
 from Gui.PrettyWriter import PrettyWriter
-from Helpers.Accumulator import Accumulator
-from Helpers.CSVWriter import CSVWriter
 from Helpers.DebugHelper import DebugHelper
 from Helpers.PerfLogger import PerfLogger
 from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
@@ -323,8 +318,6 @@ def _register_answer_links(
     chatter: Chatter,
     answer_text: str,
     base_url: str,
-    *,
-    emit_cli_blocks: bool,
 ) -> tuple[str, str]:
     store = get_marked_docs_store()
     marked_block = register_marked_documents(session, store, base_url)
@@ -335,8 +328,6 @@ def _register_answer_links(
         store,
         base_url,
     )
-    if marked_block and emit_cli_blocks:
-        chatter.print_llm_answer(marked_block, chatter.terminal_line_size)
     return marked_block, grounded_answer_block
 
 
@@ -393,51 +384,6 @@ def _summarise_request(raw_dump: Dict[str, Any]) -> str:
             cleaned[k] = v
 
     return json.dumps(cleaned, ensure_ascii=False)
-
-
-def _format_validation_details(phrase_table: List[ResultsForPrint]) -> str:
-    """Build a human-readable summary of prompt-validation algo results."""
-    from collections import defaultdict
-
-    # Group results by phrase
-    by_phrase: Dict[str, List[ResultsForPrint]] = defaultdict(list)
-    for r in phrase_table:
-        by_phrase[r.phrase].append(r)
-
-    lines: list[str] = ["\n\n---\n**Validation details:**"]
-    for phrase in sorted(by_phrase, key=str.lower):
-        entries = by_phrase[phrase]
-        # Extract depth/breadth from the first entry's algos_matched field
-        meta = entries[0].algos_matched or ""
-        lines.append(f"\n**Phrase:** `{phrase}`  (dpt/brth: {meta})")
-        for e in entries:
-            lines.append(f"- {e.algo}: {e.score_str}")
-    return "\n".join(lines)
-
-
-def _log_compliance_csv(
-    csvWriter: "CSVWriter",
-    bannedPhraseCollector: "BannedPhraseCollector",
-    phrase_table: List[ResultsForPrint],
-    human_review: bool,
-    stage: str,
-) -> None:
-    """Write a HUMAN_REVIEW CSV row, mirroring RAGChat._process_query logging."""
-    status = "NOT_OK" if human_review else "OK"
-    meta: Dict[str, Any] = {
-        "Stage": stage,
-        "Time": datetime.now(),
-        "Status": status,
-    }
-
-    try:
-        if phrase_table:
-            rows = bannedPhraseCollector.prepare_for_csv_print(phrase_table, meta)
-        else:
-            rows = bannedPhraseCollector.prepare_print_for_chat(meta)
-        csvWriter.write_json2csv(rows, "HUMAN_REVIEW")
-    except Exception:
-        pass
 
 
 def _complianceResponse(req_id: str, model: str, message: str, stream: bool = False):
@@ -551,7 +497,7 @@ async def handleRequest(
     # -------------------------------------------------------------------
     if _isFollowUpRequest(req):
         req_id = f"ragchat-{uuid.uuid4().hex}"
-        if serviceCfgDebugLevel >= 2:
+        if serviceCfgDebugLevel >= 200:
             PrettyWriter().write(
                 "D",
                 "RAGChatService follow-up:",
@@ -567,7 +513,7 @@ async def handleRequest(
 
     if _isTagsRequest(req):
         req_id = f"ragchat-{uuid.uuid4().hex}"
-        if serviceCfgDebugLevel >= 2:
+        if serviceCfgDebugLevel >= 200:
             PrettyWriter().write(
                 "D",
                 "RAGChatService tags:",
@@ -583,7 +529,7 @@ async def handleRequest(
 
     if _isTitleRequest(req):
         req_id = f"ragchat-{uuid.uuid4().hex}"
-        if serviceCfgDebugLevel >= 2:
+        if serviceCfgDebugLevel >= 200:
             PrettyWriter().write(
                 "D",
                 "RAGChatService title:",
@@ -635,7 +581,7 @@ async def handleRequest(
 
         # Effective debug level: per-request override (set in _applyRequestToSession)
         # takes precedence over the service startup value.
-        pretty = PrettyWriter() if DebugHelper.check(cfg, 20) else None
+        pretty = PrettyWriter() if DebugHelper.check(cfg, 2000) else None
 
         if pretty is not None:
             pretty.write(
@@ -655,7 +601,7 @@ async def handleRequest(
                     color=YELLOW,
                 )
 
-        if DebugHelper.check(cfg, 30):
+        if DebugHelper.check(cfg, 3000):
             PrettyWriter().write(
                 "D",
                 "RAGChatService session:",
@@ -702,7 +648,8 @@ async def handleRequest(
             return _complianceResponse(
                 req_id,
                 req.model,
-                f"\u26a0\ufe0f Collection unavailable. Reference: {req_id}",
+                "\u26a0\ufe0f Collection unavailable. Select an existing collection "
+                f"from the model list and retry. Reference: {req_id}",
                 stream=req.stream,
             )
 
@@ -714,12 +661,7 @@ async def handleRequest(
                 color=CYAN,
             )
 
-        # ----- compliance: Stage 1 – filter chain -----
-        # Use only the raw user message (not session.query, which prepends the
-        # operator-supplied system prompt).  The system prompt is trusted
-        # operator content and must not be fed to the user-prompt banned-word
-        # check, or it will cause false positives on legitimate operator
-        # instructions that happen to contain controlled terms.
+        # Resolve summary commands before dispatching the chat pipeline.
         _user_text_for_check = _getLastUserText(req) or session.query or ""
         file_selector = ServiceFileSelector(
             rag, [(message.role, message.text()) for message in req.messages]
@@ -743,147 +685,8 @@ async def handleRequest(
             # Use the command itself, not the query with a system-prompt prefix.
             session.query = _user_text_for_check
 
-        if not is_summary and DebugHelper.check(cfg, 31):
-            _sys_msg = next(
-                (m.text().strip() for m in req.messages if m.role == "system"), None
-            )
-            _user_preview = (
-                _user_text_for_check[:200] + "…"
-                if len(_user_text_for_check) > 200
-                else _user_text_for_check
-            )
-            PrettyWriter().write(
-                "D",
-                "CheckPrompt input:",
-                (
-                    f"user_text={_user_preview!r}"
-                    + (
-                        f"\n  system_msg (not checked)={(_sys_msg[:200] + '…') if _sys_msg and len(_sys_msg) > 200 else _sys_msg!r}"
-                        if _sys_msg
-                        else "  [no system message]"
-                    )
-                ),
-                color=CYAN,
-            )
-
         show_algo_results = cfg.get_bool("SHOW_CLI_LIKE_ALGO_RESULTS", False)
         prompt_check_md = ""
-        if not is_summary:
-            stage = "PROMPT_CHECK"
-            human_review, phrase_table = aiHelpers.check_user_prompt_with_filter_chain(
-                _user_text_for_check, stage
-            )
-            csvWriter = CSVWriter()
-            bannedPhraseCollector = BannedPhraseCollector()
-
-            _log_compliance_csv(
-                csvWriter,
-                bannedPhraseCollector,
-                phrase_table,
-                human_review,
-                stage,
-            )
-
-            # Capture prompt-check algo results for MD rendering (if enabled)
-            if show_algo_results:
-                prompt_check_md = Accumulator().format_results_as_md("Prompt Check")
-
-            if human_review:
-                matched = sorted(
-                    {r.phrase for r in phrase_table if r.phrase},
-                    key=str.lower,
-                )
-                phrase_hint = (
-                    f" Your query contained content related to: {', '.join(matched)}."
-                    if matched
-                    else ""
-                )
-                if show_algo_results and prompt_check_md:
-                    detail_block = (
-                        "\n\n---\n### Filter chain algo results\n\n" + prompt_check_md
-                    )
-                else:
-                    detail_block = (
-                        _format_validation_details(phrase_table) if phrase_table else ""
-                    )
-                return _complianceResponse(
-                    f"ragchat-{uuid.uuid4().hex}",
-                    req.model,
-                    f"I'm sorry, but I can't help with that query.{phrase_hint} "
-                    "Please rephrase your question or ask about a different topic."
-                    f"{detail_block}",
-                    stream=req.stream,
-                )
-
-            # ----- compliance: Stage 2 – LLM prompt guard -----
-            guard_rejected, guard_reason = aiHelpers.check_prompt_with_llm_guard(
-                session.query or ""
-            )
-
-            _log_compliance_csv(
-                csvWriter,
-                bannedPhraseCollector,
-                [],
-                guard_rejected,
-                stage,
-            )
-
-            if guard_rejected:
-                guard_msg = (
-                    "I'm sorry, but I can't help with that query. "
-                    "Please rephrase your question or ask about a different topic."
-                )
-                if show_algo_results:
-                    guard_msg += "\n\n---\n### Filter chain algo results\n\n"
-                    if prompt_check_md:
-                        guard_msg += prompt_check_md + "\n\n"
-                    guard_msg += f"⚠️ {guard_reason}"
-                else:
-                    guard_msg += f"\n\n---\n**Guard:** {guard_reason}"
-                return _complianceResponse(
-                    f"ragchat-{uuid.uuid4().hex}",
-                    req.model,
-                    guard_msg,
-                    stream=req.stream,
-                )
-
-            # ----- compliance: Stage 3 – intent filter -----
-            if_score, if_outcome, if_reasons = rag.intent_filter.score_query(
-                session.query or "", path="service"
-            )
-            if if_outcome == "REFUSE":
-                if_reason_str = ", ".join(if_reasons) if if_reasons else "intent score"
-                if_msg = (
-                    "I'm sorry, but I can't help with that query. "
-                    "Please rephrase your question or ask about a different topic."
-                )
-                if show_algo_results:
-                    if_msg += f"\n\n---\n\u26a0\ufe0f intent score {if_score} \u2014 {if_reason_str}"
-                else:
-                    if_msg += f"\n\n---\n**IntentFilter:** intent score {if_score} \u2014 {if_reason_str}"
-                return _complianceResponse(
-                    f"ragchat-{uuid.uuid4().hex}",
-                    req.model,
-                    if_msg,
-                    stream=req.stream,
-                )
-            if if_outcome == "ALLOW_WITH_SAFETY_FRAMING" and pretty is not None:
-                pretty.write(
-                    "W",
-                    "RAGChatService IntentFilter:",
-                    f"Dual-use query detected \u2014 score={if_score}, reasons={if_reasons}. Proceeding.",
-                    color=YELLOW,
-                )
-
-            # Append intent filter pass line to the algo-results block shown in OpenWebUI.
-            if show_algo_results:
-                if_emoji = "\u2705" if if_outcome == "ALLOW" else "\u26a0\ufe0f"
-                if_reason_str = ", ".join(if_reasons) if if_reasons else ""
-                if_detail = f" \u2014 {if_reason_str}" if if_reason_str else ""
-                prompt_check_md += (
-                    f"\n{if_emoji} **IntentFilter:** score {if_score}{if_detail}\n"
-                )
-
         if pretty is not None:
             pretty.write(
                 "D",
@@ -891,7 +694,7 @@ async def handleRequest(
                 (
                     "Summary command: prompt checks skipped; answer checks remain enabled."
                     if is_summary
-                    else "User prompt passed all compliance stages."
+                    else "Final query checks run during retrieval."
                 ),
                 color=CYAN,
             )
@@ -971,6 +774,9 @@ async def handleRequest(
                 stream=effective_stream,
             )
 
+        prompt_check_md = (
+            getattr(session, "final_prompt_check_md", "") + prompt_check_md
+        )
         if not success:
             indexed_query_error = session.indexed_query_error
             if indexed_query_error:
@@ -985,7 +791,11 @@ async def handleRequest(
                 "The response did not pass the content compliance check."
             )
             if show_algo_results:
-                answer_check_md = Accumulator().format_results_as_md("Answer Check")
+                answer_check_md = (
+                    ""
+                    if getattr(session, "final_query_compliance_blocked", False)
+                    else getattr(session, "final_answer_check_md", "")
+                )
                 algo_block = "\n\n---\n### Filter chain algo results\n\n"
                 if prompt_check_md:
                     algo_block += prompt_check_md + "\n\n"
@@ -1006,7 +816,11 @@ async def handleRequest(
 
         algo_block = ""
         if show_algo_results:
-            answer_check_md = Accumulator().format_results_as_md("Answer Check")
+            answer_check_md = (
+                ""
+                if getattr(session, "final_query_compliance_blocked", False)
+                else getattr(session, "final_answer_check_md", "")
+            )
             algo_block = "\n\n---\n### Filter chain algo results\n\n"
             if prompt_check_md:
                 algo_block += prompt_check_md + "\n\n"
@@ -1018,18 +832,22 @@ async def handleRequest(
         marked_block, grounded_answer_block = _register_answer_links(
             session,
             chatter,
-            answer_text or "",
+            getattr(session, "last_answer_content", None) or answer_text or "",
             _mb_base_url,
-            emit_cli_blocks=emit_cli_blocks,
         )
 
-        answer_out = (
-            request_notice
-            + marked_block
-            + grounded_answer_block
-            + (answer_text or "")
-            + algo_block
-        )
+        answer_body, confidence_separator, confidence_body = (
+            answer_text or ""
+        ).rpartition("\n\n---\n\n**Answer confidence:**")
+        if not confidence_separator:
+            answer_body = answer_text or ""
+            confidence_body = ""
+        confidence_block = confidence_separator + confidence_body
+        answer_out = request_notice + answer_body
+        if emit_cli_blocks and grounded_answer_block:
+            chatter.print_llm_answer(grounded_answer_block, chatter.terminal_line_size)
+        if emit_cli_blocks and marked_block:
+            chatter.print_llm_answer(marked_block, chatter.terminal_line_size)
 
         metadata_helper = getattr(rag, "helperInstance", None)
         metadata_block = (
@@ -1040,22 +858,31 @@ async def handleRequest(
             else ""
         )
         if metadata_block:
-            answer_out += metadata_block
             if emit_cli_blocks:
                 chatter.print_llm_answer(metadata_block, chatter.terminal_line_size)
+        answer_out += grounded_answer_block + marked_block + metadata_block
+        answer_out += algo_block + confidence_block
+        if emit_cli_blocks and algo_block:
+            chatter.print_llm_answer(algo_block, chatter.terminal_line_size)
+        if emit_cli_blocks and confidence_block:
+            chatter.print_llm_answer(confidence_block, chatter.terminal_line_size)
 
         # Log HTTP links to the server terminal so the admin can open them directly.
         url_map: dict[str, str] = getattr(session, "marked_docs_url_map", {})
         if url_map:
             from pathlib import Path as _Path
 
+            from Chat.MarkedDocsViewer import print_browser_link
+
             for src_path, http_url in url_map.items():
-                PrettyWriter().write(
+                shown = PrettyWriter().write(
                     "I",
                     "MarkedDoc",
-                    f"{_Path(src_path).name}  →  {http_url}",
+                    f"{_Path(src_path).name} (click to open):",
                     color=GREEN,
                 )
+                if shown:
+                    print_browser_link(http_url)
 
         answer_out = SourcePathLinkifier.strip_inline_file_citation_links(
             answer_out,

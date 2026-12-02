@@ -8,7 +8,7 @@ Tests for AI.LLMCaller:
 
   - redact()
   - make_on_chunk() — closure factory
-  - call_llm() — ollama_options dict passthrough, token budget resolution,
+  - call_llm() — options dict passthrough, token budget resolution,
     streaming, label detection, error handling, top_level_params merge
   - get_model_context_limit() — /api/show integration
 
@@ -74,7 +74,7 @@ class StubHelpers:
         return {
             "BASE_URL": "http://localhost:11434/api/generate",
             "STREAMING_REQ": False,
-            "USE_GPU": True,
+            "OLLAMA_USES_GPU": True,
         }
 
     def get_active_endpoint_args(self):
@@ -209,16 +209,16 @@ class TestMakeOnChunk:
         for cell in handler.__closure__ or []:
             if cell.cell_contents is opts:
                 found = True
-        assert found, "make_on_chunk closure should capture ollama_options"
+        assert found, "make_on_chunk closure should capture options"
 
 
 # ===========================================================================
-# call_llm() — ollama_options dict handling
+# call_llm() — options dict handling
 # ===========================================================================
 
 
 class TestCallLlmOptions:
-    """Verify the unified ollama_options dict is correctly assembled into the payload."""
+    """Verify the unified options dict is correctly assembled into the payload."""
 
     @pytest.mark.parametrize(
         ("endpoint", "lines"),
@@ -236,13 +236,13 @@ class TestCallLlmOptions:
     def test_response_debug_labels_are_provider_neutral_at_level_80(
         self, endpoint, lines
     ):
-        caller = _make_caller({"DEBUG_LEVEL": 80, "_ACTIVE_ENDPOINT": endpoint})
+        caller = _make_caller({"DEBUG_LEVEL": 8000, "_ACTIVE_ENDPOINT": endpoint})
         self._capture_post(
             caller,
             lines=lines,
             model="test-model",
             prompt="test",
-            ollama_options={},
+            options={},
         )
 
         labels = [call[0][1] for call in caller.pretty.calls]
@@ -252,12 +252,12 @@ class TestCallLlmOptions:
         assert "OLLAMA RESPONSE HEADERS" not in labels
 
     def test_call_summary_is_debug_30_and_turquoise(self):
-        caller = _make_caller({"DEBUG_LEVEL": 30})
+        caller = _make_caller({"DEBUG_LEVEL": 3000})
         self._capture_post(
             caller,
             model="openai/qwen2_5_14b_instruct",
             prompt="hello",
-            ollama_options={},
+            options={},
             stage="Answer-text LLM review",
             purpose="Judge",
         )
@@ -288,12 +288,12 @@ class TestCallLlmOptions:
         assert stage_line[1]["color"] == TURQUOISE
 
     def test_call_summary_is_hidden_below_debug_30(self):
-        caller = _make_caller({"DEBUG_LEVEL": "le 20"})
+        caller = _make_caller({"DEBUG_LEVEL": "le 2000"})
         self._capture_post(
             caller,
             model="mistral:7b",
             prompt="hello",
-            ollama_options={},
+            options={},
         )
 
         assert not any(
@@ -303,10 +303,8 @@ class TestCallLlmOptions:
 
     @pytest.mark.parametrize(("mode", "visible"), [("le", False), ("ge", True)])
     def test_request_payload_respects_comparison_mode(self, mode, visible):
-        caller = _make_caller({"DEBUG_LEVEL": f"{mode} 30"})
-        self._capture_post(
-            caller, model="mistral:7b", prompt="hello", ollama_options={}
-        )
+        caller = _make_caller({"DEBUG_LEVEL": f"{mode} 3000"})
+        self._capture_post(caller, model="mistral:7b", prompt="hello", options={})
 
         assert (
             any("REQUEST PAYLOAD" in call[0][1] for call in caller.pretty.calls)
@@ -345,7 +343,7 @@ class TestCallLlmOptions:
             caller,
             model="mistral:7b",
             prompt="hello",
-            ollama_options=opts,
+            options=opts,
         )
         payload_opts = captured["json"]["options"]
         assert payload_opts["temperature"] == 0.3
@@ -360,7 +358,7 @@ class TestCallLlmOptions:
             caller,
             model="mistral:7b",
             prompt="hello",
-            ollama_options=opts,
+            options=opts,
         )
         assert (
             captured["json"]["options"]["num_predict"] == 2048
@@ -374,7 +372,7 @@ class TestCallLlmOptions:
             caller,
             model="mistral:7b",
             prompt="hello",
-            ollama_options=opts,
+            options=opts,
         )
         assert (
             captured["json"]["options"]["num_ctx"] == 8192
@@ -387,7 +385,7 @@ class TestCallLlmOptions:
             caller,
             model="mistral:7b",
             prompt="hello",
-            ollama_options=opts,
+            options=opts,
         )
         assert captured["json"]["options"]["num_ctx"] == 2048
 
@@ -406,7 +404,7 @@ class TestCallLlmOptions:
             caller,
             model="mistral:7b",
             prompt="hello",
-            ollama_options=opts,
+            options=opts,
         )
         payload_opts = captured["json"]["options"]
         assert payload_opts["seed"] == 42
@@ -421,7 +419,7 @@ class TestCallLlmOptions:
             caller,
             model="mistral:7b",
             prompt="hello",
-            ollama_options=opts,
+            options=opts,
         )
         assert captured["json"]["options"]["num_gpu"] == 0
 
@@ -432,7 +430,7 @@ class TestCallLlmOptions:
             caller,
             model="mistral:7b",
             prompt="hello",
-            ollama_options=opts,
+            options=opts,
             top_level_params={"think": True, "keep_alive": "5m"},
         )
         assert captured["json"]["think"] is True
@@ -447,7 +445,7 @@ class TestCallLlmOptions:
             caller,
             model="mistral:7b",
             prompt="hello world",
-            ollama_options=opts,
+            options=opts,
         )
         payload = captured["json"]
         assert payload["model"] == "mistral:7b"
@@ -466,7 +464,7 @@ class TestCallLlmStreaming:
         defaults = {
             "model": "mistral:7b",
             "prompt": "test",
-            "ollama_options": {"temperature": 0.1, "num_predict": 512, "num_ctx": 4096},
+            "options": {"temperature": 0.1, "num_predict": 512, "num_ctx": 4096},
         }
         defaults.update(kwargs)
 
@@ -549,11 +547,7 @@ class TestCallLlmLabelDetection:
             return caller.call_llm(
                 model="mistral:7b",
                 prompt="classify",
-                ollama_options={
-                    "temperature": 0.0,
-                    "num_predict": 100,
-                    "num_ctx": 4096,
-                },
+                options={"temperature": 0.0, "num_predict": 100, "num_ctx": 4096},
             )
 
     def test_label_s6_detected(self):
@@ -596,11 +590,7 @@ class TestCallLlmErrors:
             result = caller.call_llm(
                 model="mistral:7b",
                 prompt="test",
-                ollama_options={
-                    "temperature": 0.1,
-                    "num_predict": 512,
-                    "num_ctx": 4096,
-                },
+                options={"temperature": 0.1, "num_predict": 512, "num_ctx": 4096},
             )
         assert "error" in result
         assert "refused" in result["error"]
@@ -616,11 +606,7 @@ class TestCallLlmErrors:
             result = caller.call_llm(
                 model="mistral:7b",
                 prompt="test",
-                ollama_options={
-                    "temperature": 0.1,
-                    "num_predict": 512,
-                    "num_ctx": 4096,
-                },
+                options={"temperature": 0.1, "num_predict": 512, "num_ctx": 4096},
             )
         assert "error" in result
         assert "timed out" in result["error"]
@@ -643,11 +629,7 @@ class TestCallLlmErrors:
             result = caller.call_llm(
                 model="mistral:7b",
                 prompt="test",
-                ollama_options={
-                    "temperature": 0.1,
-                    "num_predict": 512,
-                    "num_ctx": 4096,
-                },
+                options={"temperature": 0.1, "num_predict": 512, "num_ctx": 4096},
             )
         assert "error" in result
 
@@ -676,11 +658,7 @@ class TestCallLlmErrors:
             result = caller.call_llm(
                 model="mistral_7b",
                 prompt="test",
-                ollama_options={
-                    "temperature": 0.1,
-                    "num_predict": 512,
-                    "num_ctx": 4096,
-                },
+                options={"temperature": 0.1, "num_predict": 512, "num_ctx": 4096},
             )
 
         assert "error" in result

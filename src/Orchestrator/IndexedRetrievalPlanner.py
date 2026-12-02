@@ -429,6 +429,7 @@ class IndexedRetrievalPlanner(OrchestrationStageContext):
                 or any(shaped != original for original, shaped in stage_alternatives)
             )
             self.orchestratorMessages.write_indexed_stage_query_status(
+                mySession=mySession,
                 flow_name=self._indexed_flow_name,
                 target_language=self._normalize_language_bucket(stage_language_bucket),
                 primary_query_source=self._indexed_primary_query_source,

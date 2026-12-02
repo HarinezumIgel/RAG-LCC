@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from Chat.KeywordActionSplitter import KeywordActionSplitter
+from Chat.Query.KeywordActionSplitter import KeywordActionSplitter
 from Commons.Exceptions import QueryTranslationError
 from Globals.Session import Session
 from Helpers.DebugHelper import DebugHelper
@@ -51,22 +51,12 @@ class LocalRetrievalPipeline(OrchestrationStageContext):
             include_language=False,
         )
 
-        (
-            vector_docs,
-            vector_top_k_orig_query_en,
-            vector_top_k_post_rewrite_query_en,
-        ) = self._rag_chat_impl._run_vector_retriever_with_guardrail(
+        return self._rag_chat_impl._run_vector_retriever_with_guardrail(
             mySession=mySession,
             primary_query=primary_query,
             guardrail_query=guardrail_query,
             use_guardrail=use_guardrail,
             alternate_queries=alternate_queries,
-        )
-        return VectorStageResult(
-            vector_docs=vector_docs,
-            top_k_orig_query_en=vector_top_k_orig_query_en,
-            top_k_post_rewrite_query_en=vector_top_k_post_rewrite_query_en,
-            alternate_queries=list(alternate_queries),
         )
 
     def _resolve_local_stage_inputs(
@@ -265,6 +255,7 @@ class LocalRetrievalPipeline(OrchestrationStageContext):
             file_filter=local_inputs.file_filter,
         )
         merged_indexed_docs, native_indexed_stats = self._merge_native_indexed_leg(
+            mySession,
             indexed_stage_result,
             native_indexed_stage_result,
         )
@@ -377,7 +368,7 @@ class LocalRetrievalPipeline(OrchestrationStageContext):
                         )
                     ),
                 )
-                if DebugHelper.check_session(mySession, 30):
+                if DebugHelper.check_session(mySession, 3000):
                     self.orchestratorMessages.write(
                         "D",
                         "KeywordActionSplitter",
@@ -414,18 +405,22 @@ class LocalRetrievalPipeline(OrchestrationStageContext):
                             ids.append(query_id)
                 total_seed += result.top_k_orig_query_en
                 total_final += result.top_k_post_rewrite_query_en
-                if DebugHelper.check_session(mySession, 30):
+                if DebugHelper.check_session(mySession, 3000):
                     self.orchestratorMessages.write(
                         "D",
                         "KeywordActionSplitter",
                         f"query_id={query_id} hits: {counts}",
                     )
 
-            if local_inputs.bm25_enabled and mySession.bm25_weight != 0.0:
+            if (
+                split.key_words
+                and local_inputs.bm25_enabled
+                and mySession.bm25_weight != 0.0
+            ):
                 # The combined keyword leg has no single associated need.
                 # Its additional chunks are scored against all needs later.
                 keyword_query = " ".join(split.key_words)
-                if DebugHelper.check_session(mySession, 30):
+                if DebugHelper.check_session(mySession, 3000):
                     self.orchestratorMessages.write(
                         "D",
                         "KeywordActionSplitter",

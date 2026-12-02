@@ -2,7 +2,9 @@
 """Tests for Config typed indirect accessors."""
 
 import threading
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -194,6 +196,48 @@ def test_app_confidence_override_has_precedence(monkeypatch) -> None:
     cfg.__init__()
 
     assert cfg.get("_QUALITY_CONFIDENCE.emit_in_answer_block") is False
+
+
+@pytest.mark.parametrize(
+    ("app", "service"), [("RAGChat", False), ("RAGChatService", True)]
+)
+def test_final_query_check_has_app_specific_algo_results_default(
+    app: str,
+    service: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from Chat.Query.QueryValidation import QueryValidation
+
+    monkeypatch.setattr(cfg_mod.sys, "argv", [f"{app}.py"])
+    cfg = object.__new__(cfg_mod.Config)
+    cfg.__init__()
+    cfg.pretty = Mock()
+    session: Any = SimpleNamespace(
+        is_service=service,
+        final_prompt_check_md="",
+        final_query_compliance_blocked=False,
+        query="hedgehogs",
+    )
+    ai = SimpleNamespace(
+        check_user_prompt_with_filter_chain=Mock(return_value=(False, [])),
+        check_prompt_with_llm_guard=Mock(return_value=(False, "")),
+        accumulator=SimpleNamespace(
+            format_results_as_md=Mock(return_value="Filter results")
+        ),
+    )
+    host: Any = SimpleNamespace(
+        cfg=cfg,
+        aiHelpers=ai,
+        pretty=Mock(),
+        _log_final_query_check=Mock(),
+        retrievalGate=SimpleNamespace(check_pronouns_resolved=Mock(return_value=False)),
+        intent_filter=SimpleNamespace(score_query=Mock(return_value=(0, "ALLOW", []))),
+    )
+
+    assert QueryValidation._check_gates(host, session, "hedgehogs") is False
+    assert session.query == "hedgehogs"
+    assert "Filter results" in session.final_prompt_check_md
+    cfg.pretty.write.assert_not_called()
 
 
 @pytest.mark.parametrize(

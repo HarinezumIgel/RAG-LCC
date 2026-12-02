@@ -212,7 +212,9 @@ def test_register_falls_back_to_original_sources(tmp_path):
 
     block = register_marked_documents(session, store, "https://host/")
 
-    assert "**Marked sources**" in block
+    assert "**Sources**" in block
+    assert "**Marked sources**" not in block
+    assert "links expire in 10 min" in block
     assert "Hedgehogs.pdf (source)" in block
     assert "https://host/marked/" in block
     assert len(store) == 1

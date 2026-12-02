@@ -25,9 +25,11 @@ from Gui.PrettyWriter import PrettyWriter
 from Helpers.Accumulator import Accumulator
 from Helpers.ChromaDBHelper import ChromaDBHelper
 from Helpers.CSVWriter import CSVWriter
+from Helpers.DebugHelper import DebugHelper
 from Helpers.FileUtils import FileUtils
 from Helpers.Helpers import Helpers
 from Helpers.PerfLogger import PerfLogger
+from OCR import PictureOCRBlock
 from Retrievers.BM25Retriever import BM25Retriever
 from Retrievers.GraphRetriever import GraphRetriever
 from Retrievers.RegexRetriever import RegexRetriever
@@ -116,6 +118,8 @@ class DocumentIngestionStrategy(SingletonMixin):
         self.language: str | None = None
         self.wordCount: int = 0
         self.fileHash: str | None = None
+        self._picture_ocr_blocks: list[PictureOCRBlock] = []
+        self._picture_ocr_only_content: bool = False
         self._document_blocks: list[DocumentBlock] = []
         self.collection_name: str = ""
         self.client: Any = None
@@ -146,6 +150,21 @@ class DocumentIngestionStrategy(SingletonMixin):
         )
         self.chunker = self._make_chunker(chunker_name)
 
+    @staticmethod
+    def _format_chunk_location(metadata: dict[str, Any]) -> str:
+        details: list[str] = []
+        page_number = metadata.get("PageNumber")
+        if page_number not in (None, ""):
+            page = f"page={page_number}"
+            page_label = metadata.get("PageLabel")
+            if page_label not in (None, ""):
+                page += f" (label={page_label})"
+            details.append(page)
+        heading = metadata.get("HeadingPath") or metadata.get("Heading")
+        if heading:
+            details.append(f"heading={heading}")
+        return "; " + "; ".join(details) if details else ""
+
     def _reverse_doc(self) -> None:
         assert self.doc is not None, "doc must be set before _reverse_doc"  # noqa
         doc: dict[str, Any] = self.doc
@@ -159,6 +178,10 @@ class DocumentIngestionStrategy(SingletonMixin):
         self.fileHash: str | None = meta.get("FileHash")
         self.content = doc.get("content", "")
         self._document_blocks = doc.get("blocks", [])
+        self._picture_ocr_blocks = doc.get("picture_ocr_blocks", [])
+        self._picture_ocr_only_content = bool(
+            doc.get("picture_ocr_only_content", False)
+        )
 
     def _make_doc(self) -> dict[str, Any]:
         self._reverse_doc()
@@ -192,6 +215,9 @@ class DocumentIngestionStrategy(SingletonMixin):
         }
         if self._document_blocks:
             self.doc["blocks"] = self._document_blocks
+        if self._picture_ocr_blocks:
+            self.doc["picture_ocr_blocks"] = self._picture_ocr_blocks
+            self.doc["picture_ocr_only_content"] = self._picture_ocr_only_content
         return self.doc
 
     def _open_collection_for_ingestion(self) -> None:
@@ -255,11 +281,65 @@ class DocumentIngestionStrategy(SingletonMixin):
             else None
         )
         doc_chunks, pre_embeddings = self.chunker.chunk_document(
-            self.content,
+            "" if self._picture_ocr_only_content else self.content,
             self.doc.get("meta", {}),
             self._document_blocks,
             tokenizer,
         )
+        debug_chunking = DebugHelper.check(self.cfg, 3000)
+        if debug_chunking:
+            table_chunks: dict[Any, list[langchainDoc]] = {}
+            for chunk in doc_chunks:
+                table_index = chunk.metadata.get("TableIndex")
+                if table_index is not None:
+                    table_chunks.setdefault(table_index, []).append(chunk)
+            for table_index, chunks in table_chunks.items():
+                details = self._format_chunk_location(chunks[0].metadata)
+                self.pretty.write(
+                    "D",
+                    "Chunking",
+                    f"Chunked table {table_index} into {len(chunks)} chunk(s){details}",
+                )
+        pdf_page_labels: dict[int, str] = {}
+        if self.fileType == "pdf":
+            for block in self._document_blocks:
+                if block.page_number is not None and block.page_label:
+                    pdf_page_labels[block.page_number] = block.page_label
+            for chunk in doc_chunks:
+                page = chunk.metadata.get("PageNumber")
+                label = chunk.metadata.get("PageLabel")
+                if isinstance(page, int) and isinstance(label, str) and label:
+                    pdf_page_labels[page] = label
+        for picture_number, image_block in enumerate(self._picture_ocr_blocks, start=1):
+            image_metadata = dict(self.doc.get("meta", {}))
+            image_metadata.update(image_block.metadata)
+            page_number = image_metadata.get("PageNumber")
+            if (
+                isinstance(page_number, int)
+                and not image_metadata.get("PageLabel")
+                and page_number in pdf_page_labels
+            ):
+                image_metadata["PageLabel"] = pdf_page_labels[page_number]
+            image_chunks, image_embeddings = self.chunker.chunk_prose(
+                image_block.text, image_metadata
+            )
+            if debug_chunking:
+                details = self._format_chunk_location(image_metadata)
+                self.pretty.write(
+                    "D",
+                    "Chunking",
+                    f"Chunked picture {picture_number} into "
+                    f"{len(image_chunks)} chunk(s){details}",
+                )
+            doc_chunks.extend(image_chunks)
+            if pre_embeddings is not None:
+                pre_embeddings.extend(
+                    image_embeddings
+                    if image_embeddings is not None
+                    else [None] * len(image_chunks)
+                )
+        for index, chunk in enumerate(doc_chunks):
+            chunk.metadata["MyChunk"] = index
         self.perf_logger.log(
             "DocumentIngestionStrategy.ingest",
             "ingestion",
