@@ -354,7 +354,13 @@ def test_nltk_path_normalization_rejects_home_shorthand(tmp_path):
     "script", ["check_path_guard.py", "check_path_guard_driveroot.py"]
 )
 def test_guard_script_rejects_home_shorthand_override(script, tmp_path):
-    script_path = Path(__file__).resolve().parents[1] / "src" / "Scripts" / script
+    root = Path(__file__).resolve().parents[1]
+    script_path = root / "src" / "Scripts" / script
+    if (
+        not script_path.is_file()
+        and not (root / "deploy" / "scripts" / "deploy.py").is_file()
+    ):
+        pytest.skip("Development guard script is excluded from deployments")
     result = subprocess.run(
         [sys.executable, str(script_path), "~/project"],
         cwd=tmp_path,

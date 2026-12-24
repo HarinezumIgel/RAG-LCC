@@ -16,6 +16,7 @@ import re
 import sys
 import textwrap
 import types
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -489,15 +490,17 @@ def test_answer_guard_displays_unverified_prose_and_structures(
     service: bool,
     web_mode: str,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from Chat.Chatter import AnswerMarkdownBox, Chatter
     from Chat.ConfidenceEvaluator import ConfidenceEvaluator
 
     monkeypatch.setenv("WEB_SEARCH_MODE", web_mode)
+    source_path = tmp_path / "Hedgehogs.pdf"
     answer = (
         body + "\n\nMetadata used:\n"
         "- FileName: Hedgehogs.pdf\n"
-        "- FilePath: /workspaces/RAG-LCC/TestDocs/Hedgehogs.pdf\n"
+        f"- FilePath: {source_path}\n"
         "- PageNumber: 1"
     )
     evidence = (
@@ -585,7 +588,13 @@ def test_answer_guard_displays_unverified_prose_and_structures(
     else:
         notice = ""
     partial = unverified and "Hedgehogs" in body
-    displayed_answer = answer
+    displayed_answer = (
+        answer
+        if service
+        else answer.replace(
+            str(source_path), f"{source_path} ([open]({source_path.as_uri()}))"
+        )
+    )
     if service:
         assert content == "".join(delivered)
     else:
@@ -653,7 +662,7 @@ def test_answer_guard_displays_unverified_prose_and_structures(
             Grounder.unverified_answer_notice(cli=True, partial=partial)
         )
         assert re.sub(r"\033\[[0-9;]*m", "", cli_answer).replace("\ufe0f", "") == (
-            Grounder.unverified_answer_notice(partial=partial) + answer
+            Grounder.unverified_answer_notice(partial=partial) + displayed_answer
         ).replace("\ufe0f", "")
         for line in cli_answer.splitlines():
             if "Purple spacecraft" in line or "Impossible engines" in line:
@@ -679,7 +688,7 @@ def test_answer_guard_displays_unverified_prose_and_structures(
         chatter._evaluate_answer_quality.assert_called_once_with(
             session,
             calculated_confidence,
-            Grounder.unverified_answer_notice(partial=partial) + answer,
+            Grounder.unverified_answer_notice(partial=partial) + displayed_answer,
         )
         evidence_check = next(
             call.kwargs

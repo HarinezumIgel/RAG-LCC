@@ -298,6 +298,15 @@ class TestMetadataBlock:
             r"D:\docs\other.txt",
         ]
 
+    def test_windows_network_source_uses_network_file_uri(self, helpers):
+        path = r"\\server\share\report file.pdf"
+        md = helpers.build_document_metadata_md(
+            [
+                _make_doc({"FileName": "report file.pdf", "FilePath": path}),
+            ]
+        )
+        assert "(file://server/share/report%20file.pdf)" in md
+
     def test_grounded_sources_are_linked_and_sorted_first(self, helpers):
         from types import SimpleNamespace
 
@@ -400,6 +409,12 @@ class TestMetadataBlock:
             filename_only, session=session, marked_docs_url_map=urls
         )
         assert "🟢 Grounded: [doc.pdf](https://host.test/one)" in md
+
+        different_path = [_make_doc({"FileName": "doc.pdf", "FilePath": two})]
+        md = helpers.build_document_metadata_md(
+            different_path, session=session, marked_docs_url_map=urls
+        )
+        assert "Grounded:" not in md
 
         session.marked_documents.append((two, b"two"))
         urls[two] = "https://host.test/two"

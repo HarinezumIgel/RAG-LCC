@@ -1,6 +1,7 @@
 # Standard library imports
 import inspect
 import logging
+import ntpath
 import os
 import re
 import shutil
@@ -9,7 +10,7 @@ import sys
 import time
 from collections import OrderedDict
 from html import escape
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, ClassVar, Mapping, Optional, OrderedDict, Tuple, cast
 from urllib.parse import ParseResult, quote, urlparse
 
@@ -556,7 +557,12 @@ class Helpers:
         marked_by_name: dict[str, list[str]] = {}
         for path in marked_urls_by_path:
             if path in marked_paths:
-                marked_by_name.setdefault(os.path.basename(path), []).append(path)
+                name = (
+                    ntpath.basename(path)
+                    if PureWindowsPath(path).is_absolute()
+                    else os.path.basename(path)
+                )
+                marked_by_name.setdefault(name, []).append(path)
 
         def link(label: str, url: str) -> str:
             parsed = urlparse(url)
@@ -573,7 +579,17 @@ class Helpers:
         def source_path_link(path: str, label: str) -> str:
             if allow_local_file_uri and path:
                 try:
-                    return link(label, Path(path).resolve(strict=False).as_uri())
+                    windows_path = PureWindowsPath(path)
+                    if os.name != "nt" and windows_path.is_absolute():
+                        posix_path = windows_path.as_posix()
+                        uri = (
+                            "file:"
+                            + ("" if posix_path.startswith("//") else "///")
+                            + quote(posix_path, safe="/:")
+                        )
+                    else:
+                        uri = Path(path).resolve(strict=False).as_uri()
+                    return link(label, uri)
                 except (OSError, ValueError):
                     pass
             return _metadata_table_cell(label)
@@ -602,10 +618,15 @@ class Helpers:
             if source_type == "local" and not grounded_url:
                 name = os.path.normcase(str(meta.get("FileName", "")).strip())
                 candidates = marked_by_name.get(name, [])
+                candidate_dir = (
+                    ntpath.dirname(candidates[0])
+                    if candidates and PureWindowsPath(candidates[0]).is_absolute()
+                    else os.path.dirname(candidates[0]) if candidates else ""
+                )
                 if (
                     source_name_counts.get(name) == 1
                     and len(candidates) == 1
-                    and (not file_path or not os.path.dirname(candidates[0]))
+                    and (not file_path or not candidate_dir)
                 ):
                     marked_path = candidates[0]
                     grounded_url = marked_urls_by_path[marked_path]
