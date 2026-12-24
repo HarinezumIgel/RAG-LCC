@@ -1,4 +1,4 @@
-"""CLI knobs for flow overrides (rerank_query_source, retrieval_language, flow aliases)."""
+"""CLI knobs for flow overrides (reranking_query_source, retrieval_language, flow aliases)."""
 
 from unittest.mock import Mock
 from unittest.mock import MagicMock
@@ -8,6 +8,7 @@ import logging
 import pytest
 
 from Chat.QueryParts import Cmd, QueryParts
+from Commons.Exceptions import ConfigurationError
 from Config.Config import Config
 from Globals.Session import Session
 from Gui.Picker import RETURN_LABEL
@@ -46,19 +47,88 @@ def query_parts(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_rerank_query_source_set_show_clear(query_parts, capsys):
-    query_parts.apply(Cmd("rerank_query_source", "=", "original_query"))
-    assert query_parts.session.rerank_query_source == "ORIGINAL_QUERY"
-    query_parts.apply(Cmd("rerank_query_source", "?"))
-    assert "[rerank_query_source] ORIGINAL_QUERY" in capsys.readouterr().out
-    query_parts.apply(Cmd("rerank_query_source", "-"))
-    assert query_parts.session.rerank_query_source is None
+    query_parts.apply(Cmd("reranking_query_source", "=", "original_query"))
+    assert query_parts.session.reranking_query_source == "ORIGINAL_QUERY"
+    query_parts.apply(Cmd("reranking_query_source", "?"))
+    assert "[reranking_query_source] ORIGINAL_QUERY" in capsys.readouterr().out
+    query_parts.apply(Cmd("reranking_query_source", "-"))
+    assert query_parts.session.reranking_query_source is None
+
+
+def test_hyde_weight_set_show_and_invalid_values(query_parts, capsys):
+    query_parts.apply(Cmd("hyde_weight", "=", "0.5"))
+    assert query_parts.session.hyde_weight == 0.5
+    query_parts.apply(Cmd("hyde_weight", "?"))
+    assert "[hyde_weight] 0.5" in capsys.readouterr().out
+    for value in ("-1", "nan", "inf"):
+        query_parts.apply(Cmd("hyde_weight", "=", value))
+        assert query_parts.session.hyde_weight == 0.5
+        assert "hyde_weight" in capsys.readouterr().out
+
+
+def test_hyde_weight_loads_from_each_strategy(query_parts, monkeypatch):
+    query_parts.cfg = Config()
+    query_parts.helpers = Mock()
+    original_get_float = query_parts.cfg.get_float
+
+    def get_float(key, default=0.0, **kwargs):
+        if key == "_STRATEGIES.WIDE.hyde_weight":
+            return 0.25
+        return original_get_float(key, default, **kwargs)
+
+    monkeypatch.setattr(query_parts.cfg, "get_float", get_float)
+    query_parts.applyStrategyDefaults("DEFAULT")
+    assert query_parts.session.hyde_weight == 1.0
+    query_parts.apply(Cmd("hyde_weight", "=", "0.7"))
+    query_parts.applyStrategyDefaults("WIDE")
+    assert query_parts.session.hyde_weight == 0.25
+
+    monkeypatch.setattr(
+        query_parts.cfg,
+        "get_float",
+        lambda key, default=0.0: (
+            -1 if key.endswith(".hyde_weight") else original_get_float(key, default)
+        ),
+    )
+    with pytest.raises(ConfigurationError, match="hyde_weight"):
+        query_parts.applyStrategyDefaults("WIDE")
+
+
+def test_flow_visualizer_setting_set_show_invalid_and_clear(query_parts, capsys):
+    assert query_parts.session.flow_visualizer is True
+    query_parts.apply(Cmd("flow_visualizer", "=", "true"))
+    assert query_parts.session.flow_visualizer is True
+    query_parts.apply(Cmd("flow_visualizer", "?"))
+    assert "[flow_visualizer]" in capsys.readouterr().out
+    query_parts.apply(Cmd("flow_visualizer", "=", "invalid"))
+    assert query_parts.session.flow_visualizer is True
+    assert "Invalid" in capsys.readouterr().out
+    query_parts.apply(Cmd("flow_visualizer", "-"))
+    assert query_parts.session.flow_visualizer is False
+
+
+@pytest.mark.parametrize("value", ["true", "1", "false", "0"])
+def test_rerank_command_sets_and_clears_override(query_parts, value):
+    query_parts.applyOrchestrationFlowDefaults("ENGLISH_ALL_NO_RERANK")
+    query_parts.apply(Cmd("rerank", "=", value))
+    assert query_parts.session.rerank is (value in ("true", "1"))
+    assert not hasattr(query_parts.session, "enable_rerank")
+    query_parts.apply(Cmd("rerank", "-"))
+    assert query_parts.session.rerank is None
+
+
+def test_invalid_rerank_command_preserves_override(query_parts, capsys):
+    query_parts.session.rerank = False
+    query_parts.apply(Cmd("rerank", "=", "invalid"))
+    assert query_parts.session.rerank is False
+    assert "Invalid" in capsys.readouterr().out
 
 
 def test_invalid_rerank_query_source_keeps_previous(query_parts, capsys):
-    query_parts.session.rerank_query_source = "REWRITTEN_QUERY"
-    query_parts.apply(Cmd("rerank_query_source", "=", "bogus"))
-    assert "Invalid rerank_query_source" in capsys.readouterr().out
-    assert query_parts.session.rerank_query_source == "REWRITTEN_QUERY"
+    query_parts.session.reranking_query_source = "REWRITTEN_QUERY"
+    query_parts.apply(Cmd("reranking_query_source", "=", "bogus"))
+    assert "Invalid reranking_query_source" in capsys.readouterr().out
+    assert query_parts.session.reranking_query_source == "REWRITTEN_QUERY"
 
 
 def test_retrieval_language_set_show_clear(query_parts, capsys):
@@ -104,6 +174,17 @@ def test_flow_synonym_switch_sets_session_default(query_parts):
     assert query_parts.session.enable_indexed_query_wordnet_expansion is False
 
 
+def test_hyde_command_set_show_clear_and_flow_default(query_parts, capsys):
+    query_parts.applyOrchestrationFlowDefaults("NATIVE_ALL")
+    assert query_parts.session.enable_hyde_retriever is False
+    query_parts.apply(Cmd("enable_hyde_retriever", "=", "true"))
+    assert query_parts.session.enable_hyde_retriever is True
+    query_parts.apply(Cmd("enable_hyde_retriever", "?"))
+    assert "True" in capsys.readouterr().out
+    query_parts.apply(Cmd("enable_hyde_retriever", "-"))
+    assert query_parts.session.enable_hyde_retriever is None
+
+
 @pytest.mark.parametrize(
     "command",
     [Cmd("orchestrator_flow", "!"), Cmd("orchestrator_flow", "*", "")],
@@ -128,8 +209,33 @@ def test_orchestration_flow_pickers_include_explanations(
 
     choices = picker.call_args.kwargs["choices"]
     flow_choice = next(choice for choice in choices if choice.value == flow_name)
-    assert explanation in flow_choice.name
+    assert " ".join(explanation.split()) in " ".join(flow_choice.name.split())
     assert flow_choice.name.startswith(f"{flow_name} — ")
+    assert picker.call_args.kwargs["multiline"] is True
+    assert picker.call_args.kwargs["max_height"] == "100%"
+
+
+@pytest.mark.parametrize("columns", [40, 60, 80, 120])
+def test_flow_picker_wraps_explanations_to_terminal_width(
+    query_parts,
+    monkeypatch: pytest.MonkeyPatch,
+    columns: int,
+) -> None:
+    import os
+    import Chat.QueryParts as module
+    from rich.cells import cell_len
+
+    monkeypatch.setattr(
+        module.shutil, "get_terminal_size", lambda: os.terminal_size((columns, 30))
+    )
+    flows = query_parts.cfg.get_dict("_ORCHESTRATION_FLOWS")
+    choices = query_parts._orchestration_flow_choices()
+
+    assert any("\n" in choice.name for choice in choices)
+    for choice in choices:
+        expected = f"{choice.value} — {flows[choice.value]['explanation']}"
+        assert " ".join(choice.name.split()) == " ".join(expected.split())
+        assert all(cell_len(line) <= columns - 2 for line in choice.name.splitlines())
 
 
 def test_help_matches_startup_sections_and_keeps_all_commands(query_parts, capsys):
@@ -146,7 +252,7 @@ def test_help_matches_startup_sections_and_keeps_all_commands(query_parts, capsy
     for key, spec in QueryParts.COMMAND_SPECS.items():
         assert f"      ▶ {key}:" in output
         assert spec["prompt"] in output
-    assert output.index("      ▶ rerank_query_source:") > positions[3]
+    assert output.index("      ▶ reranking_query_source:") > positions[3]
     assert output.index("      ▶ summary_length:") > positions[1]
     assert output.index("      ▶ threshold:") > positions[2]
     assert "show? displays grouped current values" in output
@@ -155,7 +261,7 @@ def test_help_matches_startup_sections_and_keeps_all_commands(query_parts, capsy
     for key in (
         "query_rewrite",
         "pronoun_subst",
-        "rerank_stage",
+        "rerank",
         "low_recall_rescue",
         "low_score_fallback",
         "grounding",
@@ -257,13 +363,13 @@ def test_query_rewrite_settings_have_separate_group(query_parts, capsys, enabled
 )
 def test_flow_defaults_seed_language_and_rerank_source(query_parts, flow, language):
     query_parts.session.retrieval_language_override = "something-stale"
-    query_parts.session.rerank_query_source = "ORIGINAL_QUERY"
+    query_parts.session.reranking_query_source = "ORIGINAL_QUERY"
     query_parts.session.enable_keyword_action_splitter = False
     query_parts.applyOrchestrationFlowDefaults(flow)
     assert query_parts.session.enable_keyword_action_splitter is True
     assert query_parts.session.retrieval_language_override == language
-    assert query_parts.session.rerank_query_source == (
-        query_parts.cfg.get_dict("_ORCHESTRATION_FLOWS")[flow]["rerank_query_source"]
+    assert query_parts.session.reranking_query_source == (
+        query_parts.cfg.get_dict("_ORCHESTRATION_FLOWS")[flow]["reranking_query_source"]
     )
 
 
@@ -440,14 +546,15 @@ def test_referent_setting_pickers(query_parts, monkeypatch, name, selection, exp
         getattr(query_parts.session, query_parts.COMMAND_SPECS[name]["attr"])
         == expected
     )
-    from InquirerPy.validator import ValidationError
+    from prompt_toolkit.validation import ValidationError
 
     validator = picker.text.call_args.kwargs["validate"]
     with pytest.raises(ValidationError):
         validator("nan")
 
 
-def test_referent_commands_are_parsed_and_applied(query_parts, monkeypatch):
+@pytest.fixture
+def initialized_query_parts(query_parts, monkeypatch):
     import Chat.QueryParts as module
 
     for dependency in (
@@ -468,6 +575,74 @@ def test_referent_commands_are_parsed_and_applied(query_parts, monkeypatch):
     )
     query_parts._initialized = False
     QueryParts.__init__(query_parts, cfg=query_parts.cfg, pretty=Mock(), helpers=Mock())
+    return query_parts
+
+
+def test_hyde_alias_and_picker_use_real_command_parser(
+    initialized_query_parts, monkeypatch
+):
+    import Chat.QueryParts as module
+
+    qp = initialized_query_parts
+    for command in qp.handle("hyde=true"):
+        qp.apply(command)
+    assert qp.session.enable_hyde_retriever is True
+    monkeypatch.setattr(module, "pick_value", Mock(return_value=False))
+    for command in qp.handle("hyde!"):
+        qp.apply(command)
+    assert qp.session.enable_hyde_retriever is False
+    assert qp.session_values()["hyde"] is False
+
+
+@pytest.mark.parametrize(
+    "name", ["indexed_queries_alternatives", "rerank_low_score_fallback"]
+)
+def test_config_boolean_override_commands(
+    initialized_query_parts: QueryParts,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+) -> None:
+    import Chat.QueryParts as module
+
+    qp = initialized_query_parts
+    monkeypatch.setattr(qp.cfg, "get_bool", Mock(return_value=False))
+    assert qp.session_values()[name] is False
+    for command in qp.handle(f"{name}=true"):
+        qp.apply(command)
+    assert getattr(qp.session, name) is True
+    qp.apply(Cmd(name, "?"))
+    assert f"[{name}] True (session)" in capsys.readouterr().out
+    qp.apply(Cmd(name, "=", "invalid"))
+    assert getattr(qp.session, name) is True
+    assert "boolean" in capsys.readouterr().out
+    monkeypatch.setattr(module, "pick_value", Mock(return_value=False))
+    qp.apply(Cmd(name, "!"))
+    assert getattr(qp.session, name) is False
+    qp.apply(Cmd(name, "-"))
+    assert getattr(qp.session, name) is None
+    qp.apply(Cmd(name, "?"))
+    assert f"[{name}] False (config)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["rerank_stage", "enable_rerank"])
+def test_removed_rerank_alias_does_not_change_override(
+    initialized_query_parts, name, capsys
+):
+    query_parts = initialized_query_parts
+    query_parts.session.rerank = False
+    for command in query_parts.handle(f"{name}=true"):
+        query_parts.apply(command)
+    assert query_parts.session.rerank is False
+    assert not hasattr(query_parts.session, name)
+    assert name not in query_parts.session_values()
+    capsys.readouterr()
+    query_parts.help()
+    assert name not in capsys.readouterr().out
+
+
+def test_referent_commands_are_parsed_and_applied(initialized_query_parts):
+    query_parts = initialized_query_parts
     commands = query_parts.handle(
         "query_rewrite=salient referent_confidence_threshold=0.25 referent_ambiguity_margin=0.1"
     )
@@ -660,13 +835,12 @@ def test_context_chunk_override_updates_warning_with_new_value(
     [
         "summary_length",
         "confidence_evaluation",
-        "enable_rerank",
+        "rerank",
         "strategy",
         "orchestrator_flow",
-        "force_retrieve_mode",
-        "main_query_source",
-        "secondary_query_source",
-        "rerank_query_source",
+        "main_retrieval_query_source",
+        "secondary_guardrail_query_source",
+        "reranking_query_source",
         "retrieval_language",
         "debug_level",
         "debug_mode",
@@ -686,7 +860,7 @@ def test_return_from_setting_picker_preserves_session_and_config(
     query_parts.allowed_debug_levels = {"off": 0, "normal": 3000, "verbose": 4000}
     query_parts.session.debug_level = 3000
     query_parts.session.debug_mode = "ge"
-    query_parts.session.enable_rerank = True
+    query_parts.session.rerank = True
     config_set = Mock()
     monkeypatch.setattr(query_parts.cfg, "set", config_set)
     monkeypatch.setattr(module, "get_active_language_codes", lambda cfg: ["en"])
@@ -699,6 +873,9 @@ def test_return_from_setting_picker_preserves_session_and_config(
     )
     picker = MagicMock()
     picker.select.return_value.execute.return_value = None
+    picker.select.return_value.application.layout.find_all_windows.return_value = [
+        Mock(content=picker.select.return_value.content_control)
+    ]
     monkeypatch.setattr(module, "inquirer", picker)
     before = dict(vars(query_parts.session))
 
@@ -910,9 +1087,8 @@ def test_boolean_picker_applies_true_and_false(
     picker.select.return_value.execute.return_value = enabled
     monkeypatch.setattr(module, "inquirer", picker)
 
-    query_parts.apply(Cmd("enable_rerank", "!"))
+    query_parts.apply(Cmd("rerank", "!"))
 
-    assert query_parts.session.enable_rerank is enabled
     assert query_parts.session.rerank is enabled
 
 
@@ -929,6 +1105,9 @@ def test_return_from_defaults_picker_does_not_reset_session(
     monkeypatch.setattr(query_parts.cfg, "set", config_set)
     picker = MagicMock()
     picker.select.return_value.execute.return_value = None
+    picker.select.return_value.application.layout.find_all_windows.return_value = [
+        Mock(content=picker.select.return_value.content_control)
+    ]
     monkeypatch.setattr(module, "inquirer", picker)
     before = dict(vars(query_parts.session))
 
@@ -944,7 +1123,6 @@ def test_return_from_defaults_picker_does_not_reset_session(
         "summary_temperature",
         "chunk_overlap",
         "temperature",
-        "rerank",
         "use_chat_context",
         "mark_text",
         "terminal_line_size",

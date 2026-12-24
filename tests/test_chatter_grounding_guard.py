@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from Grounding.Grounder import Grounder
 from Config.Config import Config
+from Gui.ScoreDigest import ScoreDigest
 
 _SRC = os.path.join(os.path.dirname(__file__), "..", "src", "Chat", "Chatter.py")
 
@@ -69,6 +70,7 @@ def _compile_confidence_methods() -> tuple[Any, Any]:
         "Symbols": _SymbolsStub,
         "AnswerConfidenceResult": object,
         "Any": Any,
+        "ScoreDigest": ScoreDigest,
     }
     exec(compile(_RESOLVE_ANSWER_CONFIDENCE_PAYLOAD_SRC, _SRC, "exec"), ns)
     exec(compile(_BUILD_ANSWER_CONFIDENCE_NOTICE_SRC, _SRC, "exec"), ns)
@@ -139,9 +141,10 @@ def test_default_answer_colors_cover_body_and_confidence() -> None:
     )
 
     lines = output.getvalue().splitlines()
-    assert len(lines) == 2
+    assert len(lines) == 3
     assert "Answer body." in lines[0]
-    assert "MEDIUM" in lines[1]
+    assert not Text.from_ansi(lines[1]).plain.strip()
+    assert "MEDIUM" in lines[2]
     for line in lines:
         decoded = Text.from_ansi(line)
         assert decoded.cell_len == 60
@@ -478,17 +481,19 @@ def _install_shared_stub(
     ],
 )
 @pytest.mark.parametrize("service", [False, True])
+@pytest.mark.parametrize("web_mode", ["0", "1"])
 def test_answer_guard_displays_unverified_prose_and_structures(
     body: str,
     short: bool,
     unverified: bool,
     service: bool,
+    web_mode: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from Chat.Chatter import AnswerMarkdownBox, Chatter
     from Chat.ConfidenceEvaluator import ConfidenceEvaluator
 
-    monkeypatch.setenv("WEB_SEARCH_MODE", "0")
+    monkeypatch.setenv("WEB_SEARCH_MODE", web_mode)
     answer = (
         body + "\n\nMetadata used:\n"
         "- FileName: Hedgehogs.pdf\n"
@@ -501,6 +506,7 @@ def test_answer_guard_displays_unverified_prose_and_structures(
         else "Hedgehogs are small nocturnal mammals."
     )
     chatter = MagicMock()
+    chatter.cfg.get_str.return_value = "RAGChatService" if service else "RAGChat"
     chatter.rag.parse_chat_command.return_value = ("", "")
     chatter.rag.retrieve.return_value = ("Hedgehogs are small nocturnal mammals.", 1)
     chatter.prompt = "Context: {context}\nQuery: {input}"
@@ -513,7 +519,7 @@ def test_answer_guard_displays_unverified_prose_and_structures(
     chatter._check_answer_compliance.return_value = False
     chatter.masker.mask.side_effect = lambda text: text
     chatter._build_answer_confidence_notice.return_value = ""
-    chatter.helpers.build_selected_sources_md.return_value = ""
+    chatter.helpers.build_document_metadata_md.return_value = ""
     chatter._grounding_language_detector.return_value = lambda *_args: "english"
     chatter.grounder = _Shell().grounder
     monkeypatch.setitem(
@@ -566,6 +572,18 @@ def test_answer_guard_displays_unverified_prose_and_structures(
 
     assert success
     assert content is not None
+    if not service:
+        from Helpers.Helpers import Helpers
+
+        expected = "Web search unavailable" if web_mode == "0" else "Local-only search"
+        assert content.count(expected) == 1
+        assert any(
+            expected in call.args[0] for call in chatter.print_llm_answer.call_args_list
+        )
+        notice = Helpers.web_search_notice(session)
+        content = content.removeprefix(notice)
+    else:
+        notice = ""
     partial = unverified and "Hedgehogs" in body
     displayed_answer = answer
     if service:
@@ -630,6 +648,7 @@ def test_answer_guard_displays_unverified_prose_and_structures(
         cli_answer = chatter.print_llm_answer.call_args.args[0].removeprefix(
             "**Answer:**\n\n"
         )
+        cli_answer = cli_answer.removeprefix(notice)
         assert cli_answer.startswith(
             Grounder.unverified_answer_notice(cli=True, partial=partial)
         )
@@ -642,7 +661,7 @@ def test_answer_guard_displays_unverified_prose_and_structures(
         if "Hedgehogs" in body:
             assert "\033[" in cli_answer
         chatter.confidence_logger.flush_turn_csv.assert_called_once_with(
-            session, outcome="grounding_unverified", answer_text=content
+            session, outcome="grounding_unverified", answer_text=notice + content
         )
     else:
         assert content == (
@@ -679,7 +698,7 @@ def test_answer_guard_displays_unverified_prose_and_structures(
         assert confidence.components["top_score"] == 0.8
         assert confidence.components["coverage"] == 1.0
         assert "grounding failed" in confidence.summary
-        assert "evidence_chunks=1" in confidence.summary
+        assert "| selected_chunks | 1 |" in confidence.summary
 
 
 def test_flow_disabled_grounding_does_not_require_grounding_inputs(
@@ -702,7 +721,6 @@ def test_flow_disabled_grounding_does_not_require_grounding_inputs(
     chatter._check_answer_compliance.return_value = False
     chatter.masker.mask.side_effect = lambda text: text
     chatter._build_answer_confidence_notice.return_value = ""
-    chatter.helpers.build_selected_sources_md.return_value = ""
     chatter.grounder = MagicMock()
     session = types.SimpleNamespace(
         query="question",
@@ -763,7 +781,6 @@ def test_web_leg_shows_answer_and_preserves_confidence_when_grounding_fails(
     chatter._check_answer_compliance.return_value = False
     chatter.masker.mask.side_effect = lambda text: text
     chatter._build_answer_confidence_notice.return_value = ""
-    chatter.helpers.build_selected_sources_md.return_value = ""
     chatter._grounding_language_detector.return_value = lambda *_args: "english"
     chatter.grounder = _Shell().grounder
     monkeypatch.setattr(chatter.grounder, "has_grounded_evidence", lambda *_args: False)
@@ -873,6 +890,7 @@ def test_rendered_user_query_is_delivered_without_template_or_chunks(
         Chatter._build_query_notice(chatter, current, query, **kwargs)
     )
     templates = {
+        "_FRIENDLY_NAME": "RAGChatService" if service else "RAGChat",
         "_PROMPT_KEYWORD_ACTION_ANSWER": _PROMPT_KEYWORD_ACTION_ANSWER,
         "_PROMPT_KEYWORD_ACTION_OPERATION": _PROMPT_KEYWORD_ACTION_OPERATION,
     }
@@ -885,7 +903,7 @@ def test_rendered_user_query_is_delivered_without_template_or_chunks(
     chatter.masker.mask.side_effect = lambda text: text
     chatter._build_answer_confidence_notice.return_value = ""
     chatter._build_answer_confidence_notice_cli.return_value = ""
-    chatter.helpers.build_selected_sources_md.return_value = ""
+    chatter.helpers.build_document_metadata_md.return_value = ""
     chatter.grounder.is_answer_too_short.return_value = False
     chatter.grounder.has_grounded_evidence.return_value = True
     chatter.grounder.collect_web_texts.return_value = []
@@ -1143,7 +1161,8 @@ def test_terminal_output_order_and_blocked_answer(blocked, monkeypatch):
     output = "\n".join(text for text, _ in events)
     labels = ["Original query", "Rewritten query"]
     if not blocked:
-        labels += ["answer body", "grounded link", "metadata", "sources"]
+        labels += ["answer body", "grounded link", "metadata"]
+        assert ("sources", "") not in events
     labels += ["query check", "answer check"]
     if not blocked:
         labels += ["Answer confidence:"]
@@ -1190,6 +1209,7 @@ def test_new_topic_resets_history_without_leaking_command_into_answer_prompt(
     chatter._check_answer_compliance.return_value = False
     chatter.masker.mask.side_effect = lambda text: text
     chatter._build_answer_confidence_notice.return_value = ""
+    chatter.helpers.build_document_metadata_md.return_value = ""
     chatter.grounder.is_answer_too_short.return_value = True
     chatter.grounder.short_answer_notice.return_value = "Grounding skipped.\n\n"
     chatter.cfg.get_str.return_value = _PROMPT_KEYWORD_ACTION_ANSWER
@@ -1359,7 +1379,7 @@ class TestGroundingGuardHelpers:
         notice = _ConfidenceShell._build_answer_confidence_notice(session)
         assert notice.startswith("\n\n---\n\n**Answer confidence:**")
         assert "MEDIUM" in notice
-        assert "C_final=0.64" in notice
+        assert "C_heuristic=0.64" in notice
 
     def test_build_answer_confidence_notice_empty_when_unset(self) -> None:
         session = _ConfidenceSessionStub()

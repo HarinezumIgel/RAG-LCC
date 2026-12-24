@@ -466,7 +466,7 @@ def test_named_topic_reaches_web_stage_after_unrelated_history(nlp, monkeypatch)
         confidence_logger=Mock(),
         pretty=Mock(),
         perf_logger=Mock(),
-        _prepare_session=Mock(return_value=query),
+        prepare_session=Mock(return_value=query),
         _detect_raw_query_language=Mock(return_value="english"),
         parse_chat_command=RAGChatImpl.parse_chat_command,
         web_retriever=SimpleNamespace(query=Mock(return_value=[])),
@@ -576,7 +576,7 @@ def test_first_turn_definite_topic_reaches_split_plan(nlp, query, monkeypatch):
         ),
         confidence_logger=Mock(),
         pretty=Mock(),
-        _prepare_session=Mock(return_value=query),
+        prepare_session=Mock(return_value=query),
         _detect_raw_query_language=Mock(return_value="english"),
     )
     host._resolve_referents = lambda s, q: QueryNormalizer._resolve_referents(
@@ -687,10 +687,10 @@ def test_orchestrator_session_mode_override(configured, override, expected):
     host = SimpleNamespace(
         cfg=SimpleNamespace(get_dict=Mock(return_value=config)),
         chatContext=SimpleNamespace(conversation_id=None),
-        _prepare_session=Mock(return_value=session.query),
+        prepare_session=Mock(return_value=session.query),
         _detect_raw_query_language=Mock(),
         _resolve_referents=Mock(return_value=session.query),
-        _normalize_query=Mock(return_value=(session.query, [])),
+        normalize_query=Mock(return_value=(session.query, [])),
     )
     Orchestrator(host)._resolve_plan(session)
     assert host._resolve_referents.called is expected
@@ -715,10 +715,10 @@ def test_orchestrator_selects_rewrite_mode(mode, expected):
     host = SimpleNamespace(
         cfg=SimpleNamespace(get_dict=Mock(return_value={})),
         chatContext=SimpleNamespace(conversation_id=None),
-        _prepare_session=Mock(return_value=session.query),
+        prepare_session=Mock(return_value=session.query),
         _detect_raw_query_language=Mock(),
         _resolve_referents=Mock(return_value=session.query),
-        _normalize_query=Mock(return_value=(session.query, [])),
+        normalize_query=Mock(return_value=(session.query, [])),
     )
     Orchestrator(host)._resolve_plan(session)
     assert host._resolve_referents.called is expected
@@ -1416,6 +1416,7 @@ def test_orchestrator_plan_runs_resolver_before_normalization(nlp, history_avail
         max_history_turns=3,
         rewrite_was_underspecified=False,
         enable_keyword_action_splitter=False,
+        history_rewrite_input_query=None,
         retrieve_mode="VECTOR",
         web_search=False,
         fetch_page_content=False,
@@ -1431,9 +1432,9 @@ def test_orchestrator_plan_runs_resolver_before_normalization(nlp, history_avail
         ),
         confidence_logger=Mock(),
         pretty=Mock(),
-        _prepare_session=Mock(return_value=query),
+        prepare_session=Mock(return_value=query),
         _detect_raw_query_language=Mock(return_value="english"),
-        _normalize_language_bucket=Mock(return_value="en"),
+        normalize_language_bucket=Mock(return_value="en"),
     )
     orchestrator = Orchestrator(host)
     orchestrator.orchestratorMessages = Mock()
@@ -1441,10 +1442,10 @@ def test_orchestrator_plan_runs_resolver_before_normalization(nlp, history_avail
     host._resolve_referents = lambda s, q: QueryNormalizer._resolve_referents(
         host, s, q
     )
-    host._normalize_query = Mock(side_effect=lambda s, _: (s.query, []))
+    host.normalize_query = Mock(side_effect=lambda s, _: (s.query, []))
     gate_cfg: Any = SimpleNamespace(get=Mock(return_value=[]))
     gate = RetrievalGate(cfg=gate_cfg, pretty=Mock(), nlp=nlp)
-    host._check_gates = lambda s, _q: gate.check_pronouns_resolved(s)
+    host.check_gates = lambda s, _q: gate.check_pronouns_resolved(s)
 
     plan = orchestrator._resolve_plan(session)
 
@@ -1453,7 +1454,7 @@ def test_orchestrator_plan_runs_resolver_before_normalization(nlp, history_avail
         "Are hedgehogs mammals?" if history_available else query
     )
     assert session.rewrite_was_underspecified is not history_available
-    assert host._normalize_query.call_args.args[0].query == plan.final_query
+    assert host.normalize_query.call_args.args[0].query == plan.final_query
     assert session.referent_resolution["status"] == (
         "resolved" if history_available else "unresolved"
     )
@@ -1517,10 +1518,10 @@ def test_service_prefix_is_preserved_through_latest_answer_fallback(nlp):
         ),
         confidence_logger=Mock(),
         pretty=Mock(),
-        _prepare_session=Mock(return_value=original),
+        prepare_session=Mock(return_value=original),
         _detect_raw_query_language=Mock(return_value="english"),
         parse_chat_command=RAGChatImpl.parse_chat_command,
-        _normalize_query=Mock(side_effect=lambda s, _: (s.query, [])),
+        normalize_query=Mock(side_effect=lambda s, _: (s.query, [])),
     )
     host._resolve_referents = lambda s, q: QueryNormalizer._resolve_referents(
         host, s, q
@@ -1554,6 +1555,7 @@ def test_service_system_prefix_is_not_analyzed_or_substituted(nlp):
         rewrite_was_underspecified=False,
         enable_keyword_action_splitter=False,
         retrieve_mode="VECTOR",
+        history_rewrite_input_query=None,
         web_search=False,
         fetch_page_content=False,
     )
@@ -1578,9 +1580,9 @@ def test_service_system_prefix_is_not_analyzed_or_substituted(nlp):
         ),
         confidence_logger=Mock(),
         pretty=Mock(),
-        _prepare_session=Mock(return_value=original),
+        prepare_session=Mock(return_value=original),
         _detect_raw_query_language=Mock(return_value="english"),
-        _normalize_language_bucket=Mock(return_value="en"),
+        normalize_language_bucket=Mock(return_value="en"),
         parse_chat_command=RAGChatImpl.parse_chat_command,
     )
     orchestrator = Orchestrator(host)
@@ -1589,7 +1591,7 @@ def test_service_system_prefix_is_not_analyzed_or_substituted(nlp):
     host._resolve_referents = lambda s, q: QueryNormalizer._resolve_referents(
         host, s, q
     )
-    host._normalize_query = Mock(side_effect=lambda s, _: (s.query, []))
+    host.normalize_query = Mock(side_effect=lambda s, _: (s.query, []))
 
     plan = orchestrator._resolve_plan(session)
 
@@ -1632,7 +1634,7 @@ def test_original_query_selector_uses_expanded_form_for_retrieval():
         user_language="english",
     )
     orchestrator = Orchestrator(
-        SimpleNamespace(_normalize_language_bucket=Mock(return_value="en"))
+        SimpleNamespace(normalize_language_bucket=Mock(return_value="en"))
     )
     plan = RetrievalPlan(query, expanded, [], "VECTOR", expanded, expanded)
     assert (
@@ -1676,7 +1678,7 @@ def test_splitter_receives_resolved_query_and_rejects_lost_referent(
         helperInstance=Mock(),
         promptRewrite=SimpleNamespace(_nlp_for_session=Mock(return_value=nlp)),
         _detect_raw_query_language=Mock(),
-        _normalize_language_bucket=Mock(),
+        normalize_language_bucket=Mock(),
     )
     session: Any = SimpleNamespace(
         user_language="english",

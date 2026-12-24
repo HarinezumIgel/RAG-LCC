@@ -472,7 +472,7 @@ def test_html_answer_pages_include_full_confidence_without_grounding_it(
         level="LOW",
         score=0.0,
         components={},
-        summary=ConfidenceEvaluator().build_confidence_summary(
+        summary=ConfidenceEvaluator().score_digest.build_confidence_summary(
             level="LOW",
             score=0.0,
             c_top=0.33,
@@ -500,8 +500,7 @@ def test_html_answer_pages_include_full_confidence_without_grounding_it(
     session.chunk_texts_for_grounding = [EVIDENCE, confidence.summary]
     answer = EVIDENCE + "\n\n" + DIAGRAM
     session.last_answer_content = answer + Chatter._build_answer_confidence_notice(
-        confidence,
-        monospace=channel == "service_stream",
+        confidence
     )
     if channel.startswith("cli"):
         session.browser_answer_content = answer
@@ -529,28 +528,68 @@ def test_html_answer_pages_include_full_confidence_without_grounding_it(
     assert page.count("Answer confidence:") == 1
     _, confidence_html = page.split('<section class="answer-confidence">', 1)
     assert confidence.summary.splitlines()[0] in confidence_html
+    assert "<table>" in confidence_html
+    assert confidence_html.count("<table>") == 2
+    for value in ("0.69", "0.50", "not assessed"):
+        assert re.search(rf"<td(?:\s[^>]*)?>{re.escape(value)}</td>", confidence_html)
     for metric in (
-        "C_final=0.00",
-        "C_top=0.33",
-        "C_mean_top3=0.19",
-        "C_coverage=0.15",
-        "C_local=0.05",
-        "C_fallback_penalty=0.00",
-        "top_score=0.66",
-        "mean_top3=0.64",
-        "coverage=1.00",
-        "local_share=1.00",
-        "evidence_chunks=50",
-        "rerank_fallback=off",
+        "C_heuristic",
+        "C_top_score",
+        "C_mean_top3",
+        "C_slot_utilization",
+        "C_local_share",
+        "C_fallback_penalty",
+        "top_score",
+        "mean_top3",
+        "slot_utilization",
+        "local_share",
+        "selected_chunks",
+        "rerank_fallback",
         "Heuristic Confidence:",
-        "Static retrieval diagnostics (not answer-quality verification):",
-        "LLM review - answer text only (judge model: openai/qwen2_5_14b_instruct):",
+        "Heuristic metric<br>(no answer quality verification)",
+        "Judge: openai/qwen2_5_14b_instruct<br>(answer text only)",
         "citation support: not assessed.",
     ):
         assert metric in confidence_html
+    assert ">0.00</td>" in confidence_html
+    assert ">50</td>" in confidence_html
     assert '<mark class="grounded">' not in confidence_html
     assert "<script>alert(1)</script>" not in confidence_html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in confidence_html
+
+
+def test_html_confidence_header_breaks_do_not_unescape_model_html():
+    from Chat.ConfidenceEvaluator import ConfidenceEvaluator
+    from Gui.GroundedAnswerHtmlRenderer import GroundedAnswerHtmlRenderer
+    from types import SimpleNamespace
+
+    evaluator = ConfidenceEvaluator()
+    result = evaluator.store_answer_confidence(
+        SimpleNamespace(final_chunks_to_llm=1),
+        [],
+        emit=False,
+    )
+    result.judge_model = "model<br>(answer text only)<script>alert(1)</script>"
+    evaluator.add_quality_dimensions(
+        result,
+        {
+            "evidence_relevance": {"heuristic": 0.74},
+            "internal_consistency": {"llm": 0.9},
+        },
+    )
+    page, _ = GroundedAnswerHtmlRenderer().render(
+        "Answer\n\n---\n\n**Answer confidence:**\n" + result.summary,
+        grounder=None,
+        session=None,
+        evidence_texts=[],
+        mark_supported=False,
+    )
+    assert "Heuristic metric<br>(no answer quality verification)" in page
+    assert (
+        "Judge: model&lt;br&gt;(answer text only)&lt;script&gt;alert(1)&lt;/script&gt;"
+        "<br>(answer text only)"
+    ) in page
+    assert "<script>alert(1)</script>" not in page
 
 
 @pytest.mark.parametrize(

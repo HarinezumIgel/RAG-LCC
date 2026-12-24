@@ -35,12 +35,15 @@ pytorch_wheels/
 DocsToLoadOrClassify/
 Articles/
 Documentation/Private/
+Documentation/Pics/preso/
 JupiterNoteBooks/
 .caches/
 
 # =====================================================
 # Security: PEM keys
 # =====================================================
+# Keep local TLS certificates out of Git; this rule does not affect SVN.
+/certs/
 # Ignore ALL PEM files
 *.pem
 
@@ -57,4 +60,5 @@ scripts_posh/
 # AI Stuff
 # =====================================================
 .agents/
+.github/
 ``

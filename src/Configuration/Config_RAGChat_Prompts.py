@@ -99,8 +99,7 @@ STEP 3 — Confirm each entity is actually discussed in at least one chunk's Con
 STEP 4 — Emit the full list. Do NOT stop after 3–5 items. Do NOT collapse similar items.
          Before answering, verify your answer mentions EVERY file from the DISTINCT SOURCE FILES list.
 
-OUTPUT FORMAT — your response MUST contain TWO sections in this exact order,
-and you MUST NOT skip either section:
+OUTPUT FORMAT — your response MUST contain exactly one section:
 
 ### Answer
 A complete, direct answer to the query, written in Markdown.
@@ -109,14 +108,7 @@ Do not invent connections or attributes not present in the text.
 If the query asks "which of X, Y, Z are <attribute>",
 you MUST explicitly state for EVERY entity listed in the query
 whether the context confirms the attribute, denies it, or is silent on it — never omit an entity.
-This section MUST contain at least one full sentence and MUST NOT be empty or replaced by metadata.
-
-### Sources
-A bullet list of the metadata fields for EVERY distinct FileName you used to answer
-(one bullet group per distinct FileName — do not repeat the same FileName):
-  - FileName
-  - FilePath
-  - Page (use the printed page label shown in the source header, if available)
+This section MUST contain at least one full sentence and MUST NOT be empty.
 
 MERMAID DIAGRAMS:
 When the user requests a diagram, or a diagram clearly improves the answer, use a Mermaid

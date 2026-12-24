@@ -125,9 +125,10 @@ class Informer:
             base_url=base_url,
             probe_path="/api/tags",
             generate_path="/api/generate",
-            default_port=11434,
+            default_port=(11444 if endpoint_args["TLS_ENABLED"] else 11434),
             headers=headers,
             label="OLLAMA",
+            verify=endpoint_args["VERIFY_TLS"],
         )
         if effective_url is None:
             configured_base = self.helpers.normalize_base_url(base_url)
@@ -137,13 +138,18 @@ class Informer:
             model_info = f" (model: {model_name})" if model_name else ""
             msg = (
                 f"Can't reach OLLAMA on: {configured_base}{model_info}. "
-                "Start Ollama (`ollama serve`) or update _MODELS.ollama._OLLAMA.BASE_URL."
+                "Start Ollama (`ollama serve`) or update the Ollama CONNECTION URLs."
             )
             self.pretty.write("E", "OLLAMA", msg, color=RED)
             raise OllamaNotRunning(msg)
 
         if effective_url != base_url:
-            self.cfg.set("_MODELS.ollama._OLLAMA.BASE_URL", effective_url, force=True)
+            protocol = "HTTPS" if endpoint_args["TLS_ENABLED"] else "HTTP"
+            self.cfg.set(
+                f"_MODELS.ollama._OLLAMA.CONNECTION.{protocol}.BASE_URL",
+                effective_url,
+                force=True,
+            )
             self.pretty.write(
                 "W",
                 "OLLAMA",
@@ -172,9 +178,10 @@ class Informer:
             base_url=base_url,
             probe_path="/v1/models",
             generate_path=path_suffix,
-            default_port=4000,
+            default_port=(4001 if endpoint_args["TLS_ENABLED"] else 4000),
             headers=headers,
             label="VLLM",
+            verify=endpoint_args["VERIFY_TLS"],
         )
         if effective_url is None:
             model_name = str(
@@ -183,13 +190,18 @@ class Informer:
             model_info = f" (model: {model_name})" if model_name else ""
             msg = (
                 f"Can't reach VLLM on: {configured_base}{model_info}. "
-                "Start vLLM or update _MODELS.vllm._VLLM.BASE_URL."
+                "Start vLLM or update the vLLM CONNECTION URLs."
             )
             self.pretty.write("E", "VLLM", msg, color=RED)
             raise VllmNotRunning(msg)
 
         if effective_url != base_url:
-            self.cfg.set("_MODELS.vllm._VLLM.BASE_URL", effective_url, force=True)
+            protocol = "HTTPS" if endpoint_args["TLS_ENABLED"] else "HTTP"
+            self.cfg.set(
+                f"_MODELS.vllm._VLLM.CONNECTION.{protocol}.BASE_URL",
+                effective_url,
+                force=True,
+            )
             self.pretty.write(
                 "W",
                 "VLLM",

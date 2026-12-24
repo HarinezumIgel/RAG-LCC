@@ -102,7 +102,16 @@ def test_run_ensemble_checks_smoke(monkeypatch):
                         "FRIENDLY_NAME": "test-ollama",
                         "SOURCE": "local",
                         "STREAMING_REQ": False,
-                        "BASE_URL": "http://localhost:11434",
+                        "CONNECTION": {
+                            "USE_TLS": False,
+                            "HTTP": {
+                                "BASE_URL": "http://localhost:11434/api/generate",
+                            },
+                            "HTTPS": {
+                                "BASE_URL": "https://localhost:11444/api/generate",
+                                "CERT_CHECK": True,
+                            },
+                        },
                     },
                 },
             },

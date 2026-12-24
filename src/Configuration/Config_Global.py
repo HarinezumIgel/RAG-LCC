@@ -20,7 +20,7 @@ import os
 
 from Compliance.path_validation import validate_absolute_path
 
-_VERSION = "v0.5.2.2.2/1710 2026-12-02"
+_VERSION = "v0.6/1755 2026-12-24"
 
 # -----------------------------------------------------------------------------
 # Adjust these hashes when you changed any of these files:
@@ -142,12 +142,14 @@ _ALLOWED_DEBUG_LEVELS = {
     # Answer grounding: translated answer text (or no-translation-needed status),
     # per-chunk sentence matches, snippet counts, marker type.
     "Grounding": 3300,
+    "Session": 3320,  # Selected session state at retrieval checkpoints
     "Summary Details": 3400,  # Intermediate batch and aggregation summaries
     "Algos": 4000,  # Scorer internals, masker, accumulator, keyword extraction
     "Components": 5500,  # Synonyms detail, argostranslate, transformers, URL logging
     "Chat Prompt": 6000,  # Full prompt text sent to LLM
     "Extracted Content": 7000,  # Raw document content from classification
     "LLM Response": 8000,  # Raw LLM request/response detail
+    "TLS": 8100,  # Provider HTTPS verification and connection diagnostics
     "Streaming": 10000,  # Per-chunk raw streaming output
     "Markdown": 15000,  # markdown-it parser debug output
 }

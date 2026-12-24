@@ -9,18 +9,17 @@ after the provider (``_OLLAMA`` / ``_VLLM``).
 Values are read through the merged config so overrides still apply.
 """
 
-from typing import Any, Protocol, cast
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, cast
 
 import Configuration.Config_Models as Config_Models
 
+if TYPE_CHECKING:
+    from Config.Config import Config
+
 ACTIVE_PREFIX = "_ACTIVE"
 ENDPOINT_SELECTOR = "_ACTIVE_ENDPOINT"
-
-
-class _ConfigLike(Protocol):
-    def get_str(self, key: str, default: str = "") -> str: ...
-
-    def get_dict(self, key: str, default: Any = None) -> Any: ...
 
 
 def model_selectors() -> list[str]:
@@ -31,7 +30,7 @@ def model_selectors() -> list[str]:
 
 
 def resolve_model_entry(
-    cfg: _ConfigLike, selector: str, role: str | None = None
+    cfg: Config, selector: str, role: str | None = None
 ) -> tuple[str, str, dict[str, Any]]:
     """Return ``(impl, role, raw_entry)`` for an _ACTIVE_* selector or impl key.
 
@@ -56,7 +55,7 @@ def resolve_model_entry(
     return impl, role, cast(dict[str, Any], impl_set[role])
 
 
-def active_model_entries(cfg: _ConfigLike) -> dict[str, dict[str, Any]]:
+def active_model_entries(cfg: Config) -> dict[str, dict[str, Any]]:
     """Return ``{"impl.role": raw_entry}`` for every _MODELS entry in use.
 
     - Models (_LLM, _EMBED, ...): the impl chosen by their _ACTIVE_* selector.
@@ -113,11 +112,13 @@ def provider_overrides(entry: dict[str, Any], endpoint: str) -> dict[str, Any]:
 def apply_provider_slot(entry: dict[str, Any], endpoint: str) -> dict[str, Any]:
     """Flatten the provider slots of a role entry for the active endpoint.
 
-    A role entry may hold per-provider settings in nested dicts named after the
-    endpoint in upper case (``"OLLAMA": {"MODEL": ...}``, ``"VLLM": {...}``).
-    The slot of *endpoint* overrides the role-level keys; the other provider
-    slots are dropped.  Returns a new dict; *entry* is not modified.
+    Apply the selected provider slot to a copy of the model entry. A model's
+    ``"VLLM"`` or ``"OLLAMA"`` slot may contain a complete ``"CONNECTION"``
+    block; the selected slot is kept and the inactive provider slot omitted.
     """
-    flat = {k: v for k, v in entry.items() if not isinstance(v, dict)}
+    flat: dict[str, Any] = {}
+    for key, value in entry.items():
+        if not isinstance(value, dict) or key == "CONNECTION":
+            flat[key] = value
     flat.update(provider_overrides(entry, endpoint))
     return flat

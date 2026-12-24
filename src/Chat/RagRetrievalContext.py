@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from typing import Sequence, Tuple
 
-    from chromadb.api.models.Collection import Collection
     from langchain_chroma import Chroma
     from langchain_core.documents import Document
 
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from Chat.ConfidenceEvaluator import ConfidenceEvaluator
     from Chat.Query.PromptRewrite import PromptRewrite
     from Chat.RetrievalGate import RetrievalGate
+    from chromadb import Collection
     from Compliance.SharedHelpers import SharedHelpers
     from Config.Config import Config
     from Globals.Session import Session
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from Orchestrator.OrchestratorTypes import VectorStageResult
     from Retrievers.BM25Retriever import BM25Retriever
     from Retrievers.GraphRetriever import GraphRetriever
+    from Retrievers.HyDE import HyDE
     from Retrievers.RegexRetriever import RegexRetriever
     from Retrievers.WebPreFilter import WebPreFilter
     from Retrievers.WebRetriever import WebRetriever
@@ -66,6 +68,8 @@ class RagRetrievalContext(Protocol):
 
     graph_retriever: GraphRetriever
 
+    hyde_retriever: HyDE
+
     helperInstance: Helpers
 
     intent_filter: WebSearchFilter
@@ -96,6 +100,32 @@ class RagRetrievalContext(Protocol):
 
     def set_vector_store(self, mySession: Session) -> bool: ...
 
+    def set_vector_store_for_retrieval(self, mySession: Session) -> bool:
+        """Select the session's vector store during an active retrieval."""
+        ...
+
+    def prepare_session(self, mySession: Session) -> str:
+        """Prepare per-turn state and return the original user query."""
+        ...
+
+    def normalize_query(
+        self, mySession: Session, user_query_original: str
+    ) -> tuple[str, list[str]]:
+        """Normalize the user query and return its retrieval variants."""
+        ...
+
+    def check_gates(self, mySession: Session, final_query: str) -> bool:
+        """Apply query gates and indicate whether retrieval may continue."""
+        ...
+
+    def build_context(self, mySession: Session, chosen: list[Any]) -> Tuple[str, int]:
+        """Format selected documents as the grounded model context."""
+        ...
+
+    def print_web_debug(self, docs: list[Any]) -> None:
+        """Print diagnostic scores and source details for web results."""
+        ...
+
     @staticmethod
     def _chroma_where(flt: "dict[str, Any] | None") -> "dict[str, Any] | None": ...
 
@@ -103,7 +133,9 @@ class RagRetrievalContext(Protocol):
 
     def _set_vector_store(self, mySession: Session) -> bool: ...
 
-    def _get_rerank_language_queries(self) -> dict[str, str]: ...
+    def _get_rerank_language_queries(self) -> dict[str, str]:
+        """Return rerank queries keyed by detected language."""
+        ...
 
     def _predict_rerank_scores(
         self,
@@ -118,11 +150,17 @@ class RagRetrievalContext(Protocol):
 
     def _predict_keyword_action_scores(
         self, mySession: Session, candidates: list[Any], pairs: list[tuple[str, str]]
-    ) -> list[float]: ...
+    ) -> list[float]:
+        """Score split-query candidates against their associated information needs."""
+        ...
 
-    def _rerank(self, mySession: Session, all_docs: list[Any]) -> list[Any]: ...
+    def _rerank(self, mySession: Session, all_docs: list[Any]) -> list[Any]:
+        """Rerank retrieved documents against the active session query."""
+        ...
 
-    def _print_chroma_debug(self, docs: Sequence[Any]) -> None: ...
+    def _print_chroma_debug(
+        self, docs: Sequence[Any], *, channel: str = "Chroma"
+    ) -> None: ...
 
     def _get_translator(self, backend: str) -> Any: ...
 
@@ -131,7 +169,9 @@ class RagRetrievalContext(Protocol):
     def _retrieve(self, mySession: Session) -> Tuple[str, int]: ...
 
     @staticmethod
-    def parse_chat_command(query: str) -> tuple[str, str]: ...
+    def parse_chat_command(query: str) -> tuple[str, str]:
+        """Separate an in-chat command prefix from its argument."""
+        ...
 
     @staticmethod
     def summary_selection_warning(session: Session, target: str = "") -> str | None: ...
@@ -152,9 +192,13 @@ class RagRetrievalContext(Protocol):
         self, mySession: Session
     ) -> tuple[str, Any]: ...
 
-    def _resolve_referents(self, mySession: Session, query: str) -> str: ...
+    def _resolve_referents(self, mySession: Session, query: str) -> str:
+        """Expand or clarify references using the current conversation history."""
+        ...
 
-    def _detect_raw_query_language(self, mySession: Session, raw_query: str) -> str: ...
+    def _detect_raw_query_language(self, mySession: Session, raw_query: str) -> str:
+        """Detect and store the language of the unnormalized user query."""
+        ...
 
     @staticmethod
     def _is_native_retrieval(mySession: Session) -> bool: ...
@@ -185,7 +229,10 @@ class RagRetrievalContext(Protocol):
     ) -> bool: ...
 
     def _log_query_language_drift(
-        self, mySession: Session, raw_query_language: str, orig_translated_query_en: str
+        self,
+        mySession: Session,
+        raw_query_language: str,
+        history_rewrite_input_query: str,
     ) -> None: ...
 
     def _set_effective_query_metadata(
@@ -204,24 +251,30 @@ class RagRetrievalContext(Protocol):
     def _check_gates(self, mySession: Session, final_query: str) -> bool: ...
 
     @staticmethod
-    def _resolve_file_filter(mySession: Session) -> dict[str, Any] | None: ...
+    def resolve_file_filter(mySession: Session) -> dict[str, Any] | None:
+        """Build a retrieval filter from the file or path selected in the session."""
+        ...
 
     def _query_language_label(
         self, mySession: Session, *, file_filter: dict[str, Any] | None = None
     ) -> str: ...
 
-    def _normalize_language_bucket(self, language: Any) -> str | None: ...
+    def normalize_language_bucket(self, language: Any) -> str | None:
+        """Normalize a language label to the retrieval pipeline's language bucket."""
+        ...
 
-    def _shape_graph_regex_stage_queries(
+    def shape_indexed_stage_queries(
         self,
         mySession: Session,
         *,
         language_bucket: str | None,
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         enable_translation: bool = True,
         enable_synonym_expansion: bool = True,
-    ) -> tuple[str, str]: ...
+    ) -> tuple[str, str]:
+        """Shape primary and guardrail queries for indexed retrieval stages."""
+        ...
 
     def _expand_indexed_query_with_synonyms(self, query: str) -> str: ...
 
@@ -230,80 +283,97 @@ class RagRetrievalContext(Protocol):
         *,
         mySession: Session,
         retriever: Any,
+        directory_for_collection: Callable[[str], str],
         label: str,
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         use_guardrail: bool,
         file_filter: dict[str, Any] | None,
     ) -> tuple[list[Any], int, int]: ...
 
-    def _run_vector_retriever_with_guardrail(
+    def run_vector_retriever_with_guardrail(
         self,
         *,
         mySession: Session,
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         use_guardrail: bool,
         alternate_queries: list[str],
-    ) -> VectorStageResult: ...
+    ) -> VectorStageResult:
+        """Run vector retrieval for primary, guardrail, and alternate queries."""
+        ...
 
     @staticmethod
-    def _mode_flags_for_local_retrievers(
+    def mode_flags_for_local_retrievers(
         retrieve_mode: str,
-    ) -> tuple[bool, bool, bool, bool]: ...
+    ) -> tuple[bool, bool, bool, bool]:
+        """Resolve which local retrievers a retrieval mode enables."""
+        ...
 
     @staticmethod
     def _is_guardrail_query_active(
-        primary_query: str, guardrail_query: str
-    ) -> bool: ...
+        main_retrieval_query: str, secondary_guardrail_query: str
+    ) -> bool:
+        """Return whether the guardrail query adds a distinct retrieval leg."""
+        ...
 
     def _resolve_guardrail_queries(
-        self, *, bm25_query: str, orig_translated_query_en: str
-    ) -> tuple[str, str, bool]: ...
+        self, *, main_retrieval_query: str, flow_translation_source_query: str
+    ) -> tuple[str, str, bool]:
+        """Select the primary and guardrail queries for the active turn."""
+        ...
 
     @staticmethod
-    def _accumulate_topk_counts(
-        current_orig_query_en: int,
-        current_post_rewrite_query_en: int,
-        add_orig_query_en: int,
-        add_post_rewrite_query_en: int,
-    ) -> tuple[int, int]: ...
+    def accumulate_retrieval_hit_counts(
+        current_guardrail_hits: int,
+        current_main_hits: int,
+        additional_guardrail_hits: int,
+        additional_main_hits: int,
+    ) -> tuple[int, int]:
+        """Add returned hits separately for main and guardrail searches."""
+        ...
 
-    def _indexed_retriever_specs(
+    def indexed_retriever_specs(
         self,
         mySession: Session,
         *,
         bm25_enabled: bool,
         graph_enabled: bool,
         regex_enabled: bool,
-    ) -> list[tuple[str, bool, float, Any, int, Any]]: ...
+    ) -> list[tuple[str, bool, float, Any, int, Any]]:
+        """Build configured indexed-retriever invocations for this flow."""
+        ...
 
-    def _run_indexed_local_retrievers(
+    def run_indexed_local_retrievers(
         self,
         mySession: Session,
         *,
         indexed_specs: list[tuple[str, bool, float, Any, int, Any]],
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         use_guardrail: bool,
         file_filter: dict[str, Any] | None,
-    ) -> tuple[dict[str, list[Any]], int, int]: ...
+    ) -> tuple[dict[str, list[Any]], int, int]:
+        """Run enabled indexed retrievers and collect their stage results."""
+        ...
 
-    def _store_guardrail_retrieval_topk(
+    def store_guardrail_retrieval_hit_counts(
         self,
         mySession: Session,
         *,
-        top_k_orig_query_en: int,
-        top_k_post_rewrite_query_en: int,
-    ) -> None: ...
+        guardrail_retrieval_hit_count: int,
+        main_retrieval_hit_count: int,
+    ) -> None:
+        """Store top-k counts for the primary and guardrail retrieval legs."""
+        ...
 
     def _fetch_local_docs(
         self,
         mySession: Session,
         retrieve_mode: str,
-        bm25_query: str,
+        main_retrieval_query: str,
         alternate_queries: list[str],
-        orig_translated_query_en: str = "",
+        flow_translation_source_query: str = "",
     ) -> tuple[list[Any], list[Any], list[Any], list[Any]]: ...
 
     def _fetch_web_docs(
@@ -318,7 +388,8 @@ class RagRetrievalContext(Protocol):
         *,
         rrf_k: int,
         limit: int | None,
-    ) -> list[Any] | None: ...
+        session: Session | None = None,
+    ) -> tuple[list[Any], int | None, float | None] | None: ...
 
     def _merge_and_select(
         self,
@@ -328,7 +399,10 @@ class RagRetrievalContext(Protocol):
         graph_docs: list[Any],
         regex_docs: list[Any],
         web_docs: list[Any],
-    ) -> list[Any]: ...
+        hyde_docs: list[Any] | None = None,
+    ) -> list[Any]:
+        """Merge retriever results, rerank candidates, and select final chunks."""
+        ...
 
     def _build_context(
         self, mySession: Session, chosen: list[Any]
@@ -372,7 +446,9 @@ class RagRetrievalContext(Protocol):
 
     def _print_web_prefilter_debug(
         self, kept: list[Any], dropped: list[Any], filter_name: str, threshold: float
-    ) -> None: ...
+    ) -> None:
+        """Report which web results passed or failed the configured prefilter."""
+        ...
 
     def _print_web_debug(self, docs: list[Any]) -> None: ...
 

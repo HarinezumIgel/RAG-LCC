@@ -27,16 +27,6 @@ def algo_triplet(label: str) -> list[str]:
     ]
 
 
-def regex_alias_family(source: str, target: str) -> dict[str, str]:
-    """Build aliases for merged Regex + Levenshtein presentation labels."""
-    return {
-        source: target,
-        "Score " + source: "Score " + target,
-        "Threshold " + source: "Threshold " + target,
-        "Detail " + source: "Details " + target,
-    }
-
-
 def human_review_algo_columns(algo_base_columns: list[str]) -> list[str]:
     """Expand algo labels into [algo, score, threshold] column triplets."""
     cols: list[str] = []

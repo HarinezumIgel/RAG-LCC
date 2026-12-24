@@ -251,11 +251,6 @@ class _IndexCache:
                     self._tokens -= max(1, len(evicted.tokens))
         return entry
 
-    def clear(self) -> None:
-        with self._lock:
-            self._entries.clear()
-            self._tokens = 0
-
 
 class Grounder(SingletonMixin):
     """Singleton for answer grounding, evidence validation and grounded source snippets."""
@@ -282,11 +277,6 @@ class Grounder(SingletonMixin):
     def _indexes(self, chunk_texts: Sequence[str]) -> list[_ChunkIndex]:
         min_fragment_len = self.cfg.get_int("_GROUNDING.min_fragment_len")
         return [self._index_cache.get(text, min_fragment_len) for text in chunk_texts]
-
-    def clear_cache(self) -> None:
-        self._index_cache.clear()
-        with self._related_image_terms_lock:
-            self._related_image_terms_cache.clear()
 
     def _related_image_language_supported(self, language: str) -> bool:
         if not language or language in {"auto", "unknown", "n/a", "default"}:
@@ -852,7 +842,7 @@ class Grounder(SingletonMixin):
         if not text:
             return ""
         return re.split(
-            r"(?im)^[ \t]*(?:#{1,6}[ \t]+sources[ \t]*:?"
+            r"(?im)^[ \t]*(?:#{1,6}[ \t]+(?:sources(?:[ \t]+and[ \t]+metadata)?|document[ \t]+metadata)[ \t]*:?"
             r"|(?:#{1,6}[ \t]+)?metadata used:)[ \t]*$",
             text,
             maxsplit=1,

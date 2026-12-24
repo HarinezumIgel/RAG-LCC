@@ -15,6 +15,7 @@ BROWN = "\033[38;2;165;105;55m"
 VIOLET = "\033[38;2;138;43;226m"
 TURQUOISE = "\033[38;2;64;224;208m"
 PASTEL_GREEN_WHITE = "\033[38;2;210;255;220m"
+PASTEL_YELLOW = "\033[38;2;255;255;210m"
 
 # bright/high-intensity
 BRIGHT_BLACK = "\033[90m"
@@ -28,6 +29,30 @@ BRIGHT_WHITE = "\033[97m"
 BRIGHT_ORANGE = "\033[38;2;255;200;0m"
 BRIGHT_BROWN = "\033[38;2;205;150;95m"
 LIGHT_GRAY = "\033[38;5;252m"
+
+# Flow overview marker backgrounds and status colors
+FLOW_STATUS_COLORS = {
+    "✓ scheduled": "\033[38;5;34m",
+    "? conditional": "\033[38;5;114m",
+    "– off": "\033[38;5;250m",
+}
+FLOW_MARKER_BACKGROUNDS = {
+    "query": "\033[48;5;153;30m",
+    "gate": "\033[48;5;210;30m",
+    "vector": "\033[48;5;114;30m",
+    "indexed": "\033[48;5;116;30m",
+    "bm25": "\033[48;5;173;30m",
+    "hyde": "\033[48;5;141;30m",
+    "web": "\033[48;5;179;30m",
+    "fusion": "\033[48;5;215;30m",
+    "assembly": "\033[48;5;180;30m",
+    "dedup": "\033[48;5;150;30m",
+    "rerank": "\033[48;5;183;30m",
+    "selection": "\033[48;5;221;30m",
+    "context": "\033[48;5;110;30m",
+    "confidence": "\033[48;5;212;30m",
+    "answer": "\033[48;5;176;30m",
+}
 
 # text styles
 BOLD = "\033[1m"

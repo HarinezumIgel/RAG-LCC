@@ -363,6 +363,64 @@ def _retriever_with_fake_results(results=None) -> WebRetriever:
 
 class TestQueryDocumentStructure:
 
+    def test_relative_and_invalid_web_results_are_reported_and_excluded(self):
+        r = _retriever_with_fake_results(
+            [
+                {"href": "/go/v1/opaque", "title": "Relative", "body": "text"},
+                {"href": "https:///missing-host", "title": "Invalid", "body": "text"},
+                _FAKE_RESULTS[0],
+            ]
+        )
+        r.pretty = MagicMock()
+
+        with _patch_ai_clean():
+            docs = r.query("what do whales eat", k=3)
+
+        assert [doc.metadata["FilePath"] for doc in docs] == ["https://example.com/a"]
+        assert any(
+            call.args[0] == "W" and "2" in call.args[2] and "URL" in call.args[2]
+            for call in r.pretty.write.call_args_list
+        )
+
+    def test_no_usable_url_leaves_no_web_documents(self):
+        r = _retriever_with_fake_results(
+            [
+                {"href": "/go/v1/opaque", "body": "text"},
+                {"href": "https://example.test:bad/path", "body": "text"},
+            ]
+        )
+        r.pretty = MagicMock()
+
+        with _patch_ai_clean():
+            docs = r.query("what do whales eat")
+
+        assert docs == []
+        assert any(
+            call.args[0] == "W" and "2" in call.args[2] and "URL" in call.args[2]
+            for call in r.pretty.write.call_args_list
+        )
+
+    def test_web_result_reaches_compact_metadata_table_with_full_link(self):
+        from Chat.FileSelector import ServiceFileSelector
+        from Helpers.Helpers import Helpers
+
+        url = "https://example.com/" + "long-path-" * 25
+        r = _retriever_with_fake_results(
+            [
+                {"href": url, "title": "Whale facts", "body": "Whales eat krill."},
+                {"href": "/go/v1/opaque", "title": "Unusable", "body": "text"},
+            ]
+        )
+        with _patch_ai_clean():
+            docs = r.query("what do whales eat")
+
+        md = Helpers().build_document_metadata_md(docs, allow_local_file_uri=False)
+
+        assert f"Source: [https://example.com]({url})" in md
+        assert "Title: Whale facts" in md
+        assert "/go/" not in md
+        assert ServiceFileSelector.extract_document_references(md) == [url]
+
     def test_returns_one_doc_per_result(self):
         r = _retriever_with_fake_results()
         with _patch_ai_clean():

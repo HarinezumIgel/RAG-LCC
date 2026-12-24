@@ -351,7 +351,3 @@ class NetworkTracer:
             socket.socket.listen = cast(Any, cls._original_listen)
 
             cls._patched = False
-
-    @classmethod
-    def is_tracer_enabled(cls) -> bool:
-        return cls._patched

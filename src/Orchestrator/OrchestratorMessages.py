@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any, cast
 
@@ -8,10 +8,8 @@ from Globals.Session import Session
 from Gui.Colors import (BRIGHT_BLACK, BRIGHT_GREEN, BRIGHT_MAGENTA, BROWN,
                         CYAN, ORANGE, PASTEL_GREEN_WHITE)
 from Helpers.DebugHelper import DebugHelper
-from Orchestrator import FlowConfig
 from Orchestrator.OrchestratorOverrides import OrchestratorOverrides
-from Orchestrator.OrchestratorTypes import (GraphRegexStageIteration,
-                                            IndexedSpec,
+from Orchestrator.OrchestratorTypes import (IndexedSpec, IndexedStageIteration,
                                             OrchestrationFlowProfile,
                                             OriginalQueryLeg, RetrievalPlan,
                                             StageExecutionGates)
@@ -34,6 +32,7 @@ class OrchestratorMessages:
         overrides: OrchestratorOverrides,
         normalize_language_bucket: Callable[[Any], str | None],
     ) -> None:
+        """Initialize message output, flow tracing, and deferred status state."""
         self._rag_chat_impl = rag_chat_impl
         self.orchestratorOverrides = overrides
         self._normalize_language_bucket = normalize_language_bucket
@@ -53,8 +52,14 @@ class OrchestratorMessages:
         message: str,
         *,
         color: str | None = None,
+        wrap: bool = True,
     ) -> None:
-        if color is None:
+        """Write a user-facing orchestration message at the requested severity."""
+        if not wrap:
+            self._rag_chat_impl.pretty.write(
+                severity, stage, message, color=color, wrap=False
+            )
+        elif color is None:
             self._rag_chat_impl.pretty.write(severity, stage, message)
         else:
             self._rag_chat_impl.pretty.write(severity, stage, message, color=color)
@@ -84,7 +89,7 @@ class OrchestratorMessages:
             )
 
     @contextmanager
-    def deferred_indexed_status(self) -> Iterator[None]:
+    def deferred_indexed_status(self) -> Generator[None]:
         """Keep preflight messages buffered until dispatch, restoring outer state."""
         previous_defer = self._defer_indexed_stage_status
         previous_pending = self._pending_indexed_stage_status
@@ -116,18 +121,10 @@ class OrchestratorMessages:
         message: str,
         color: str | None,
     ) -> None:
-        pretty = getattr(self._rag_chat_impl, "pretty", None)
-        if pretty is None or not hasattr(pretty, "write"):
-            return
-
-        had_always_on = hasattr(pretty, "always_on")
-        previous_always_on = getattr(pretty, "always_on", None)
-        if had_always_on:
-            try:
-                setattr(pretty, "always_on", True)
-            except Exception:
-                had_always_on = False
-
+        """Write a message even when normal output filtering would hide it."""
+        pretty = self._rag_chat_impl.pretty
+        previous_always_on = pretty.always_on
+        pretty.always_on = True
         try:
             pretty.write(
                 severity,
@@ -136,11 +133,7 @@ class OrchestratorMessages:
                 color=color,
             )
         finally:
-            if had_always_on:
-                try:
-                    setattr(pretty, "always_on", previous_always_on)
-                except Exception:
-                    pass
+            pretty.always_on = previous_always_on
 
     def write_retrieval_orchestration(
         self,
@@ -230,6 +223,7 @@ class OrchestratorMessages:
         query_text: str | None = None,
         include_language: bool = True,
     ) -> None:
+        """Emit a trace line with optional retriever, language, and query context."""
         scope_text = str(retriever_scope or "orchestrate").strip()
         scope_field = f"{scope_text[: self._TRACE_RETRIEVER_WIDTH]:<{self._TRACE_RETRIEVER_WIDTH}}"
         scope_prefix = (
@@ -296,6 +290,7 @@ class OrchestratorMessages:
         """Trace the resolved flow knobs and retriever switches for this turn."""
 
         def on_off(flag: bool) -> str:
+            """Format a flow switch as an on/off status label."""
             return "on" if flag else "off"
 
         fp = flow_profile
@@ -326,7 +321,7 @@ class OrchestratorMessages:
     def emit_flow_knob_stage_status(
         self,
         *,
-        mySession: Session,
+        mySession: Session | None,
         stage_name: str,
         knob_name: str,
         enabled: bool,
@@ -393,9 +388,7 @@ class OrchestratorMessages:
     ) -> tuple[str, bool, bool, bool, bool, bool]:
         """Return mode text plus local/retriever enable flags for planning logs."""
         mode_text = str(retrieve_mode or "").strip().upper()
-        # Retriever selection is applied to the flow profile (run_* switches,
-        # narrowed by an explicit force_retrieve_mode); retrieve_mode here only
-        # keeps WEB-only compatibility for local/web stage gating.
+        # Retriever selection comes from the flow; mode gates web-only runs.
         return (
             mode_text,
             True,
@@ -414,6 +407,7 @@ class OrchestratorMessages:
         *,
         mySession: Session,
         flow_profile: OrchestrationFlowProfile,
+        rerank_baseline_enabled: bool | None = None,
     ) -> None:
         """Emit flow-native stage statuses and grounding CLI contradiction."""
         statuses: list[tuple[str, str, bool]] = [
@@ -502,7 +496,11 @@ class OrchestratorMessages:
             rerank_cli_knob,
         ) = self.orchestratorOverrides.resolve_rerank_cli_contradiction(
             mySession,
-            flow_enabled=flow_profile.enable_rerank,
+            flow_enabled=(
+                flow_profile.enable_rerank
+                if rerank_baseline_enabled is None
+                else rerank_baseline_enabled
+            ),
         )
         if rerank_conflict:
             self.emit_flow_knob_stage_status(
@@ -510,7 +508,11 @@ class OrchestratorMessages:
                 stage_name="Rerank stage",
                 knob_name="run_rerank",
                 enabled=rerank_effective_enabled,
-                configured_enabled=flow_profile.enable_rerank,
+                configured_enabled=(
+                    flow_profile.enable_rerank
+                    if rerank_baseline_enabled is None
+                    else rerank_baseline_enabled
+                ),
                 action_override=rerank_action,
                 cli_knob=rerank_cli_knob,
             )
@@ -640,52 +642,42 @@ class OrchestratorMessages:
         *,
         mySession: Session,
         flow_profile: OrchestrationFlowProfile,
-        retrieve_mode: str | None = None,
     ) -> None:
-        """Emit vector/BM25/graph/regex stage statuses."""
-        forced_mode = (
-            FlowConfig.normalize_name(retrieve_mode)
-            if flow_profile.retrieve_mode_override
-            and FlowConfig.narrows_local_retrievers(retrieve_mode)
-            else ""
-        )
-        mode_flags = FlowConfig.mode_flags_for_local_retrievers(forced_mode or "ALL")
-        for (stage_name, knob_name, enabled), mode_enabled in zip(
+        """Emit local retriever stage statuses."""
+        for stage_name, knob_name, enabled in (
             (
-                (
-                    "Vector retriever stage",
-                    "run_vector",
-                    flow_profile.enable_vector_retriever,
-                ),
-                (
-                    "BM25 retriever stage",
-                    "run_bm25",
-                    flow_profile.enable_bm25_retriever,
-                ),
-                (
-                    "Graph retriever stage",
-                    "run_graph",
-                    flow_profile.enable_graph_retriever,
-                ),
-                (
-                    "Regex retriever stage",
-                    "run_regex",
-                    flow_profile.enable_regex_retriever,
-                ),
+                "Vector retriever stage",
+                "run_vector",
+                flow_profile.enable_vector_retriever,
             ),
-            mode_flags,
+            (
+                "BM25 retriever stage",
+                "run_bm25",
+                flow_profile.enable_bm25_retriever,
+            ),
+            (
+                "Graph retriever stage",
+                "run_graph",
+                flow_profile.enable_graph_retriever,
+            ),
+            (
+                "Regex retriever stage",
+                "run_regex",
+                flow_profile.enable_regex_retriever,
+            ),
         ):
             self.emit_retriever_stage_status(
                 mySession=mySession,
                 stage_name=stage_name,
                 knob_name=knob_name,
                 flow_enabled=enabled,
-                cli_knob=(
-                    f"force_retrieve_mode={forced_mode}"
-                    if forced_mode and not mode_enabled
-                    else None
-                ),
             )
+        self.emit_retriever_stage_status(
+            mySession=mySession,
+            stage_name="HyDE retriever stage",
+            knob_name="run_hyde",
+            flow_enabled=flow_profile.enable_hyde_retriever,
+        )
 
     def emit_flow_knob_stage_statuses(
         self,
@@ -693,6 +685,7 @@ class OrchestratorMessages:
         mySession: Session,
         flow_profile: OrchestrationFlowProfile,
         retrieve_mode: str | None = None,
+        rerank_baseline_enabled: bool | None = None,
     ) -> None:
         """Emit flow stage lines and annotate CLI/session contradictions."""
         mode_flags = self.resolve_mode_stage_flags(retrieve_mode)
@@ -702,6 +695,7 @@ class OrchestratorMessages:
         self.emit_primary_flow_stage_statuses(
             mySession=mySession,
             flow_profile=flow_profile,
+            rerank_baseline_enabled=rerank_baseline_enabled,
         )
         self.emit_flow_knob_stage_status(
             mySession=mySession,
@@ -718,7 +712,6 @@ class OrchestratorMessages:
         self.emit_retriever_stage_statuses(
             mySession=mySession,
             flow_profile=flow_profile,
-            retrieve_mode=mode_text,
         )
 
     @staticmethod
@@ -736,21 +729,23 @@ class OrchestratorMessages:
         *,
         retriever_scope: str,
         language_bucket: str | None,
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         use_guardrail: bool,
         include_language: bool = True,
     ) -> None:
         """Emit one compact trace line for a query dispatch."""
         message = "dispatch query"
         if use_guardrail:
-            message = f"{message} guardrail_query={guardrail_query!r}"
+            message = (
+                f"{message} secondary_guardrail_query={secondary_guardrail_query!r}"
+            )
         self.trace(
             mySession,
             message,
             retriever_scope=retriever_scope,
             language_bucket=language_bucket,
-            query_text=primary_query,
+            query_text=main_retrieval_query,
             include_language=include_language,
         )
 
@@ -773,7 +768,7 @@ class OrchestratorMessages:
         self,
         mySession: Session,
         *,
-        stage_iterations: list[GraphRegexStageIteration],
+        stage_iterations: list[IndexedStageIteration],
         retriever_labels: list[str],
         use_guardrail: bool,
     ) -> None:
@@ -793,16 +788,17 @@ class OrchestratorMessages:
                 message = (
                     f"retrievers={retriever_group!r} "
                     f"language: {language_field} "
-                    f"query: {stage_iteration.primary_query!r}"
+                    f"query: {stage_iteration.main_retrieval_query!r}"
                 )
             else:
                 message = (
                     f"retrievers={retriever_group!r} "
-                    f"query: {stage_iteration.primary_query!r}"
+                    f"query: {stage_iteration.main_retrieval_query!r}"
                 )
             if use_guardrail:
                 message = (
-                    f"{message} " f"guardrail_query={stage_iteration.guardrail_query!r}"
+                    f"{message} "
+                    f"secondary_guardrail_query={stage_iteration.secondary_guardrail_query!r}"
                 )
             self.write_retrieval_orchestration(
                 severity="I",
@@ -817,14 +813,14 @@ class OrchestratorMessages:
         mySession: Session,
         flow_name: str,
         target_language: str | None,
-        primary_query_source: str,
+        main_retrieval_query_source: str,
         primary_source_language: str,
         was_translated: bool,
-        primary_query: str,
+        main_retrieval_query: str,
         stage_primary_query: str,
-        guardrail_query_source: str,
+        secondary_guardrail_query_source: str,
         guardrail_source_language: str,
-        guardrail_query: str,
+        secondary_guardrail_query: str,
         stage_guardrail_query: str,
         guardrail_disabled_reason: str | None,
         indexed_shaping_enabled: bool,
@@ -837,38 +833,38 @@ class OrchestratorMessages:
         )
         language_route = f"{primary_source_language}->{target_language or 'N/A'}"
         primary_lines = (
-            f"\nprimary_query source={primary_query_source} lang={language_route}"
-            f"\n  original={primary_query!r}"
+            f"\nmain_retrieval_query source={main_retrieval_query_source} lang={language_route}"
+            f"\n  original={main_retrieval_query!r}"
             f"\n  staged={stage_primary_query!r}"
         )
         if guardrail_disabled_reason == "disabled_by_flow":
             guardrail_lines = (
-                f"\nguardrail_query source={guardrail_query_source} "
+                f"\nsecondary_guardrail_query source={secondary_guardrail_query_source} "
                 f"lang={guardrail_source_language}->{target_language or 'N/A'}"
                 f"\n  value=N/A (disabled by flow {flow_name}: "
                 "guardrail leg is off)"
             )
         elif guardrail_disabled_reason:
             guardrail_lines = (
-                f"\nguardrail_query source={guardrail_query_source} "
+                f"\nsecondary_guardrail_query source={secondary_guardrail_query_source} "
                 f"lang={guardrail_source_language}->{target_language or 'N/A'}"
                 f"\n  value=N/A ({guardrail_disabled_reason})"
             )
-        elif not guardrail_query:
+        elif not secondary_guardrail_query:
             guardrail_lines = (
-                f"\nguardrail_query source={guardrail_query_source} "
+                f"\nsecondary_guardrail_query source={secondary_guardrail_query_source} "
                 f"lang={guardrail_source_language}->{target_language or 'N/A'}"
                 "\n  value=N/A (no query value)"
             )
         else:
             guardrail_lines = (
-                f"\nguardrail_query source={guardrail_query_source} "
+                f"\nsecondary_guardrail_query source={secondary_guardrail_query_source} "
                 f"lang={guardrail_source_language}->{target_language or 'N/A'}"
-                f"\n  original={guardrail_query!r}"
+                f"\n  original={secondary_guardrail_query!r}"
                 f"\n  staged={stage_guardrail_query!r}"
             )
         alternatives_header = (
-            f"\nalternatives source={primary_query_source} lang={language_route} "
+            f"\nalternatives source={main_retrieval_query_source} lang={language_route} "
             f"count={len(stage_alternatives or [])}"
         )
         message = (
@@ -908,6 +904,7 @@ class OrchestratorMessages:
         mySession: Session,
         source_name: str,
     ) -> str:
+        """Resolve the display language for an indexed query source."""
         source = str(source_name or "").strip().upper()
         if source == "TRANSLATED_QUERY":
             return "en"
@@ -947,19 +944,19 @@ class OrchestratorMessages:
         self,
         *,
         mySession: Session,
-        original_query_leg: OriginalQueryLeg,
+        original_language_retrieval_leg: OriginalQueryLeg,
     ) -> None:
         """Emit one status line describing original-language leg planning."""
-        status = "on" if original_query_leg.enabled else "off"
-        lang = original_query_leg.language_bucket or "unknown"
-        query_preview = self.clip_message_text(original_query_leg.query)
+        status = "on" if original_language_retrieval_leg.enabled else "off"
+        lang = original_language_retrieval_leg.language_bucket or "unknown"
+        query_preview = self.clip_message_text(original_language_retrieval_leg.query)
         self.write_retrieval_orchestration(
             severity="I",
             message=(
                 "original-language vector leg: "
                 f"{status} lang={lang} "
                 f"query={query_preview!r} "
-                f"reason={original_query_leg.reason}"
+                f"reason={original_language_retrieval_leg.reason}"
             ),
             color=BRIGHT_MAGENTA,
             mySession=mySession,
@@ -1052,12 +1049,12 @@ class OrchestratorMessages:
                 color=BROWN,
             )
             return
-        seed_query_en = self.clip_message_text(plan.orig_translated_query_en)
-        rewritten_query = self.clip_message_text(
-            getattr(mySession, "rewritten_query", None)
+        flow_source_query = self.clip_message_text(plan.flow_translation_source_query)
+        history_rewrite_output = self.clip_message_text(
+            getattr(mySession, "history_rewrite_output_query", None)
         )
-        final_query_en = self.clip_message_text(
-            getattr(mySession, "post_rewrite_query_en", None) or plan.final_query
+        final_retrieval_query = self.clip_message_text(
+            getattr(mySession, "final_retrieval_query", None) or plan.final_query
         )
 
         self._write_always_on(
@@ -1065,9 +1062,9 @@ class OrchestratorMessages:
             stage="QueryRewrite",
             message=(
                 "query rewrite flow:"
-                f"\nseed_en={repr(seed_query_en) if seed_query_en else '(unavailable)'}"
-                f"\nrewritten={repr(rewritten_query) if rewritten_query else '(unavailable)'}"
-                f"\nfinal_en={repr(final_query_en) if final_query_en else '(unavailable)'}"
+                f"\nflow_translation_source_query={repr(flow_source_query) if flow_source_query else '(unavailable)'}"
+                f"\nhistory_rewrite_output_query={repr(history_rewrite_output) if history_rewrite_output else '(per-need or unavailable)'}"
+                f"\nfinal_retrieval_query={repr(final_retrieval_query) if final_retrieval_query else '(unavailable)'}"
                 f"\nalternate_count={len(plan.alternate_queries)}"
             ),
             color=BROWN,
@@ -1097,6 +1094,7 @@ class OrchestratorMessages:
         )
 
     def debug_query_step(self, mySession: Session, message: str) -> None:
+        """Write a query-plan debug message when the session level permits it."""
         if DebugHelper.check_session(mySession, 2800):
             self._write_always_on(
                 severity="D", stage="QueryPlan", message=message, color=CYAN
@@ -1104,6 +1102,7 @@ class OrchestratorMessages:
 
     @staticmethod
     def record_indexed_query_notice(mySession: Session, message: str) -> None:
+        """Add an indexed-query notice to the session without duplicating it."""
         notices = list(getattr(mySession, "indexed_query_notices", []))
         if message not in notices:
             notices.append(message)
@@ -1119,7 +1118,10 @@ class OrchestratorMessages:
         query: str,
         severity: str = "W",
     ) -> None:
-        keys = set(getattr(mySession, "indexed_query_warning_keys", set()))
+        """Emit a translation warning once per language and warning category."""
+        keys: set[tuple[str, str | None]] = set(
+            getattr(mySession, "indexed_query_warning_keys", ())
+        )
         key = (category, language)
         if key not in keys:
             keys.add(key)

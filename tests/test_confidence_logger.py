@@ -99,7 +99,13 @@ def test_flush_turn_csv_emits_component_and_step_columns(
         ],
         lang_detection_events=[{"stage": "query"}, "invalid-entry"],
         answer_confidence_result=SimpleNamespace(
-            components={"c_final": 0.87, 42: 0.5},
+            components={
+                "c_final": 0.87,
+                "c_heuristic": 0.87,
+                "slot_utilization": 0.75,
+                "coverage": 0.75,
+                42: 0.5,
+            },
             level="HIGH",
             score=0.87,
             summary="summary",
@@ -114,6 +120,8 @@ def test_flush_turn_csv_emits_component_and_step_columns(
         query="q",
         user_query_original="uq",
         orchestration_step_confidence={"retrieve": "HIGH"},
+        retriever_best_scores={"Vector": object()},
+        retriever_language_scores={"Vector": {"en": object()}},
         marked_documents=[1, 2],
         last_chosen_chunks=[1],
         chunk_texts_for_grounding=[],
@@ -127,10 +135,15 @@ def test_flush_turn_csv_emits_component_and_step_columns(
 
     assert captured["path"] == "dummy_confidence.csv"
     row = captured["row"]
+    assert not any(key.startswith("session_retriever_best_scores") for key in row)
+    assert not any(key.startswith("session_retriever_language_scores") for key in row)
     assert row["confidence_steps_total"] == "2"
     assert row["lang_detection_events_total"] == "1"
     assert row["step.My Step.1.confidence_level"] == "HIGH"
     assert "answer_confidence_c_final" not in row
+    assert "answer_confidence_c_heuristic" not in row
+    assert row["answer_confidence_slot_utilization"] == "0.75"
+    assert row["answer_confidence_coverage"] == "0.75"
     assert row["answer_confidence_42"] == "0.5"
     assert row["session_marked_documents_count"] == "2"
     assert row["answer_confidence_level"] == "HIGH"
@@ -234,6 +247,64 @@ def test_flat_csv_round_trip_preserves_events_and_nested_settings(
     assert rows[1]["session_extraOllamaOptions.seed"] == "42"
     assert rows[0]["orchestration.Retrieve"] == "HIGH"
     assert not any(value.startswith(("{", "[", "<list")) for value in rows[0].values())
+
+
+@pytest.mark.parametrize("existing_header", [False, True])
+def test_flat_csv_preserves_canonical_retrieval_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_header: bool,
+) -> None:
+    import csv
+
+    from Globals.Session import Session
+
+    logger = ConfidenceLogger()
+    logger.enabled = True
+    logger.csv_enabled = True
+    path = tmp_path / "confidence_flat.csv"
+    monkeypatch.setattr(logger, "_confidence_csv_path", lambda: str(path))
+    removed_columns = {
+        "session_t2_query",
+        "session_retrieval_top_k_seed_query",
+        "session_retrieval_top_k_final_query",
+        "session_retrieval_top_k_before_t2",
+        "session_retrieval_top_k_after_t2",
+        "session_t1_query",
+        "session_seed_retrieval_query",
+        "session_orig_translated_query_en",
+        "session_post_rewrite_query_en",
+        "session_retrieval_top_k_orig_query_en",
+        "session_retrieval_top_k_post_rewrite_query_en",
+    }
+    if existing_header:
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=sorted(removed_columns),
+                delimiter=logger.csvWriter.csv_delimiter,
+            )
+            writer.writeheader()
+            writer.writerow({column: "old" for column in removed_columns})
+
+    session = Session()
+    session.reset_turn_state()
+    session.final_retrieval_query = "final query"
+    session.guardrail_retrieval_hit_count = 2
+    session.main_retrieval_hit_count = 3
+    logger.flush_turn_csv(session, outcome="ok")
+
+    with path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle, delimiter=logger.csvWriter.csv_delimiter))
+    row = rows[-1]
+    assert row["session_final_retrieval_query"] == "final query"
+    assert row["session_guardrail_retrieval_hit_count"] == "2"
+    assert row["session_main_retrieval_hit_count"] == "3"
+    if existing_header:
+        assert all(rows[0][column] == "old" for column in removed_columns)
+        assert all(row[column] == "" for column in removed_columns)
+    else:
+        assert removed_columns.isdisjoint(row)
 
 
 def test_written_csv_path_only_after_successful_write(

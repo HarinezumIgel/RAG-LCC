@@ -16,4 +16,4 @@ for _module in (
             globals()[_name] = getattr(_module, _name)
 
 del _module
-del _name
+globals().pop("_name", None)

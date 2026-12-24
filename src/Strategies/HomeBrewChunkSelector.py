@@ -12,8 +12,13 @@ from Gui.Colors import BRIGHT_YELLOW, CYAN, ORANGE, YELLOW
 from Gui.FileList import FileList
 from Gui.Symbols import Symbols
 from Helpers.DebugHelper import DebugHelper
-from Helpers.Helpers import (align_retriever_sources_for_print,
-                             truncate_for_print)
+from Helpers.Helpers import (RETRIEVAL_TEXT_PREVIEW_LENGTH,
+                             RETRIEVER_SOURCES_COLUMN_WIDTH,
+                             align_retriever_sources_for_print,
+                             chunk_id_for_print, colorize_retriever_sources,
+                             retrieval_text_preview, truncate_for_print,
+                             write_retriever_legend)
+from Orchestrator.FlowVisionalizer import FlowVisionalizer
 
 _QUERY_TOKEN_RE = re.compile(r"[a-z0-9]{3,}", re.IGNORECASE)
 
@@ -50,17 +55,23 @@ class ChunkSelector(ABC):
             if self.cfg is not None
             else True
         )
-        self.rerank_low_score_fallback_cfg_enabled: bool = bool(fallback_raw)
+        fallback_override = getattr(self.session, "rerank_low_score_fallback", None)
+        self.rerank_low_score_fallback_option_enabled: bool = bool(
+            fallback_raw if fallback_override is None else fallback_override
+        )
         fallback_flow_raw = getattr(self.session, "enable_low_score_fallback", None)
         self.rerank_low_score_fallback_flow_enabled: bool = (
             True if fallback_flow_raw is None else bool(fallback_flow_raw)
         )
+        rerank_raw = getattr(self.session, "rerank", None)
+        rerank_enabled = True if rerank_raw is None else bool(rerank_raw)
         self.rerank_low_score_fallback_enabled: bool = bool(
-            self.rerank_low_score_fallback_cfg_enabled
+            rerank_enabled
+            and self.rerank_low_score_fallback_option_enabled
             and self.rerank_low_score_fallback_flow_enabled
         )
         rescue_flow_raw = getattr(self.session, "enable_low_recall_rescue", None)
-        self.rerank_low_recall_rescue_enabled: bool = (
+        self.rerank_low_recall_rescue_enabled: bool = rerank_enabled and (
             True if rescue_flow_raw is None else bool(rescue_flow_raw)
         )
 
@@ -139,10 +150,8 @@ class ChunkSelector(ABC):
 
     def _query_terms(self) -> set[str]:
         query_text = str(
-            getattr(self.session, "post_rewrite_query_en", "")
-            or getattr(self.session, "final_retrieval_query", "")
-            or getattr(self.session, "orig_translated_query_en", "")
-            or getattr(self.session, "t1_query", "")
+            getattr(self.session, "final_retrieval_query", "")
+            or getattr(self.session, "history_rewrite_input_query", "")
             or ""
         ).lower()
         if not query_text:
@@ -407,18 +416,18 @@ class ChunkSelector(ABC):
         """Threshold is sigmoid-probability [0, 1]; raw logit and sigmoid are shown side by side."""
         # Keep a fixed retriever column width so long labels (for example
         # regex fusion labels) cannot push the File column to the right.
-        sources_width = 24
+        sources_width = RETRIEVER_SOURCES_COLUMN_WIDTH
         header = (
             f"{{:>3}}  {{:>16}}  {{:>8}}  {{:>9}}  "
-            f"{{:<{sources_width}}}  {{:<40}}  {{}}"
+            f"{{:<{sources_width}}}  {{:<40}}  {{:<{RETRIEVAL_TEXT_PREVIEW_LENGTH}}}  {{}}"
         )
         row = (
             f"{{:>2}}  {{:>8.4f}} [{{:.3f}}]  ({{:>6.4f}})  "
-            f"{{:>+9.4f}}  {{:<{sources_width}}}  {{:<40}}  {{}}"
+            f"{{:>+9.4f}}  {{:<{sources_width}}}  {{:<40}}  {{:<{RETRIEVAL_TEXT_PREVIEW_LENGTH}}}  {{}}"
         )
         row_b = (
             f"{{:>2}}  {{:>8.4f}}+[{{:.3f}}]  ({{:>6.4f}})  "
-            f"{{:>+9.4f}}  {{:<{sources_width}}}  {{:<40}}  {{}}"
+            f"{{:>+9.4f}}  {{:<{sources_width}}}  {{:<40}}  {{:<{RETRIEVAL_TEXT_PREVIEW_LENGTH}}}  {{}}"
         )
         stage_label = "Score select"
 
@@ -430,13 +439,22 @@ class ChunkSelector(ABC):
                 "logit+ = effective logit after single-chunk boost (raw in raw_rerank_score)",
                 color=CYAN,
             )
+        write_retriever_legend(self.pretty, stage_label, "A")
         self.pretty.write(
             "A",
             stage_label,
             header.format(
-                "", "Logit [Sigmoid]", "Thr", "ΔProb", "Retrievers", "File", "Text"
+                "",
+                "Logit [Sigmoid]",
+                "Thr",
+                "ΔProb",
+                "Retrievers",
+                "File",
+                "Text",
+                "Chunk ID",
             ),
             color=CYAN,
+            wrap=False,
         )
         divider_len = len(
             header.format(
@@ -447,9 +465,10 @@ class ChunkSelector(ABC):
                 "Retrievers",
                 "File",
                 "Text",
+                "Chunk ID",
             )
         )
-        self.pretty.write("A", stage_label, "-" * divider_len, color=CYAN)
+        self.pretty.write("A", stage_label, "-" * divider_len, color=CYAN, wrap=False)
 
         for c, sc, thr, eff in misses:
             dev = self._sigmoid(eff) - thr
@@ -462,7 +481,7 @@ class ChunkSelector(ABC):
                 ),
                 sources_width,
             )
-            text: str = str(getattr(c, "page_content", "") or "")[:40]
+            text = retrieval_text_preview(getattr(c, "page_content", ""))
             if eff != sc:
                 self.pretty.write(
                     "A",
@@ -476,7 +495,10 @@ class ChunkSelector(ABC):
                         sources,
                         fn,
                         text,
+                        chunk_id_for_print(c),
                     ),
+                    display_formatter=colorize_retriever_sources,
+                    wrap=False,
                 )
             else:
                 self.pretty.write(
@@ -491,7 +513,10 @@ class ChunkSelector(ABC):
                         sources,
                         fn,
                         text,
+                        chunk_id_for_print(c),
                     ),
+                    display_formatter=colorize_retriever_sources,
+                    wrap=False,
                 )
             if DebugHelper.check_session(self.session, 3200):
                 full_text: str = str(getattr(c, "page_content", "") or "")
@@ -508,23 +533,43 @@ class ChunkSelector(ABC):
                 ),
                 sources_width,
             )
-            text = str(getattr(c, "page_content", "") or "")[:40]
+            text = retrieval_text_preview(getattr(c, "page_content", ""))
             sym = ("⬆" + Symbols.sym_ok()) if eff != sc else Symbols.sym_ok()
             if eff != sc:
                 self.pretty.write(
                     "A",
                     stage_label,
                     row_b.format(
-                        sym, eff, self._sigmoid(eff), thr, dev, sources, fn, text
+                        sym,
+                        eff,
+                        self._sigmoid(eff),
+                        thr,
+                        dev,
+                        sources,
+                        fn,
+                        text,
+                        chunk_id_for_print(c),
                     ),
+                    display_formatter=colorize_retriever_sources,
+                    wrap=False,
                 )
             else:
                 self.pretty.write(
                     "A",
                     stage_label,
                     row.format(
-                        sym, sc, self._sigmoid(eff), thr, dev, sources, fn, text
+                        sym,
+                        sc,
+                        self._sigmoid(eff),
+                        thr,
+                        dev,
+                        sources,
+                        fn,
+                        text,
+                        chunk_id_for_print(c),
                     ),
+                    display_formatter=colorize_retriever_sources,
+                    wrap=False,
                 )
             if DebugHelper.check_session(self.session, 3200):
                 full_text = str(getattr(c, "page_content", "") or "")
@@ -563,14 +608,14 @@ class ChunkSelector(ABC):
                     "I",
                     "Rerank fallback",
                     "Low-score fallback action: Running because "
-                    "_RERANK_LOW_SCORE_FALLBACK.enabled knob is on "
+                    "the configuration/session fallback switch is on "
                     f"(best final score {self._sigmoid(max_local_raw):.3f} < threshold {self.threshold:.2f}).",
                     color=BRIGHT_YELLOW,
                 )
             else:
                 skip_reasons: list[str] = []
-                if not self.rerank_low_score_fallback_cfg_enabled:
-                    skip_reasons.append("_RERANK_LOW_SCORE_FALLBACK.enabled is off")
+                if not self.rerank_low_score_fallback_option_enabled:
+                    skip_reasons.append("configuration/session fallback switch is off")
                 if not self.rerank_low_score_fallback_flow_enabled:
                     skip_reasons.append("run_low_score_fallback is off")
                 reason_text = (
@@ -589,6 +634,18 @@ class ChunkSelector(ABC):
         self._rerank_skipped = (
             self.rerank_low_score_fallback_enabled and below_local_threshold
         )
+        if self._rerank_skipped:
+            FlowVisionalizer.print_label(
+                self.session, "F43", "triggered: all local scores below threshold"
+            )
+        elif below_local_threshold:
+            FlowVisionalizer.print_label(
+                self.session, "F43", "skipped: fallback disabled"
+            )
+        else:
+            FlowVisionalizer.print_label(
+                self.session, "F43", "skipped: threshold condition not met"
+            )
         self.session.rerank_low_confidence_fallback_triggered = bool(
             self._rerank_skipped
         )
@@ -643,9 +700,13 @@ class ChunkSelector(ABC):
 
         rescued_count = 0
         if self.rerank_low_recall_rescue_enabled:
+            FlowVisionalizer.print_label(self.session, "F44", "started")
             hits, misses, rescued_count = self._rescue_low_recall_local_hits(
                 hits,
                 misses,
+            )
+            FlowVisionalizer.print_label(
+                self.session, "F44", f"rescued={rescued_count}"
             )
         self.session.rerank_partial_recall_rescue_triggered = rescued_count > 0
 
@@ -674,23 +735,36 @@ class ChunkSelector(ABC):
         self.pretty.write(
             "I", "Selected", f"{min(len(selected), cap)} chunks selected", color=CYAN
         )
-        header = "{:>2}  {:>16}  {:<40}  {:<70}"
-        row = "{:>2}  {:>8.4f} [{:.3f}]  {:<40}  {:<70}"
+        header = "{:>2}  {:>16}  {:<40}  {:<70}  {}"
+        row = "{:>2}  {:>8.4f} [{:.3f}]  {:<40}  {:<70}  {}"
         self.pretty.write(
             "D",
             "Selected",
-            header.format("#", "Score [Sigmoid]", "File", "Text"),
+            header.format("#", "Score [Sigmoid]", "File", "Text", "Chunk ID"),
             color=CYAN,
+            wrap=False,
         )
-        self.pretty.write("D", "Selected", "-" * 140, color=CYAN)
+        self.pretty.write(
+            "D",
+            "Selected",
+            "-"
+            * len(header.format("#", "Score [Sigmoid]", "File", "Text", "Chunk ID")),
+            color=CYAN,
+            wrap=False,
+        )
         for idx, doc in enumerate(
             selected[: self.session.final_chunks_to_llm], start=1
         ):
             fn = truncate_for_print(self._get_filename(doc) or "<unknown>", 40)
             sc = self._get_score(doc)
             sig = self._sigmoid(self._get_raw_score(doc))
-            text: str = str(getattr(doc, "page_content", "") or "")[:70]
-            self.pretty.write("D", "Selected", row.format(idx, sc, sig, fn, text))
+            text = retrieval_text_preview(getattr(doc, "page_content", ""), 70)
+            self.pretty.write(
+                "D",
+                "Selected",
+                row.format(idx, sc, sig, fn, text, chunk_id_for_print(doc)),
+                wrap=False,
+            )
 
     def _print_chunk_content(self, chunks: list[Any]) -> None:
         """Print full chunk text and metadata for each chunk (debug level 3200).
@@ -736,7 +810,7 @@ class ChunkSelector(ABC):
             meta: dict[str, Any] = getattr(c, "metadata", {}) or {}
             fn = self._get_filename(c) or "<unknown>"
             fp = self._get_path(c) or "<unknown>"
-            chunk_id = str(meta.get("chunk_id") or getattr(c, "id", None) or "<none>")
+            chunk_id = chunk_id_for_print(c)
             file_hash = str(meta.get("FileHash") or "<none>")
             file_type = str(meta.get("FileType") or "")
             lang = str(meta.get("Language") or "")

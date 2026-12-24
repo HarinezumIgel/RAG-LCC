@@ -77,17 +77,17 @@ class _OrchestratorStub:
         self,
         session: Any,
         retrieve_mode: str,
-        bm25_query: str,
+        main_retrieval_query: str,
         alternate_queries: list[str],
-        orig_translated_query_en: str,
+        flow_translation_source_query: str,
     ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
         self.local_calls.append(
             (
                 session,
                 retrieve_mode,
-                bm25_query,
+                main_retrieval_query,
                 list(alternate_queries),
-                orig_translated_query_en,
+                flow_translation_source_query,
             )
         )
         return self.local_result
@@ -131,9 +131,9 @@ class TestRetrieveDelegation:
         out = shell._fetch_local_docs(
             session,
             retrieve_mode="ALL",
-            bm25_query="Q2",
+            main_retrieval_query="Q2",
             alternate_queries=["ALT1", "ALT2"],
-            orig_translated_query_en="Q1",
+            flow_translation_source_query="Q1",
         )
 
         assert out == local_result

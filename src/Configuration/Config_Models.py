@@ -115,14 +115,16 @@
 #   - "OLLAMA": {"HF_API_KEY": "hf_..."} in llama._LLM_REWRITE_PROMPT uses that
 #     token for this model when _ACTIVE_ENDPOINT = "ollama", instead of the
 #     role-level HF_API_KEY and the global _HF_API_KEY.
-# Any endpoint setting (BASE_URL, API_KEY, REQUEST_TIMEOUT, BATCH_SIZE,
-# API_STYLE, ...) can be overridden this way.
+# Any endpoint setting (CONNECTION, API_KEY, REQUEST_TIMEOUT, BATCH_SIZE,
+# API_STYLE, ...) can be overridden this way. CONNECTION is replaced as a
+# complete block so a model cannot combine one model's URL with another
+# endpoint's TLS mode.
 #
 # Embedders and cross-encoders have no OLLAMA slot (they run in-process with
 # Ollama). Their role-level MODEL is the Hugging Face id; VLLM.MODEL is the
-# alias served by vLLM/LiteLLM. Without an own VLLM.BASE_URL they use the
-# _VLLM server root (its BASE_URL without "/chat/completions"); the client
-# appends /embeddings, /rerank or /score. Chroma collections store the effective
+# alias served by vLLM/LiteLLM. Without an own VLLM.CONNECTION block they use
+# the selected _VLLM URL (without "/chat/completions"); the client appends
+# /embeddings, /rerank or /score. Chroma collections store the effective
 # MODEL, the stable _ACTIVE_EMBED alias and EMBEDDER_BITS. Matching alias and
 # bits allow reuse across endpoints/hosts despite different MODEL names.
 # Keep an alias tied to the same underlying embedder; use a different key
@@ -135,6 +137,8 @@
 # -----------------------------------------------------------------------------
 
 from typing import Any
+
+_DEFAULT_CA_BUNDLE_PATH = "certs/caddy-root.crt"
 
 _ACTIVE_LLM_CHK = "llama_guard"  # mistral llama_guard
 # If system resources are limited, use the smaller Qwen2.5-7B-Instruct model.
@@ -318,7 +322,7 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
     "qwen2_5_7b_instruct": {
         "_LLM": {
             "OLLAMA": {"MODEL": "qwen2.5:7b"},
-            "VLLM": {"MODEL": "openai/qwen2_5_7b_instruct"},
+            "VLLM": {"MODEL": "qwen2_5_7b_instruct"},
             "FRIENDLY_NAME": "Qwen2.5 7B Instruct",
             "SOURCE": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct",
             "HF_API_KEY": "",
@@ -336,7 +340,7 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
         },
         "_LLM_REWRITE_PROMPT": {
             "OLLAMA": {"MODEL": "qwen2.5:7b"},
-            "VLLM": {"MODEL": "openai/qwen2_5_7b_instruct"},
+            "VLLM": {"MODEL": "qwen2_5_7b_instruct"},
             "FRIENDLY_NAME": "Qwen2.5 7B Instruct",
             "SOURCE": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct",
             "HF_API_KEY": "",
@@ -355,7 +359,7 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
         },
         "_LLM_CHK": {
             "OLLAMA": {"MODEL": "qwen2.5:7b"},
-            "VLLM": {"MODEL": "openai/qwen2_5_7b_instruct"},
+            "VLLM": {"MODEL": "qwen2_5_7b_instruct"},
             "FRIENDLY_NAME": "Qwen2.5 7B Instruct",
             "SOURCE": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct",
             "HF_API_KEY": "",
@@ -373,7 +377,7 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
         },
         "_LLM_JUDGE": {
             "OLLAMA": {"MODEL": "qwen2.5:7b"},
-            "VLLM": {"MODEL": "openai/qwen2_5_7b_instruct"},
+            "VLLM": {"MODEL": "qwen2_5_7b_instruct"},
             "FRIENDLY_NAME": "Qwen2.5 7B Instruct",
             "SOURCE": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct",
             "HF_API_KEY": "",
@@ -476,7 +480,7 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
     "qwen2_5_14b_instruct": {
         "_LLM": {
             "OLLAMA": {"MODEL": "qwen2.5:14b"},
-            "VLLM": {"MODEL": "openai/qwen2_5_14b_instruct"},
+            "VLLM": {"MODEL": "qwen2_5_14b_instruct"},
             "FRIENDLY_NAME": "Qwen2.5 14B Instruct",
             "SOURCE": "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct",
             "HF_API_KEY": "",
@@ -494,7 +498,7 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
         },
         "_LLM_JUDGE": {
             "OLLAMA": {"MODEL": "qwen2.5:14b"},
-            "VLLM": {"MODEL": "openai/qwen2_5_14b_instruct"},
+            "VLLM": {"MODEL": "qwen2_5_14b_instruct"},
             "FRIENDLY_NAME": "Qwen2.5 14B Instruct",
             "SOURCE": "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct",
             "HF_API_KEY": "",
@@ -512,7 +516,7 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
     "qwen2_5_1_5b_instruct": {
         "_LLM_JUDGE": {
             "OLLAMA": {"MODEL": "qwen2.5:1.5b"},
-            "VLLM": {"MODEL": "openai/qwen2_5_1_5b_instruct"},
+            "VLLM": {"MODEL": "qwen2_5_1_5b_instruct"},
             "FRIENDLY_NAME": "Qwen2.5 1.5B Instruct (Small Judge)",
             "SOURCE": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct",
             "HF_API_KEY": "",
@@ -531,10 +535,20 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "PROVIDER": "ollama",
             "FRIENDLY_NAME": "Ollama Local LLM Provider",
             "SOURCE": "https://github.com/ollama/ollama",
-            "BASE_URL": "http://<ollama host>:11434/api/generate",  # server IP, localhost or Docker host.docker.internal
+            "CONNECTION": {
+                "USE_TLS": False,
+                "HTTP": {
+                    "BASE_URL": "http://<ollama host>:11434/api/generate",
+                },
+                "HTTPS": {
+                    "BASE_URL": "https://<ollama host>:4443/api/generate",
+                    "CERT_CHECK": False,
+                    "CA_BUNDLE_PATH": _DEFAULT_CA_BUNDLE_PATH,
+                },
+            },
             "API_KEY": "",
             "STREAMING_REQ": False,
-            "TRY_FALLBACK_URLS": True,  # True: try localhost/docker fallbacks on failure  False: only probe BASE_URL
+            "TRY_FALLBACK_URLS": True,  # True: try localhost/docker fallbacks on failure  False: only probe selected connection URL
             # Central GPU switch for ALL Ollama LLM calls:
             #   True  — let Ollama decide (normally GPU when available)
             #   False — force CPU-only inference (num_gpu=0 on every call)
@@ -555,13 +569,23 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "FRIENDLY_NAME": "vLLM OpenAI-compatible Provider",
             "SOURCE": "https://github.com/vllm-project/vllm",
             # Chat endpoint. Embedders/cross-encoders use the same server root
-            # (BASE_URL without "/chat/completions") unless their "VLLM" slot
-            # sets an own BASE_URL.
-            "BASE_URL": "http://<vllm host>:4000/v1/chat/completions",  # server IP, localhost or Docker host.docker.internal
+            # (selected URL without "/chat/completions") unless their "VLLM" slot
+            # sets an own CONNECTION block.
+            "CONNECTION": {
+                "USE_TLS": False,
+                "HTTP": {
+                    "BASE_URL": "http://<vllm host>:4000/v1/chat/completions",
+                },
+                "HTTPS": {
+                    "BASE_URL": "https://<vllm host>:4443/v1/chat/completions",
+                    "CERT_CHECK": False,
+                    "CA_BUNDLE_PATH": _DEFAULT_CA_BUNDLE_PATH,
+                },
+            },
             # Bearer token for the vLLM / LiteLLM server (might need sk- prefix).
             "API_KEY": "",
             "STREAMING_REQ": False,
-            "TRY_FALLBACK_URLS": True,  # True: try localhost/docker fallbacks on failure  False: only probe BASE_URL
+            "TRY_FALLBACK_URLS": True,  # True: try localhost/docker fallbacks on failure  False: only probe selected connection URL
             "REQUEST_TIMEOUT": 600.0,
             "LICENSE": "Apache-2.0",
             "LICENSE_URL": "https://raw.githubusercontent.com/vllm-project/vllm/main/LICENSE",

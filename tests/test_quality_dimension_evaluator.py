@@ -10,6 +10,9 @@ from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
 
 def test_static_formulas_are_retrieval_proxies():
     evaluator = QualityDimensionEvaluator()
+    assert evaluator.HEURISTIC_METRICS["retrieval_coverage"][0] == (
+        "Retrieval capacity utilization"
+    )
     signals = evaluator._extract_base_signals(
         {"top_score": 0.8, "mean_top3": 0.7, "coverage": 0.6, "evidence_chunks": 5},
         [],
@@ -32,6 +35,21 @@ def test_empty_evidence_has_no_positive_diagnostics():
     assert evaluator._compute_heuristics(signals) == {
         key: {"heuristic": 0.0} for key in evaluator.HEURISTIC_METRICS
     }
+
+
+def test_renamed_retrieval_inputs_and_legacy_inputs_agree():
+    evaluator = QualityDimensionEvaluator()
+    renamed = evaluator._extract_base_signals(
+        {"slot_utilization": 0.4, "selected_chunks": 3},
+        [],
+    )
+    legacy = evaluator._extract_base_signals(
+        {"coverage": 0.4, "evidence_chunks": 3},
+        [],
+    )
+    assert renamed == legacy
+    assert renamed["slot_utilization"] == 0.4
+    assert renamed["selected_chunks"] == 3
 
 
 @pytest.mark.parametrize(

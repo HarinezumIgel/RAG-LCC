@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 class SourcePathLinkifier:
@@ -18,6 +19,25 @@ class SourcePathLinkifier:
     #     "p://" in "http://" and "s://" in "https://" are NOT matched)
     #   - file:// scheme
     _LOCAL_PATH_IN_URL_RE = re.compile(r"(?i)file://|(?<![A-Za-z])[A-Za-z]:[/\\]")
+
+    @staticmethod
+    def http_origin(url: object) -> str | None:
+        """Return the origin of a usable absolute HTTP(S) URL."""
+        if not isinstance(url, str):
+            return None
+        try:
+            parsed = urlparse(url)
+            if (
+                parsed.scheme.lower() in {"http", "https"}
+                and parsed.hostname
+                and (parsed.port is None or parsed.port > 0)
+                and parsed.username is None
+                and not any(ord(char) <= 32 for char in url)
+            ):
+                return f"{parsed.scheme}://{parsed.netloc}"
+        except ValueError:
+            pass
+        return None
 
     @staticmethod
     def _to_uri(path_text: str, *, allow_local_file_uri: bool) -> str | None:

@@ -16,14 +16,16 @@ import pytest
 
 from Chat.LocalDocsServer import LocalDocsServer
 from Chat.MarkedDocsViewer import open_grounded_answer_html, open_marked_documents
+from Gui.PrettyWriter import PrettyWriter
 
 
-class _PrettyRecorder:
+class _PrettyRecorder(PrettyWriter):
     def __init__(self) -> None:
         self.lines: list[str] = []
 
-    def write(self, *args: Any, **kwargs: Any) -> None:
+    def write(self, *args: Any, **kwargs: Any) -> str:
         self.lines.append(" ".join(str(arg) for arg in args))
+        return ""
 
 
 @pytest.fixture
@@ -140,7 +142,6 @@ def test_chatter_offers_a_working_http_link(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from Chat.Chatter import Chatter
-    from Gui.PrettyWriter import PrettyWriter
 
     chatter = object.__new__(Chatter)
     chatter.pretty = PrettyWriter(always_on=True)
@@ -233,6 +234,124 @@ def test_non_html_picker_is_preserved_with_listener_enabled(
     assert opened[0].name == "notes_marked.md"
     assert opened[0].read_bytes() == b"# Notes"
     assert len(server.store) == 1
+
+
+def test_table_mode_returns_marked_links_without_a_separate_list(
+    server: LocalDocsServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import Chat.MarkedDocsViewer as viewer
+    from Helpers.Helpers import Helpers
+
+    monkeypatch.setattr(viewer, "supports_osc8", lambda: False)
+
+    def unexpected_input(*_args: Any) -> str:
+        pytest.fail("Unexpected document picker")
+
+    monkeypatch.setattr("builtins.input", unexpected_input)
+    one = str(tmp_path / "one" / "doc.pdf")
+    two = str(tmp_path / "two" / "doc.pdf")
+    html = str(tmp_path / "source.html")
+    marked = [(one, b"one"), (two, b"two"), (html, b"<mark>html</mark>")]
+    pretty = _PrettyRecorder()
+    urls = open_marked_documents(
+        marked,
+        pretty,
+        project_root=str(tmp_path),
+        _register_cleanup=False,
+        local_server=server,
+        table_mode=True,
+    )
+
+    assert capsys.readouterr().out == ""
+    assert pretty.lines == []
+    assert set(urls) == {one, two, html}
+    files = {path.read_bytes() for path in tmp_path.rglob("*.pdf")}
+    assert files == {b"one", b"two"}
+    assert urls[one] != urls[two]
+    with _get(urls[html]) as response:
+        assert response.read() == b"<mark>html</mark>"
+
+    docs = [
+        SimpleNamespace(metadata={"FileName": Path(path).name, "FilePath": path})
+        for path, _ in marked
+    ]
+    session = SimpleNamespace(marked_documents=marked)
+    md = Helpers().build_document_metadata_md(
+        docs, session=session, marked_docs_url_map=urls
+    )
+    assert md.count("🟢 Grounded:") == 3
+    assert all(url in md for url in urls.values())
+
+
+def test_table_mode_reports_unavailable_html_link(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pretty = _PrettyRecorder()
+    urls = open_marked_documents(
+        [("source.html", b"<mark>html</mark>")],
+        pretty,
+        project_root=str(tmp_path),
+        _register_cleanup=False,
+        table_mode=True,
+    )
+    assert urls == {}
+    assert any("HTML links require" in line for line in pretty.lines)
+    assert capsys.readouterr().out == ""
+
+
+def test_table_mode_reports_failed_marked_file_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_write(_path: Path, _data: bytes) -> int:
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(Path, "write_bytes", fail_write)
+    pretty = _PrettyRecorder()
+    urls = open_marked_documents(
+        [("source.pdf", b"marked")],
+        pretty,
+        project_root=str(tmp_path),
+        _register_cleanup=False,
+        table_mode=True,
+    )
+    assert urls == {}
+    assert any("disk unavailable" in line for line in pretty.lines)
+
+
+def test_table_mode_retains_picker_for_terminals_without_hyperlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import Chat.MarkedDocsViewer as viewer
+
+    source = str(tmp_path / "source.pdf")
+    urls = open_marked_documents(
+        [(source, b"marked")],
+        _PrettyRecorder(),
+        project_root=str(tmp_path),
+        _register_cleanup=False,
+        table_mode=True,
+    )
+    opened: list[Path] = []
+    responses = iter(["bad", "1", ""])
+    monkeypatch.setattr(viewer, "supports_osc8", lambda: False)
+    monkeypatch.setattr(viewer, "_open_with_os", opened.append)
+
+    def next_response(*_args: Any) -> str:
+        return next(responses)
+
+    monkeypatch.setattr("builtins.input", next_response)
+
+    viewer.open_prepared_marked_documents(urls, _PrettyRecorder())
+
+    assert len(opened) == 1
+    assert opened[0].name == "source_marked.pdf"
+    assert opened[0].read_bytes() == b"marked"
 
 
 def test_expiry_releases_bytes_without_waiting_for_a_request() -> None:

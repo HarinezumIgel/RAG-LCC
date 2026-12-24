@@ -7,9 +7,11 @@ from typing import Any, cast
 from Config.Config import Config
 from Gui.Colors import GREEN, ORANGE, YELLOW
 from Gui.PrettyWriter import PrettyWriter
+from Gui.ScoreDigest import ScoreDigest
 from Gui.Symbols import Symbols
 from Helpers.ConfidenceLogger import ConfidenceLogger
-from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
+from Orchestrator.OrchestratorTypes import (FusionSummary, RerankerSummary,
+                                            RetrieverScoreSummary)
 
 
 @dataclass
@@ -25,6 +27,15 @@ class AnswerConfidenceResult:
     quality_error: str | None = None
     judge_response: str | None = None
     judge_model: str | None = None
+    retriever_scores: dict[str, RetrieverScoreSummary] = field(
+        default_factory=dict[str, RetrieverScoreSummary]
+    )
+    fusion_summary: FusionSummary | None = None
+    reranker_summary: RerankerSummary | None = None
+    reranker_requested: bool | None = None
+    retriever_language_scores: dict[str, dict[str, RetrieverScoreSummary]] = field(
+        default_factory=dict[str, dict[str, RetrieverScoreSummary]]
+    )
 
 
 class ConfidenceEvaluator:
@@ -42,6 +53,7 @@ class ConfidenceEvaluator:
             confidence_logger or ConfidenceLogger()
         )
         self.pretty: PrettyWriter = pretty or PrettyWriter(always_on=True)
+        self.score_digest = ScoreDigest(self.cfg)
 
     @staticmethod
     def _confidence_color_from_level(level: str) -> str:
@@ -77,8 +89,8 @@ class ConfidenceEvaluator:
             "I",
             "Selection Confidence",
             (
-                f"{icon}{level} C_final={score:.2f} "
-                f"evidence_chunks={evidence_chunks} "
+                f"{icon}{level} C_heuristic={score:.2f} "
+                f"selected_chunks={evidence_chunks} "
                 f"rerank_fallback={'on' if fallback_triggered else 'off'}"
             ),
             color=self._confidence_color_from_level(level),
@@ -134,139 +146,6 @@ class ConfidenceEvaluator:
 
         return 0.0
 
-    def build_confidence_summary(
-        self,
-        *,
-        level: str,
-        score: float,
-        c_top: float,
-        c_mean_top3: float,
-        c_coverage: float,
-        c_local: float,
-        c_fallback_penalty: float,
-        top_score: float,
-        mean_top3: float,
-        coverage: float,
-        local_share: float,
-        evidence_chunks: int,
-        fallback_triggered: bool,
-        note: str = "",
-        quality_dimensions: dict[str, dict[str, float]] | None = None,
-        judge_model: str | None = None,
-    ) -> str:
-        """Return a compact multi-line confidence payload with metric meaning."""
-        normalized_level = str(level or "LOW").strip().upper()
-        icon = self._confidence_icon_from_level(normalized_level)
-        cfg = self.cfg
-        lines: list[str] = [
-            f"{icon}{normalized_level}",
-            "",
-            "Heuristic Confidence:",
-        ]
-
-        metrics: list[tuple[str, str]] = [
-            (
-                f"C_final={score:.2f}",
-                "final confidence in [0,1] after penalties.",
-            ),
-            (
-                f"C_top={c_top:.2f}",
-                "weighted best-chunk signal "
-                f"({cfg.get_float('_CONFIDENCE_EVALUATOR.weight_top'):.2f} x top_score).",
-            ),
-            (
-                f"C_mean_top3={c_mean_top3:.2f}",
-                "weighted top-3 stability "
-                f"({cfg.get_float('_CONFIDENCE_EVALUATOR.weight_mean_top'):.2f} x mean_top3).",
-            ),
-            (
-                f"C_coverage={c_coverage:.2f}",
-                "weighted evidence coverage "
-                f"({cfg.get_float('_CONFIDENCE_EVALUATOR.weight_coverage'):.2f} x coverage).",
-            ),
-            (
-                f"C_local={c_local:.2f}",
-                "weighted local-source share "
-                f"({cfg.get_float('_CONFIDENCE_EVALUATOR.weight_local'):.2f} x local_share).",
-            ),
-            (
-                f"C_fallback_penalty={c_fallback_penalty:.2f}",
-                "subtraction when low-confidence rerank fallback was used.",
-            ),
-            (
-                f"top_score={top_score:.2f}",
-                "strongest selected chunk confidence.",
-            ),
-            (
-                f"mean_top3={mean_top3:.2f}",
-                "average confidence of the top 3 selected chunks.",
-            ),
-            (
-                f"coverage={coverage:.2f}",
-                "selected_chunks / final_chunks_to_llm, capped at 1.00.",
-            ),
-            (
-                f"local_share={local_share:.2f}",
-                "fraction of selected chunks from local files.",
-            ),
-            (
-                f"evidence_chunks={evidence_chunks}",
-                "number of selected evidence chunks.",
-            ),
-            (
-                f"rerank_fallback={'on' if fallback_triggered else 'off'}",
-                "whether fallback rerank logic was triggered.",
-            ),
-        ]
-
-        rows: list[tuple[str, str]] = []
-        if note:
-            rows.append(("Note", note))
-        rows.extend(metrics)
-
-        # Keep at least one visible blank before ':' even for the longest key.
-        pad = max(len(left) for left, _ in rows) + 1
-        # Use non-breaking spaces for padding so alignment is preserved in
-        # renderers that collapse normal spaces.
-        pad_char = "\u00a0"
-        lines.extend(
-            [f"- {left.ljust(pad, pad_char)}: {right}" for left, right in rows]
-        )
-        if quality_dimensions:
-            for scorer, dimension_metrics, header in (
-                (
-                    "heuristic",
-                    QualityDimensionEvaluator.HEURISTIC_METRICS,
-                    "Static retrieval diagnostics (not answer-quality verification):",
-                ),
-                (
-                    "llm",
-                    QualityDimensionEvaluator.JUDGE_METRICS,
-                    f"LLM review - answer text only (judge model: {judge_model or 'unspecified'}):",
-                ),
-            ):
-                if not any(scorer in scores for scores in quality_dimensions.values()):
-                    continue
-                lines.extend(("", header))
-                width = max(len(label) for label, _ in dimension_metrics.values())
-                for key, (label, explanation) in dimension_metrics.items():
-                    value = quality_dimensions.get(key, {}).get(scorer)
-                    rating = (
-                        f"{scorer}={value:.2f}" if value is not None else "not assessed"
-                    )
-                    lines.append(f"- {label.ljust(width, pad_char)}: {rating}")
-                    lines.append(f"  {explanation}")
-                if scorer == "llm":
-                    lines.append(
-                        "Subjective ratings, not probabilities. The judge sees neither "
-                        "the question nor source evidence and may share the generator's blind spots."
-                    )
-                    lines.append(
-                        "Accuracy, answer completeness, reasoning validity, and citation "
-                        "support: not assessed."
-                    )
-        return "\n".join(lines)
-
     def store_answer_confidence(
         self,
         session: Any,
@@ -277,8 +156,24 @@ class ConfidenceEvaluator:
         grounding_failed: bool = False,
     ) -> AnswerConfidenceResult:
         """Compute and persist final answer confidence from selected evidence."""
+        retriever_scores = dict(getattr(session, "retriever_best_scores", {}))
+        retriever_language_scores = {
+            label: dict(groups)
+            for label, groups in getattr(
+                session, "retriever_language_scores", {}
+            ).items()
+        }
+        fusion_summary = getattr(session, "fusion_summary", None)
+        reranker_summary = getattr(session, "reranker_summary", None)
+        reranker_requested = getattr(session, "reranker_requested", None)
         if not chosen:
             components: dict[str, float] = {
+                "c_heuristic": 0.0,
+                "c_top_score": 0.0,
+                "c_slot_utilization": 0.0,
+                "c_local_share": 0.0,
+                "slot_utilization": 0.0,
+                "selected_chunks": 0.0,
                 "c_final": 0.0,
                 "c_top": 0.0,
                 "c_mean_top3": 0.0,
@@ -292,7 +187,7 @@ class ConfidenceEvaluator:
                 "local_share": 0.0,
                 "evidence_chunks": 0.0,
             }
-            summary = self.build_confidence_summary(
+            summary = self.score_digest.build_confidence_summary(
                 level="LOW",
                 score=0.0,
                 c_top=0.0,
@@ -307,6 +202,11 @@ class ConfidenceEvaluator:
                 evidence_chunks=0,
                 fallback_triggered=False,
                 note=note or "no selected evidence chunks",
+                retriever_scores=retriever_scores,
+                retriever_language_scores=retriever_language_scores,
+                fusion_summary=fusion_summary,
+                reranker_summary=reranker_summary,
+                reranker_requested=reranker_requested,
             )
             result = AnswerConfidenceResult(
                 level="LOW",
@@ -314,6 +214,11 @@ class ConfidenceEvaluator:
                 components=components,
                 summary=summary,
                 note=note or "no selected evidence chunks",
+                retriever_scores=retriever_scores,
+                retriever_language_scores=retriever_language_scores,
+                fusion_summary=fusion_summary,
+                reranker_summary=reranker_summary,
+                reranker_requested=reranker_requested,
             )
             session.answer_confidence_result = result
             if emit:
@@ -366,6 +271,12 @@ class ConfidenceEvaluator:
 
         level = self._confidence_level_from_score(final_score)
         components = {
+            "c_heuristic": final_score,
+            "c_top_score": c_top,
+            "c_slot_utilization": c_coverage,
+            "c_local_share": c_local,
+            "slot_utilization": coverage,
+            "selected_chunks": float(len(chosen)),
             "c_final": final_score,
             "c_top": c_top,
             "c_mean_top3": c_mean_top3,
@@ -379,7 +290,7 @@ class ConfidenceEvaluator:
             "local_share": local_ratio,
             "evidence_chunks": float(len(chosen)),
         }
-        summary = self.build_confidence_summary(
+        summary = self.score_digest.build_confidence_summary(
             level=level,
             score=final_score,
             c_top=c_top,
@@ -394,6 +305,11 @@ class ConfidenceEvaluator:
             evidence_chunks=len(chosen),
             fallback_triggered=fallback_triggered,
             note=note,
+            retriever_scores=retriever_scores,
+            retriever_language_scores=retriever_language_scores,
+            fusion_summary=fusion_summary,
+            reranker_summary=reranker_summary,
+            reranker_requested=reranker_requested,
         )
 
         result = AnswerConfidenceResult(
@@ -402,6 +318,11 @@ class ConfidenceEvaluator:
             components=components,
             summary=summary,
             note=note,
+            retriever_scores=retriever_scores,
+            retriever_language_scores=retriever_language_scores,
+            fusion_summary=fusion_summary,
+            reranker_summary=reranker_summary,
+            reranker_requested=reranker_requested,
         )
         session.answer_confidence_result = result
         if emit:
@@ -430,7 +351,7 @@ class ConfidenceEvaluator:
         """Add evaluated quality scores to the answer confidence result."""
         result.quality_dimensions = quality_dimensions
         components = result.components
-        result.summary = self.build_confidence_summary(
+        result.summary = self.score_digest.build_confidence_summary(
             level=result.level,
             score=result.score,
             c_top=components["c_top"],
@@ -447,4 +368,9 @@ class ConfidenceEvaluator:
             note=result.note,
             quality_dimensions=quality_dimensions,
             judge_model=result.judge_model,
+            retriever_scores=result.retriever_scores,
+            retriever_language_scores=result.retriever_language_scores,
+            fusion_summary=result.fusion_summary,
+            reranker_summary=result.reranker_summary,
+            reranker_requested=result.reranker_requested,
         )

@@ -117,7 +117,9 @@ class AddConstantsFromConfigFile(argparse.ArgumentParser):
     def _add_flag(self, key: str, default: Any) -> None:
         flag = f"--{key.lower().replace('_','-')}"
         arg_type: type[Any] = (
-            cast(type[Any], type(default)) if default is not None else str
+            str
+            if key == "DEBUG_LEVEL" or default is None
+            else cast(type[Any], type(default))
         )
         if arg_type is bool:
             self.add_argument(

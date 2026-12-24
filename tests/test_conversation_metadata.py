@@ -1069,10 +1069,10 @@ def test_disabling_context_controls_discards_pending_choice(
     host = _host(ctx, nlp)
     host.cfg.get_dict.return_value = {"mode": "salient"}
     host.helperInstance = Mock()
-    host._prepare_session = Mock(return_value="cats")
+    host.prepare_session = Mock(return_value="cats")
     host._detect_raw_query_language = Mock()
     host._resolve_referents = Mock(return_value="cats")
-    host._normalize_query = Mock(return_value=("cats", []))
+    host.normalize_query = Mock(return_value=("cats", []))
     Orchestrator(host)._resolve_plan(session)
     assert "history or rewriting disabled" in ctx.pretty.write.call_args.args[2]
     assert ctx.pretty.write.call_args.kwargs["color"] == BROWN
@@ -1129,9 +1129,9 @@ def test_chatter_persists_the_question_when_showing_clarification(
         _nlp_for_session=Mock(return_value=nlp), enabled=True
     )
     host.helperInstance = Mock()
-    host._prepare_session = Mock(return_value="cats")
+    host.prepare_session = Mock(return_value="cats")
     host._detect_raw_query_language = Mock()
-    host._normalize_query = Mock(return_value=("Do cats sleep?", []))
+    host.normalize_query = Mock(return_value=("Do cats sleep?", []))
     plan = Orchestrator(host)._resolve_plan(session)
     assert plan.final_query == "Do cats sleep?"
     assert (
@@ -1165,7 +1165,6 @@ def test_chatter_writes_metadata_with_completed_answer(context, session, nlp):
     chatter._check_answer_compliance.return_value = False
     chatter.masker.mask.return_value = "Cats sleep."
     chatter._build_answer_confidence_notice.return_value = ""
-    chatter.helpers.build_selected_sources_md.return_value = ""
     session.query = "Do cats sleep?"
     session.retriever_k = 1
     session.max_output_tokens = 20
@@ -1195,10 +1194,10 @@ def test_orchestrator_uses_selected_choice_as_original_question(context, session
     session.enable_keyword_action_splitter = False
     session.rewrite_was_underspecified = False
     host.cfg.get_dict.return_value = {"mode": "salient"}
-    host._prepare_session = Mock(return_value="cats")
+    host.prepare_session = Mock(return_value="cats")
     host._detect_raw_query_language = Mock()
     host._resolve_referents = Mock(return_value="Do cats sleep?")
-    host._normalize_query = Mock(return_value=("Do cats sleep?", []))
+    host.normalize_query = Mock(return_value=("Do cats sleep?", []))
     host.helperInstance = Mock()
     plan = Orchestrator(host)._resolve_plan(session)
     host._resolve_referents.assert_called_once_with(session, "Do cats sleep?")
@@ -1223,11 +1222,11 @@ def test_service_continuation_keeps_system_prefix(context, session, nlp):
     session.enable_keyword_action_splitter = False
     session.rewrite_was_underspecified = False
     host.cfg.get_dict.return_value = {"mode": "salient"}
-    host._prepare_session = Mock(return_value=session.query)
+    host.prepare_session = Mock(return_value=session.query)
     host._detect_raw_query_language = Mock()
     host.parse_chat_command = Mock(return_value=("", ""))
     host._resolve_referents = Mock(return_value="Do cats sleep?")
-    host._normalize_query = Mock(
+    host.normalize_query = Mock(
         return_value=("System instruction\n\nDo cats sleep?", [])
     )
     host.helperInstance = Mock()

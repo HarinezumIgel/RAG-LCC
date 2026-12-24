@@ -2,29 +2,38 @@
 
 from __future__ import annotations
 
+import math
 import time
-from typing import Any
+from typing import Any, cast
 
 from Chat.RagRetrievalContext import RagRetrievalContext
 from Commons.Exceptions import RerankError
 from Globals.Session import Session
 from Gui.Colors import CYAN, GREEN, RED, YELLOW
 from Helpers.DebugHelper import DebugHelper
-from Helpers.Helpers import (align_retriever_sources_for_print,
-                             truncate_for_print)
+from Helpers.Helpers import (RETRIEVAL_TEXT_PREVIEW_LENGTH,
+                             RETRIEVER_SOURCES_COLUMN_WIDTH,
+                             align_retriever_sources_for_print,
+                             chunk_id_for_print, colorize_retriever_sources,
+                             retrieval_text_preview, truncate_for_print,
+                             write_retriever_legend)
+from Orchestrator.FlowVisionalizer import FlowVisionalizer
 from Orchestrator.OrchestratorHelper import OrchestratorHelper
+from Orchestrator.OrchestratorTypes import RerankerSummary
 
 
 class RetrievalReranker(RagRetrievalContext):
     def _get_rerank_language_queries(self) -> dict[str, str]:
-        raw_queries = getattr(self.orchestrator, "_rerank_language_queries", [])
+        """Collect the first nonempty rerank query for each language bucket."""
+        raw_queries: object = getattr(self.orchestrator, "rerank_language_queries", [])
         queries_by_language: dict[str, str] = {}
         if isinstance(raw_queries, list):
-            for item in raw_queries:
+            for item in cast(list[object], raw_queries):
                 if not isinstance(item, dict):
                     continue
-                language = self._normalize_language_bucket(item.get("language"))
-                query = str(item.get("query", "") or "").strip()
+                query_info = cast(dict[str, object], item)
+                language = self.normalize_language_bucket(query_info.get("language"))
+                query = str(query_info.get("query", "") or "").strip()
                 if language and query and language not in queries_by_language:
                     queries_by_language[language] = query
         return queries_by_language
@@ -57,7 +66,7 @@ class RetrievalReranker(RagRetrievalContext):
             if str(metadata.get("Source", "")).strip().lower() == "web":
                 groups.setdefault(("web", pairs[index][0]), []).append(index)
                 continue
-            language = self._normalize_language_bucket(metadata.get("Language"))
+            language = self.normalize_language_bucket(metadata.get("Language"))
             language_query = queries_by_language.get(language or "")
             if language_query:
                 query_text = query_instruction + language_query
@@ -156,7 +165,7 @@ class RetrievalReranker(RagRetrievalContext):
             metadata = getattr(doc, "metadata", {}) or {}
             if str(metadata.get("Source", "")).strip().lower() == "web":
                 continue
-            language = self._normalize_language_bucket(metadata.get("Language"))
+            language = self.normalize_language_bucket(metadata.get("Language"))
             if language not in query_languages:
                 continue
             current_best = best_by_language.get(language)
@@ -192,7 +201,7 @@ class RetrievalReranker(RagRetrievalContext):
             .strip()
             .lower()
             == "web"
-            or self._normalize_language_bucket(
+            or self.normalize_language_bucket(
                 (getattr(doc, "metadata", {}) or {}).get("Language")
             )
             == selected_language
@@ -222,6 +231,7 @@ class RetrievalReranker(RagRetrievalContext):
     def _predict_keyword_action_scores(
         self, mySession: Session, candidates: list[Any], pairs: list[tuple[str, str]]
     ) -> list[float]:
+        """Score split-query results against their associated information needs."""
         split = mySession.keyword_action_split
         if split is None:
             raise ValueError("Decomposed reranking requires a split")
@@ -247,6 +257,12 @@ class RetrievalReranker(RagRetrievalContext):
             ]
             if not indexes:
                 continue
+            FlowVisionalizer.print_label(
+                mySession,
+                "F42",
+                f"question={query_id + 1} started query={query!r} chunks={len(indexes)}",
+                variant="per-question",
+            )
             query_text = self.cross_encoder_query_instruction + query
             scores = self._predict_rerank_scores(
                 [candidates[index] for index in indexes],
@@ -284,6 +300,7 @@ class RetrievalReranker(RagRetrievalContext):
         return best_scores
 
     def _rerank(self, mySession: Session, all_docs: list[Any]) -> list[Any]:
+        """Score retrieved candidates and select the best-supported results."""
         self.perf_logger.log(
             "RAGChatImpl._rerank",
             "chat",
@@ -305,7 +322,9 @@ class RetrievalReranker(RagRetrievalContext):
         # the tokenizer handles [CLS] query [SEP] passage [SEP] formatting.
         # Rerankers that document a query prefix can set QUERY_INSTRUCTION in
         # the _CROSS model config entry.  Standard cross-encoders leave it empty.
-        query_text = getattr(mySession, "rerank_query", None) or mySession.query or ""
+        query_text = (
+            getattr(mySession, "reranking_query", None) or mySession.query or ""
+        )
         if self.cross_encoder_query_instruction and query_text:
             query_text = self.cross_encoder_query_instruction + query_text
         self.pretty.write("I", "Rerank", f"Rerank query: {query_text!r}")
@@ -318,6 +337,7 @@ class RetrievalReranker(RagRetrievalContext):
             pairs.append((query_text, chunk_text))
 
         if not pairs:
+            mySession.reranker_summary = RerankerSummary(scored=0)
             self.pretty.write(
                 "W",
                 "Rerank",
@@ -342,6 +362,18 @@ class RetrievalReranker(RagRetrievalContext):
                 color=RED,
             )
             raise RerankError
+
+        finite_scores = sorted(
+            (float(score) for score in raw_rerank if math.isfinite(float(score))),
+            reverse=True,
+        )
+        top_three = finite_scores[:3]
+        mySession.reranker_summary = RerankerSummary(
+            scored=len(finite_scores),
+            best_logit=finite_scores[0] if finite_scores else None,
+            mean_top3=sum(top_three) / len(top_three) if top_three else None,
+            nonfinite=len(raw_rerank) - len(finite_scores),
+        )
 
         # Credits: Fix according to input from Don Karter (u/donk8r on Reddit).
         # Before fix: We only hire people if they are among the best applicants in today's candidate pool.
@@ -409,20 +441,25 @@ class RetrievalReranker(RagRetrievalContext):
 
         # debug print
         if DebugHelper.check_session(mySession, 1000):
-            header = "{:>6}  {:>10}  {:>10}  {:>24}  {:<40}  {}"
-            row = "{:>6}  {:>10.4f}  {:>10.4f}  {:>24}  {:<40}  {}"
+            header = f"{{:>6}}  {{:>10}}  {{:>10}}  {{:>{RETRIEVER_SOURCES_COLUMN_WIDTH}}}  {{:<40}}  {{:<{RETRIEVAL_TEXT_PREVIEW_LENGTH}}}  {{}}"
+            row = f"{{:>6}}  {{:>10.4f}}  {{:>10.4f}}  {{:>{RETRIEVER_SOURCES_COLUMN_WIDTH}}}  {{:<40}}  {{:<{RETRIEVAL_TEXT_PREVIEW_LENGTH}}}  {{}}"
 
             # Print header row — RawScore is the cross-encoder output; AdjScore is
             # the pool-normalized value (web docs also scaled by web_weight).
+            write_retriever_legend(self.pretty, "Rerank", "D")
+            header_text = header.format(
+                "Pos", "RawScore", "AdjScore", "Retrievers", "File", "Text", "Chunk ID"
+            )
             self.pretty.write(
                 "D",
                 "Rerank",
-                header.format(
-                    "Pos", "RawScore", "AdjScore", "Retrievers", "File", "Text"
-                ),
+                header_text,
                 color=CYAN,
+                wrap=False,
             )
-            self.pretty.write("D", "Rerank", "-" * 110, color=CYAN)
+            self.pretty.write(
+                "D", "Rerank", "-" * len(header_text), color=CYAN, wrap=False
+            )
 
             # Print each row aligned with header
             for i, d in enumerate(reranked[: mySession.final_chunks_to_llm]):
@@ -430,7 +467,7 @@ class RetrievalReranker(RagRetrievalContext):
                     str(d.metadata.get("FileName", d.metadata.get("source", ""))), 40
                 )
                 sources: str = align_retriever_sources_for_print(
-                    str(d.metadata.get("retriever_sources", "")), 24
+                    str(d.metadata.get("retriever_sources", ""))
                 )
                 # Show the text actually fed to the cross-encoder: snippet for
                 # web docs (prefixed [S]), page_content for all others.
@@ -448,8 +485,11 @@ class RetrievalReranker(RagRetrievalContext):
                         d.metadata["rerank_score"],
                         sources,
                         file_name,
-                        scoring_text[:40],  # truncate text to fit
+                        retrieval_text_preview(scoring_text),
+                        chunk_id_for_print(d),
                     ),
+                    display_formatter=colorize_retriever_sources,
+                    wrap=False,
                 )
 
         self.pretty.write(

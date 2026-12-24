@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 # Local module imports
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 from Config.Config import Config
 from Grounding.SourceReferences import SummaryStatement
 from Gui.PrettyWriter import PrettyWriter
+from Helpers.DebugHelper import DebugHelper
 from Orchestrator import FlowConfig
 
 if TYPE_CHECKING:
     from Chat.ConfidenceEvaluator import AnswerConfidenceResult
     from Chat.Query.KeywordActionSplitter import KeywordActionSplit
+    from Orchestrator.FlowVisionalizer import FlowVisionalizer
+    from Orchestrator.OrchestratorTypes import (FusionSummary, RerankerSummary,
+                                                RetrieverScoreSummary)
 
 
 class Session:
@@ -53,6 +58,7 @@ class Session:
         self.referent_ambiguity_margin: float | None = None
         self.query_rewrite_mode: str | None = None
         self.retriever_k: int | None = None
+        # None inherits the flow; orchestration resolves it before retrieval.
         self.rerank: bool | None = None
         self.final_chunks_to_llm: int | None = None
         self.chroma_threshold: float | None = None
@@ -65,6 +71,7 @@ class Session:
             None  # saved from previous rewrite turn
         )
         self.vector_weight: float | None = None
+        self.hyde_weight: float | None = None
         self.bm25_weight: float | None = None
         self.graph_weight: float | None = None
         self.regex_weight: float | None = None
@@ -86,6 +93,11 @@ class Session:
         self.debug_level: int | None = None
         # Comparison mode for message levels: "le" (default), "is", or "ge".
         self.debug_mode: str = "le"
+        self.flow_visualizer: bool = True
+        self._flow_visualizer: FlowVisionalizer | None = None
+        # None inherits the corresponding configuration value.
+        self.indexed_queries_alternatives: bool | None = None
+        self.rerank_low_score_fallback: bool | None = None
         # Extra Ollama options forwarded from API clients (e.g. OpenWebUI advanced params)
         self.extraOllamaOptions: dict[str, Any] | None = None
         # Top-level Ollama payload params forwarded from API clients (think, keep_alive, format)
@@ -97,7 +109,6 @@ class Session:
         self.enable_pronoun_substitution: bool | None = None
         self.enable_guardrail_leg: bool | None = None
         self.enable_vector_alternate_queries: bool | None = None
-        self.enable_rerank: bool | None = None
         self.enable_low_score_fallback: bool | None = None
         self.enable_low_recall_rescue: bool | None = None
         self.enable_grounding: bool | None = None
@@ -106,13 +117,13 @@ class Session:
         self.enable_indexed_query_wordnet_expansion: bool | None = None
         self.enable_original_language_vector_leg: bool | None = None
         self.enable_vector_retriever: bool | None = None
+        self.enable_hyde_retriever: bool | None = None
         self.enable_bm25_retriever: bool | None = None
         self.enable_graph_retriever: bool | None = None
         self.enable_regex_retriever: bool | None = None
-        self.force_retrieve_mode: str | None = None
-        self.main_query_source: str | None = None
-        self.secondary_query_source: str | None = None
-        self.rerank_query_source: str | None = None
+        self.main_retrieval_query_source: str | None = None
+        self.secondary_guardrail_query_source: str | None = None
+        self.reranking_query_source: str | None = None
         # Session override of the flow's retrieval_language (ENGLISH | NATIVE).
         # Separate from retrieval_language_mode, which holds the effective value.
         self.retrieval_language_override: str | None = None
@@ -174,6 +185,84 @@ class Session:
     def reset_turn_state(self) -> None:
         """Reset per-turn retrieval/rewrite telemetry and language contract fields."""
         self._reset_turn_state(retrieval_language="english")
+        self.debug(
+            [
+                "query",
+                "orchestrator_flow",
+                "retrieve_mode",
+                "collection_name",
+                "web_search",
+            ],
+            context="turn reset",
+        )
+
+    def debug(
+        self,
+        slots: list[str] | None = None,
+        *,
+        show_all: bool = False,
+        context: str = "",
+    ) -> None:
+        """Display selected session state at debug level 3320.
+
+        Set ``show_all`` to display all instance attributes. Dotted paths select
+        object attributes, dictionary keys, or nonnegative list/tuple indices,
+        for example ``keyword_action_split.retrieval_queries.0``. Numeric
+        dictionary keys can be selected in the same way, with string keys taking
+        precedence. Missing paths are shown explicitly. The current session's
+        debug comparison mode is respected regardless of the global setting.
+        """
+        if not DebugHelper.check_session(self, 3320):
+            return
+        if show_all:
+            if slots is not None:
+                raise ValueError("Session debug accepts paths or show_all, not both")
+            label = f"Session ({context})" if context else "Session"
+            for name, value in vars(self).items():
+                self.pretty.write("D", label, f"{name} = {value!r}", force=True)
+            return
+        if slots is None:
+            raise ValueError("Session debug requires paths or show_all=True")
+        # Preserve validation for untyped callers.
+        if not isinstance(slots, list):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError("Session debug slots must be a list of dotted paths")
+        label = f"Session ({context})" if context else "Session"
+        for path in slots:
+            if (
+                not isinstance(path, str)
+                or not path
+                or any(  # pyright: ignore[reportUnnecessaryIsInstance]
+                    not part for part in path.split(".")
+                )
+            ):
+                raise ValueError(f"Invalid session debug path: {path!r}")
+            value: Any = self
+            missing = False
+            for part in path.split("."):
+                if isinstance(value, Mapping):
+                    mapping = cast(Mapping[object, Any], value)
+                    if part in mapping:
+                        value = mapping[part]
+                    elif part.isdecimal() and int(part) in mapping:
+                        value = mapping[int(part)]
+                    else:
+                        missing = True
+                        break
+                elif isinstance(value, (list, tuple)) and part.isdecimal():
+                    sequence = cast(list[Any] | tuple[Any, ...], value)
+                    index = int(part)
+                    if index >= len(sequence):
+                        missing = True
+                        break
+                    value = sequence[index]
+                else:
+                    try:
+                        value = getattr(cast(Any, value), part)
+                    except AttributeError:
+                        missing = True
+                        break
+            rendered = "<not found>" if missing else repr(cast(Any, value))
+            self.pretty.write("D", label, f"{path} = {rendered}", force=True)
 
     def _reset_turn_state(self, retrieval_language: str | None) -> None:
         # One-shot flag set when the user prefixes their query with "new:" or
@@ -219,6 +308,13 @@ class Session:
         self.effective_query_reason: str | None = None
         # Distinct completed query forms, including shaped and alternate queries.
         self.retrieval_queries_used: list[str] = []
+        self.retriever_best_scores: dict[str, RetrieverScoreSummary] = {}
+        self.retriever_language_scores: dict[str, dict[str, RetrieverScoreSummary]] = {}
+        self.vector_hyde_search_queries: set[str] | None = None
+        self.vector_hyde_search_languages: set[str] | None = None
+        self.fusion_summary: FusionSummary | None = None
+        self.reranker_summary: RerankerSummary | None = None
+        self.reranker_requested: bool | None = None
         self.referent_resolution: dict[str, Any] | None = None
         self.referent_expanded_query: str | None = None
         self.active_query_rewrite_mode: str | None = None
@@ -231,116 +327,44 @@ class Session:
         # Language contract fields for the query-normalisation pipeline.
         # user_language: language detected on the raw user turn (response side)
         # retrieval_language: target language used for retrieval queries
-        # orig_translated_query_en: raw user turn translated to retrieval language
-        # rewritten_query: query text immediately after PromptRewrite
-        # rewrite_language: detected language of rewritten_query
-        # post_rewrite_query_en: final retrieval query after post-rewrite enforcement
+        # History rewrite inputs may already contain resolved references.
+        # Split turns store each need's input/output pair separately.
         self.user_language: str | None = None
         # Interim (query_text, language) from this turn's first detection so
         # later pipeline stages reuse it instead of re-detecting the same text.
         self.interim_query_language: tuple[str, str] | None = None
         self.retrieval_language: str | None = retrieval_language
-        self.orig_translated_query_en: str | None = None
-        # Compatibility aliases.
-        self.seed_retrieval_query: str | None = None
+        self.history_rewrite_input_query: str | None = None
+        self.history_rewrite_output_query: str | None = None
+        self.history_rewrite_query_pairs: list[tuple[str | None, str | None]] = []
+        self.rewrite_language: str | None = None
         self.final_retrieval_query: str | None = None
         # Query the cross-encoder scores against; None => use self.query.
-        self.rerank_query: str | None = None
-        self.t1_query: str | None = None
-        self.rewritten_query: str | None = None
-        self.rewrite_language: str | None = None
-        self.post_rewrite_query_en: str | None = None
-        self.t2_query: str | None = None
-        # Retrieval guardrail counters: documents returned by seed-query
-        # versus final-query legs before they are fused.
-        self.retrieval_top_k_orig_query_en: int | None = None
-        self.retrieval_top_k_post_rewrite_query_en: int | None = None
-        # Compatibility aliases.
-        self.retrieval_top_k_seed_query: int | None = None
-        self.retrieval_top_k_final_query: int | None = None
-        self.retrieval_top_k_before_t2: int | None = None
-        self.retrieval_top_k_after_t2: int | None = None
+        self.reranking_query: str | None = None
+        # Summed per-search hits before fusion; not unique document counts.
+        self.guardrail_retrieval_hit_count: int | None = None
+        self.main_retrieval_hit_count: int | None = None
         # Raw user query after topic-prefix stripping, captured before
         # translation/rewrite normalization.
         self.user_query_original: str | None = None
         # Original-language retrieval leg diagnostics.
-        self.original_query_leg_enabled: bool = False
-        self.original_query_leg_query: str | None = None
-        self.original_query_leg_language: str | None = None
-        self.original_query_leg_reason: str | None = None
-        self.original_query_leg_vector_hits: int | None = None
-        self.original_query_leg_vector_added: int | None = None
-        self.original_query_leg_vector_overlap: int | None = None
-        self.original_query_leg_bm25_hits: int | None = None
-        self.original_query_leg_bm25_added: int | None = None
-        self.original_query_leg_bm25_overlap: int | None = None
-        self.original_query_leg_graph_hits: int | None = None
-        self.original_query_leg_graph_added: int | None = None
-        self.original_query_leg_graph_overlap: int | None = None
-        self.original_query_leg_regex_hits: int | None = None
-        self.original_query_leg_regex_added: int | None = None
-        self.original_query_leg_regex_overlap: int | None = None
+        self.original_language_retrieval_leg_enabled: bool = False
+        self.original_language_retrieval_leg_query: str | None = None
+        self.original_language_retrieval_leg_language: str | None = None
+        self.original_language_retrieval_leg_reason: str | None = None
+        self.original_language_retrieval_leg_vector_hits: int | None = None
+        self.original_language_retrieval_leg_vector_added: int | None = None
+        self.original_language_retrieval_leg_vector_overlap: int | None = None
+        self.original_language_retrieval_leg_bm25_hits: int | None = None
+        self.original_language_retrieval_leg_bm25_added: int | None = None
+        self.original_language_retrieval_leg_bm25_overlap: int | None = None
+        self.original_language_retrieval_leg_graph_hits: int | None = None
+        self.original_language_retrieval_leg_graph_added: int | None = None
+        self.original_language_retrieval_leg_graph_overlap: int | None = None
+        self.original_language_retrieval_leg_regex_hits: int | None = None
+        self.original_language_retrieval_leg_regex_added: int | None = None
+        self.original_language_retrieval_leg_regex_overlap: int | None = None
         # Rewrite failure and its specific cause, consumed by RetrievalGate.
         self.rewrite_was_underspecified: bool = False
         self.rewrite_underspecified_reason: str = ""
         self.rewrite_failure_kind: str = ""
-
-    def export_session_state_as_cell(self, max_items_per_line: int = 6) -> str:
-        """
-        Return all session attributes as a single CSV-safe cell.
-        No commas or delimiters are added. Optional line breaks
-        keep the cell readable without breaking CSV structure.
-        """
-
-        # Collect only the attributes you explicitly defined
-        keys = [
-            "file_name",
-            "summary_length",
-            "summary_temperature",
-            "chunk_overlap",
-            "file_path",
-            "view_doc",
-            "query",
-            "strategy",
-            "retriever_k",
-            "rerank",
-            "final_chunks_to_llm",
-            "chroma_threshold",
-            "per_file_limit",
-            "use_chat_context",
-            "turns",
-            "prune_batch",
-            "max_history_turns",
-            "vector_weight",
-            "bm25_weight",
-            "graph_weight",
-            "regex_weight",
-            "web_search",
-            "web_weight",
-            "fetch_page_content",
-            "web_fetch_k",
-            "chat_name",
-            "max_output_tokens",
-            "temperature",
-            "base_kwargs",
-            "collection_name",
-            "retrieve_mode",
-            "debug",
-            "extraOllamaOptions",
-            "ollamaTopLevelParams",
-        ]
-
-        # Build "key=value" pairs
-        items: list[str] = []
-        for key in keys:
-            value = getattr(self, key, None)
-            items.append(f"{key}={value}")
-
-        # Insert line breaks every N items
-        lines: list[str] = []
-        for i in range(0, len(items), max_items_per_line):
-            chunk = " | ".join(items[i : i + max_items_per_line])
-            lines.append(chunk)
-
-        # Final output: one single CSV cell
-        return "\n".join(lines)

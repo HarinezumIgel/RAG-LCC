@@ -176,32 +176,6 @@ class HFDownloader:
         sanitized = model_id.replace("/", "--")
         return str(cache_root / f"models--{sanitized}")
 
-    def get_local_path(self, key: str) -> Optional[str]:
-        """Return the local snapshot path recorded in download metadata, or None.
-
-        Reads the metadata file only — never triggers a download or consent
-        prompt.  Returns None if the metadata is absent or the recorded path
-        no longer exists on disk.
-        """
-        try:
-            model_type = key.rsplit(".", 1)[-1] if "." in key else key
-            selector = (
-                f"_ACTIVE{model_type}" if model_type.startswith("_") else model_type
-            )
-            impl: str = self.cfg.get_str(selector)
-            resolved_key = f"_MODELS.{impl}.{model_type}"
-            meta_path = self.base_dir / resolved_key / "download_meta.json"
-            meta = self._load_meta(meta_path)
-            local_path: str = meta.get("local_path", "")
-            self._require_metadata_path(local_path, meta_path, "local_path")
-            if local_path and Path(local_path).exists():
-                return local_path
-        except HFDownloaderError:
-            raise
-        except Exception:
-            pass
-        return None
-
     def get_model_dir(self, key: str) -> Optional[str]:
         """Return the HF model root directory for key, if it can be resolved.
 

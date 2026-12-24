@@ -211,12 +211,14 @@ class _RemoveShell:
 
 def _load_gen_func() -> Any:
     from AI.LLMOptions import build_sampling_options
+    from Orchestrator.FlowVisionalizer import FlowVisionalizer
 
     ns: dict[str, Any] = {
         "Any": Any,
         "cast": cast,
         "DebugHelper": _DebugHelper,
         "build_sampling_options": build_sampling_options,
+        "FlowVisionalizer": FlowVisionalizer,
     }
     exec(
         compile(_extract_method("_generate_alternate_queries"), _RAG_IMPL_SRC, "exec"),

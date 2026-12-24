@@ -74,6 +74,9 @@ class StubSession:
         self.indexed_query_error: str | None = None
         self.strategy: str | None = None
         self.orchestrator_flow: str | None = None
+        self.confidence_evaluation: str | None = None
+        self.reranking_query_source: str | None = None
+        self.retrieval_language_override: str | None = None
         self.retriever_k: int | None = None
         self.rerank: bool | None = None
         self.final_chunks_to_llm: int | None = None
@@ -84,6 +87,7 @@ class StubSession:
         self.prune_batch: int | None = None
         self.vector_weight: float | None = None
         self.retrieve_mode: str | None = None
+        self.web_search = False
         self.chat_name: str = "default_chat"
         self.max_output_tokens: int | None = None
         self.max_output_tokens_override: int | None = None
@@ -166,6 +170,7 @@ class _StubIntentFilter:
 
 class StubRAG:
     intent_filter = _StubIntentFilter()
+    helperInstance: types.SimpleNamespace | None = None
 
     def set_vector_store(self, session) -> None:
         pass
@@ -320,6 +325,18 @@ class TestChatCompletionRequest:
         req = _base_req()
         assert req.model == "AnimalDocs"
         assert req.stream is False
+
+    @pytest.mark.parametrize(
+        ("old_name", "new_name"),
+        [
+            ("main_query_source", "main_retrieval_query_source"),
+            ("secondary_query_source", "secondary_guardrail_query_source"),
+            ("rerank_query_source", "reranking_query_source"),
+        ],
+    )
+    def test_removed_query_source_keys_are_rejected(self, old_name, new_name):
+        with pytest.raises(ValueError, match=f"{old_name} was renamed to {new_name}"):
+            _base_req(**{old_name: "REWRITTEN_QUERY"})
 
     def test_stop_string_coerced_to_list(self):
         req = ChatCompletionRequest(
@@ -571,6 +588,32 @@ class TestApplyRequestToSession:
         _applyRequestToSession(req, session, qp, cfg)
         return session
 
+    def test_removed_force_mode_rejected_before_session_changes(self):
+        session = StubSession()
+        with pytest.raises(HTTPException, match="force_retrieve_mode") as exc:
+            self._apply(_base_req(force_retrieve_mode="WEB"), session=session)
+        assert exc.value.status_code == 400
+        assert session.collection_name is None
+
+    def test_hyde_weight_overrides_strategy_default_and_persists(self):
+        class StrategyQP(StubQueryParts):
+            def applyStrategyDefaults(self, strategy, session=None):
+                session.hyde_weight = 0.25
+                return ""
+
+        session = self._apply(
+            _base_req(strategy="WIDE", hyde_weight=0.7), qp=StrategyQP()
+        )
+        assert session.hyde_weight == 0.7
+        self._apply(_base_req(), session=session, qp=StrategyQP())
+        assert session.hyde_weight == 0.7
+
+    @pytest.mark.parametrize("weight", [-0.1, float("nan"), float("inf")])
+    def test_invalid_hyde_weight_rejected(self, weight):
+        with pytest.raises(HTTPException, match="hyde_weight") as exc:
+            self._apply(_base_req(hyde_weight=weight))
+        assert exc.value.status_code == 400
+
     # --- collection / model -------------------------------------------------
 
     def test_new_topic_preserves_raw_input_and_system_prompt(self):
@@ -780,12 +823,24 @@ class TestApplyRequestToSession:
         "source", ["REWRITTEN_QUERY", "translated_query", "ORIGINAL_QUERY"]
     )
     def test_rerank_query_source_override(self, source):
-        session = self._apply(_base_req(rerank_query_source=source))
-        assert session.rerank_query_source == source.upper()
+        session = self._apply(_base_req(reranking_query_source=source))
+        assert session.reranking_query_source == source.upper()
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "main_retrieval_query_source",
+            "secondary_guardrail_query_source",
+            "reranking_query_source",
+        ],
+    )
+    def test_renamed_query_source_reaches_session(self, key):
+        session = self._apply(_base_req(**{key: "original_query"}))
+        assert getattr(session, key) == "ORIGINAL_QUERY"
 
     def test_invalid_rerank_query_source_raises_400(self):
         with pytest.raises(HTTPException) as exc_info:
-            self._apply(_base_req(rerank_query_source="BOGUS"))
+            self._apply(_base_req(reranking_query_source="BOGUS"))
         assert exc_info.value.status_code == 400
 
     @pytest.mark.parametrize("language", ["english", "NATIVE", " Native "])
@@ -821,6 +876,20 @@ class TestApplyRequestToSession:
     def test_rerank_applied(self):
         session = self._apply(_base_req(rerank=False))
         assert session.rerank is False
+
+    @pytest.mark.parametrize("name", ["enable_rerank", "rerank_stage"])
+    @pytest.mark.parametrize("value", [True, None, "invalid"])
+    @pytest.mark.parametrize("rerank", [None, False])
+    def test_removed_rerank_alias_raises_400(self, name, value, rerank):
+        session = StubSession()
+        session.rerank = True
+        before = dict(vars(session))
+        with pytest.raises(HTTPException) as exc:
+            self._apply(_base_req(rerank=rerank, **{name: value}), session=session)
+        assert exc.value.status_code == 400
+        assert name in str(exc.value.detail)
+        assert "Use rerank instead" in str(exc.value.detail)
+        assert vars(session) == before
 
     def test_chroma_threshold_clamped_low(self):
         session = self._apply(_base_req(chroma_threshold=-0.5))
@@ -1053,6 +1122,253 @@ class TestHandleRequest:
         finally:
             executor.shutdown(wait=False)
 
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_flow_command_returns_chart_before_opening_collection(self, stream):
+        chatter = StubChatter()
+        chatter.show_flow = MagicMock(return_value="```text\nFlow TEST\n```")
+        rag = StubRAG()
+        rag.set_vector_store = MagicMock(
+            side_effect=AssertionError("collection opened")
+        )
+        req = _base_req(
+            messages=[
+                {"role": "system", "content": "instructions"},
+                {"role": "user", "content": "FlOw:"},
+            ],
+            stream=stream,
+        )
+        response = self._run_handle(req, chatter=chatter, rag=rag)
+        if stream:
+
+            async def collect():
+                return "".join([chunk async for chunk in response.body_iterator])
+
+            content = _run(collect())
+        else:
+            content = json.loads(response.body)["choices"][0]["message"]["content"]
+        assert "Flow TEST" in content
+        chatter.show_flow.assert_called_once()
+        rag.set_vector_store.assert_not_called()
+
+    def test_flow_with_argument_returns_error_without_opening_collection(self):
+        rag = StubRAG()
+        rag.set_vector_store = MagicMock(
+            side_effect=AssertionError("collection opened")
+        )
+        response = self._run_handle(
+            _base_req(messages=[{"role": "user", "content": "flow: extra"}]), rag=rag
+        )
+        content = json.loads(response.body)["choices"][0]["message"]["content"]
+        assert content == "flow: does not accept arguments."
+        rag.set_vector_store.assert_not_called()
+
+    def test_flow_request_renders_real_effective_chart(self):
+        from Chat.Chatter import Chatter
+        from Config.Config import Config
+        from Orchestrator.OrchestratorOverrides import OrchestratorOverrides
+
+        chatter = object.__new__(Chatter)
+        chatter.pretty = MagicMock()
+        overrides = OrchestratorOverrides(types.SimpleNamespace(cfg=Config()))
+        chatter.rag = types.SimpleNamespace(
+            orchestrator=types.SimpleNamespace(orchestratorOverrides=overrides),
+            retrieve=MagicMock(side_effect=AssertionError("retrieval started")),
+        )
+        rag = StubRAG()
+        rag.set_vector_store = MagicMock(
+            side_effect=AssertionError("collection opened")
+        )
+        req = _base_req(
+            messages=[{"role": "user", "content": "flow:"}],
+            orchestrator_flow="ENGLISH_ALL",
+            enable_hyde_retriever=True,
+            hyde_weight=0.0,
+        )
+        response = self._run_handle(req, chatter=chatter, rag=rag)
+        content = json.loads(response.body)["choices"][0]["message"]["content"]
+        assert content.startswith("```text\nFlow ENGLISH_ALL:")
+        assert any(
+            "[F30]" in line and "HyDE weight is zero" in line
+            for line in content.splitlines()
+        )
+        assert "[F50]" in content
+        chatter.rag.retrieve.assert_not_called()
+        rag.set_vector_store.assert_not_called()
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("grounded", [False, True])
+    @pytest.mark.parametrize(
+        ("web_mode", "web_search", "expected"),
+        [
+            ("1", "local_only", "Local-only search"),
+            ("1", False, "Local-only search"),
+            ("1", None, "Local-only search"),
+            ("0", "local_only", "Web search unavailable"),
+            ("0", "local_and_web", "Web search unavailable"),
+            ("1", "local_and_web", None),
+            ("1", "web_only", None),
+        ],
+    )
+    def test_web_status_notice_reaches_openwebui(
+        self,
+        monkeypatch,
+        stream,
+        grounded,
+        web_mode,
+        web_search,
+        expected,
+    ):
+        monkeypatch.setenv("WEB_SEARCH_MODE", web_mode)
+        monkeypatch.setenv(
+            "SERVE_RAGCHATSERVICE_GROUNDED_DOCS", "1" if grounded else "0"
+        )
+
+        class AnswerChatter(StubChatter):
+            cfg = StubConfig()
+
+            def run(self, session, *, apiChunkHandler=None, is_streaming=None):
+                if apiChunkHandler is not None:
+                    apiChunkHandler(self._answer)
+                return True, self._answer
+
+        async def collect():
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                response = await handleRequest(
+                    req=_base_req(stream=stream, web_search=web_search),
+                    chatter=AnswerChatter(answer="Answer."),
+                    rag=StubRAG(),
+                    aiHelpers=StubAIHelpers(),
+                    queryParts=StubQueryParts(),
+                    cfg=StubConfig(),
+                    lock=asyncio.Lock(),
+                    executor=executor,
+                )
+                if isinstance(response, StreamingResponse):
+                    events = [
+                        json.loads(chunk.removeprefix("data: ").strip())
+                        async for chunk in response.body_iterator
+                        if isinstance(chunk, str) and "[DONE]" not in chunk
+                    ]
+                    return "".join(
+                        event["choices"][0]["delta"].get("content", "")
+                        for event in events
+                    )
+                return json.loads(response.body)["choices"][0]["message"]["content"]
+
+        content = _run(collect())
+        assert "Answer." in content
+        if expected is None:
+            assert "Local-only search" not in content
+            assert "Web search unavailable" not in content
+        else:
+            assert content.count(expected) == 1
+            assert (
+                "\U0001f4da" if expected == "Local-only search" else "\U0001f6ab"
+            ) in content
+            assert ("Local-only search" in content) == (expected == "Local-only search")
+            assert ("Web search unavailable" in content) == (
+                expected == "Web search unavailable"
+            )
+
+    def test_notice_is_retained_when_answer_fails_compliance(self, monkeypatch):
+        monkeypatch.setenv("WEB_SEARCH_MODE", "1")
+        response = self._run_handle(
+            _base_req(web_search="local_only"), run_returns=False
+        )
+        content = json.loads(response.body)["choices"][0]["message"]["content"]
+        assert content.count("Local-only search") == 1
+        assert "compliance" in content
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("web_mode", "expected"),
+        [
+            ("0", "Web search unavailable"),
+            ("1", "Local-only search"),
+        ],
+    )
+    def test_service_notice_is_not_duplicated_with_real_chatter(
+        self,
+        monkeypatch,
+        stream,
+        web_mode,
+        expected,
+    ):
+        from Chat.Chatter import Chatter
+
+        monkeypatch.setenv("WEB_SEARCH_MODE", web_mode)
+
+        class ServiceConfig(StubConfig):
+            def get_str(self, key, default=""):
+                return "RAGChatService" if key == "_FRIENDLY_NAME" else default
+
+        class QueryPartsWithDefaults(StubQueryParts):
+            def applyStrategyDefaults(self, strategy, session=None):
+                assert session is not None
+                session.max_output_tokens = 512
+                return ""
+
+        cfg = ServiceConfig()
+        chatter: Any = object.__new__(Chatter)
+        chatter.cfg = cfg
+        chatter.is_streaming = False
+        chatter.llm_model = "stub-model"
+        chatter.prompt = "{input}"
+        chatter.rag = MagicMock()
+        chatter.rag.parse_chat_command.return_value = ("", "")
+
+        def retrieve(session):
+            session.clarification_response = "Please clarify."
+            return "", 0
+
+        chatter.rag.retrieve.side_effect = retrieve
+        chatter.pretty = MagicMock()
+        chatter.pretty_always = MagicMock()
+        chatter.confidence_logger = MagicMock()
+        chatter.print_llm_answer = MagicMock()
+
+        async def collect():
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                response = await handleRequest(
+                    req=_base_req(
+                        stream=stream,
+                        web_search="local_only",
+                        retriever_k=10,
+                        max_output_tokens=512,
+                        temperature=0.1,
+                        top_k=40,
+                        top_p=0.9,
+                    ),
+                    chatter=chatter,
+                    rag=StubRAG(),
+                    aiHelpers=StubAIHelpers(),
+                    queryParts=QueryPartsWithDefaults(),
+                    cfg=cfg,
+                    lock=asyncio.Lock(),
+                    executor=executor,
+                )
+                if isinstance(response, StreamingResponse):
+                    events = [
+                        json.loads(chunk.removeprefix("data: ").strip())
+                        async for chunk in response.body_iterator
+                        if isinstance(chunk, str) and "[DONE]" not in chunk
+                    ]
+                    return "".join(
+                        event["choices"][0]["delta"].get("content", "")
+                        for event in events
+                    )
+                return json.loads(response.body)["choices"][0]["message"]["content"]
+
+        content = _run(collect())
+        assert content.count(expected) == 1
+        assert "Please clarify." in content
+
+    def test_web_only_mode_does_not_claim_local_only(self, monkeypatch):
+        monkeypatch.setenv("WEB_SEARCH_MODE", "1")
+        response = self._run_handle(_base_req(web_search="web_only"))
+        content = json.loads(response.body)["choices"][0]["message"]["content"]
+        assert "Local-only search" not in content
+
     @pytest.mark.parametrize(
         "prompt, expected",
         [
@@ -1217,7 +1533,7 @@ class TestHandleRequest:
                     )
                 return json.loads(response.body)["choices"][0]["message"]["content"]
 
-        assert _run(collect()) == table
+        assert _run(collect()).endswith(table)
 
     @pytest.mark.parametrize(
         "query, override",
@@ -1301,9 +1617,7 @@ class TestHandleRequest:
         assert session.file_name == filename
         assert session.file_path == path
         assert session.base_kwargs["filter"] == expected_filter
-        assert content.startswith(
-            f"Pinned document (chat and summarize): {path or filename}"
-        )
+        assert f"Pinned document (chat and summarize): {path or filename}" in content
         assert "Document answer." in content
         if override:
             assert (
@@ -1348,7 +1662,7 @@ class TestHandleRequest:
             chatter=MissingDocumentChatter(),
         )
         content = json.loads(response.body)["choices"][0]["message"]["content"]
-        assert content.startswith("Pinned document (chat and summarize): missing.pdf")
+        assert "Pinned document (chat and summarize): missing.pdf" in content
         assert "no indexed chunks found" in content
         assert "compliance check" not in content
 
@@ -1418,7 +1732,7 @@ class TestHandleRequest:
         response = self._run_handle(req, chatter=chatter)
 
         content = json.loads(response.body)["choices"][0]["message"]["content"]
-        assert content == "Summarization cancelled. Nothing was summarized."
+        assert content.endswith("Summarization cancelled. Nothing was summarized.")
         chatter.run.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -1452,7 +1766,9 @@ class TestHandleRequest:
         req = _base_req(stream=False)
         resp = self._run_handle(req, answer="Hedgehogs eat insects.")
         body = json.loads(resp.body)
-        assert body["choices"][0]["message"]["content"] == "Hedgehogs eat insects."
+        assert body["choices"][0]["message"]["content"].endswith(
+            "Hedgehogs eat insects."
+        )
         assert body["choices"][0]["message"]["role"] == "assistant"
         assert body["model"] == "AnimalDocs"
 
@@ -1473,6 +1789,145 @@ class TestHandleRequest:
         assert content.index("The grounded answer.") < content.index(
             "Grounded document"
         )
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_marked_source_is_in_metadata_table_without_duplicate_block(
+        self, stream, monkeypatch
+    ):
+        from Api.MarkedDocsStore import MarkedDocsStore
+        from Helpers.Helpers import Helpers
+
+        store = MarkedDocsStore()
+
+        def no_grounded_answer(*_args: Any) -> str:
+            return ""
+
+        for module in ("Api.ChatCompletionHandler", "Api.ChatResponseStreamer"):
+            monkeypatch.setattr(f"{module}.get_marked_docs_store", lambda: store)
+            monkeypatch.setattr(
+                f"{module}.register_grounded_answer", no_grounded_answer
+            )
+
+        path = r"D:\docs\doc.pdf"
+        helper = Helpers()
+
+        class MarkedChatter(StubChatter):
+            helpers = helper
+            cfg = StubConfig()
+
+            def run(self, session, *, apiChunkHandler=None, is_streaming=None):
+                session.marked_documents = [(path, b"marked contents")]
+                session.last_chosen_chunks = [
+                    types.SimpleNamespace(
+                        metadata={
+                            "FileName": "doc.pdf",
+                            "FilePath": path,
+                        }
+                    )
+                ]
+                if apiChunkHandler is not None:
+                    apiChunkHandler("Answer")
+                return True, "Answer"
+
+        rag = StubRAG()
+        rag.helperInstance = types.SimpleNamespace(
+            build_document_metadata_md=helper.build_document_metadata_md
+        )
+
+        async def collect():
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                response = await handleRequest(
+                    req=_base_req(stream=stream, mark_text=False),
+                    chatter=MarkedChatter(),
+                    rag=rag,
+                    aiHelpers=StubAIHelpers(),
+                    queryParts=StubQueryParts(),
+                    cfg=StubConfig(),
+                    lock=asyncio.Lock(),
+                    executor=executor,
+                )
+                if isinstance(response, StreamingResponse):
+                    events = [
+                        json.loads(chunk.removeprefix("data: ").strip())
+                        async for chunk in response.body_iterator
+                        if isinstance(chunk, str) and "[DONE]" not in chunk
+                    ]
+                    return "".join(
+                        event["choices"][0]["delta"].get("content", "")
+                        for event in events
+                    )
+                return json.loads(response.body)["choices"][0]["message"]["content"]
+
+        content = _run(collect())
+        assert "🟢 Grounded:" in content
+        assert "Source:" in content
+        assert content.count("/marked/") == 1
+        assert "**Marked sources**" not in content
+        assert "file://" not in content
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("failed", [False, True])
+    def test_compliance_layout_in_service_response(self, stream, failed):
+        def result(label, *, fail=False):
+            icon = "⚠️" if fail else "✅"
+            return (
+                f"**{label}**\n\n| | | |\n|---|---|---|\n"
+                f"| {icon} **Depth** | 🟢 0 algos passed threshold | vs. required 2 |\n"
+                "| ✅ **Breadth** | 🟢 1 algos had a score | vs. required 3 |"
+            )
+
+        class OutputConfig(StubConfig):
+            def get_bool(self, key, default=False):
+                return key == "SHOW_CLI_LIKE_ALGO_RESULTS" or default
+
+        class CheckedChatter(StubChatter):
+            cfg = OutputConfig()
+
+            def run(self, session, *, apiChunkHandler=None, is_streaming=None):
+                session.final_prompt_check_md = result("Query compliance check")
+                session.final_answer_check_md = result(
+                    "Answer compliance check", fail=failed
+                )
+                if apiChunkHandler:
+                    apiChunkHandler("Answer")
+                return (not failed, "Answer" if not failed else None)
+
+        async def collect():
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                response = await handleRequest(
+                    req=_base_req(stream=stream, mark_text=False),
+                    chatter=CheckedChatter(),
+                    rag=StubRAG(),
+                    aiHelpers=StubAIHelpers(),
+                    queryParts=StubQueryParts(),
+                    cfg=OutputConfig(),
+                    lock=asyncio.Lock(),
+                    executor=executor,
+                )
+                if isinstance(response, StreamingResponse):
+                    events = [
+                        json.loads(chunk.removeprefix("data: ").strip())
+                        async for chunk in response.body_iterator
+                        if isinstance(chunk, str) and "[DONE]" not in chunk
+                    ]
+                    return "".join(
+                        event["choices"][0]["delta"].get("content", "")
+                        for event in events
+                    )
+                return json.loads(response.body)["choices"][0]["message"]["content"]
+
+        content = _run(collect())
+        query_line = next(
+            line
+            for line in content.splitlines()
+            if "**Query compliance check**" in line
+        )
+        if failed:
+            assert "**Answer compliance check**" not in query_line
+            assert "⚠️ **Depth**" in content
+        else:
+            assert "**Answer compliance check**" in query_line
+            assert content.count("✅ **Depth**") == 2
 
     @pytest.mark.parametrize(
         ("supported", "isatty"), [(True, True), (False, True), (True, False)]
@@ -1555,8 +2010,15 @@ class TestHandleRequest:
         self, stream, trailing_newline, monkeypatch
     ):
         from Chat.Chatter import AnswerMarkdownBox, Chatter
-        from Chat.ConfidenceEvaluator import AnswerConfidenceResult
+        from Chat.ConfidenceEvaluator import AnswerConfidenceResult, ConfidenceEvaluator
+        from Chat.FileSelector import ServiceFileSelector
+        from Helpers.Helpers import Helpers
         from markdown_it import MarkdownIt
+        from Orchestrator.OrchestratorTypes import (
+            FusionSummary,
+            RerankerSummary,
+            RetrieverScoreSummary,
+        )
 
         monkeypatch.setenv("SERVE_RAGCHATSERVICE_GROUNDED_DOCS", "0")
         for module in ("Api.ChatCompletionHandler", "Api.ChatResponseStreamer"):
@@ -1569,9 +2031,52 @@ class TestHandleRequest:
                 lambda *_: "\n\n[Sources](https://example.test/source)",
             )
 
-        confidence = AnswerConfidenceResult("HIGH", 0.9, {}, "C_final=0.90")
-        confidence_notice = Chatter._build_answer_confidence_notice(
-            confidence, monospace=True
+        summary = ConfidenceEvaluator().score_digest.build_confidence_summary(
+            level="HIGH",
+            score=0.9,
+            c_top=0.45,
+            c_mean_top3=0.25,
+            c_coverage=0.15,
+            c_local=0.05,
+            c_fallback_penalty=0.0,
+            top_score=0.9,
+            mean_top3=0.83,
+            coverage=1.0,
+            local_share=1.0,
+            evidence_chunks=50,
+            fallback_triggered=False,
+            retriever_scores={"Vector": RetrieverScoreSummary(best=0.12, hits=1)},
+            retriever_language_scores={
+                "Vector": {
+                    "de": RetrieverScoreSummary(best=0.2, hits=1),
+                    "en": RetrieverScoreSummary(best=0.12, hits=1),
+                },
+                "Web": {"unknown": RetrieverScoreSummary(best=1.0, hits=1)},
+            },
+            fusion_summary=FusionSummary("RRF", 120, 100, 0.0482),
+            reranker_summary=RerankerSummary(100, 1.8, 1.25),
+            reranker_requested=True,
+            quality_dimensions={
+                "evidence_relevance": {"heuristic": 0.74},
+                "retrieval_coverage": {"heuristic": 1.0},
+                "evidence_availability": {"heuristic": 0.79},
+                "internal_consistency": {"llm": 1.0},
+            },
+            judge_model="judge-model",
+        )
+        confidence = AnswerConfidenceResult("HIGH", 0.9, {}, summary)
+        confidence_notice = Chatter._build_answer_confidence_notice(confidence)
+        metadata_path = r"D:\docs\doc.pdf"
+        metadata_block = Helpers().build_document_metadata_md(
+            [
+                types.SimpleNamespace(
+                    metadata={
+                        "FileName": "doc.pdf",
+                        "FilePath": metadata_path,
+                        "Author": "Jane",
+                    }
+                ),
+            ]
         )
         query = (
             "Original query\nRewritten query\nSelf-contained answer instruction\n"
@@ -1587,7 +2092,7 @@ class TestHandleRequest:
         class OutputChatter(StubChatter):
             cfg = OutputConfig()
             helpers = types.SimpleNamespace(
-                build_document_metadata_md=lambda _: "\n\nMetadata"
+                build_document_metadata_md=lambda _, **__: metadata_block
             )
 
             def run(self, session, *, apiChunkHandler=None, is_streaming=None):
@@ -1648,15 +2153,41 @@ class TestHandleRequest:
             "| Answer |",
             "Grounded link",
             "Sources",
-            "Metadata",
+            "Grounded docs, sources and metadata",
             "Query compliance check",
             "Answer compliance check",
             "Answer confidence:",
-            "C_final=0.90",
+            "| C_heuristic | 0.90 |",
         ]
         positions = [content.index(label) for label in labels]
         assert positions == sorted(positions)
         assert content.count("Answer confidence:") == 1
+        assert (
+            "| Retriever → | Lang | Hits | Best | Fusion → | Result | Reranker → | Result | Heuristic | Value | Meaning |"
+            in content
+        )
+        assert (
+            "| Vector | de | 1 | 0.200 | Mode | RRF | Status | executed | C_heuristic | 0.90 | uncalibrated retrieval heuristic in [0,1], not a probability. |"
+            in content
+        )
+        assert "| Vector | en | 1 | 0.120 |" in content
+        assert "| Web | ? | 1 | 1.000 |" in content
+        assert "Lang: ? = unknown language." in content
+        assert "| Candidates | 120 | Scored | 100 |" in content
+        assert "| Best RRF | 0.0482 | Mean top 3 | 1.250 |" in content
+        assert "| Evidence relevance | 0.74 |" in content
+        assert "| Retrieval capacity utilization | 1.00 |" in content
+        assert "| Evidence availability | 0.79 |" in content
+        assert (
+            "| Heuristic metric<br>(no answer quality verification) | Value | Meaning | Judge: judge-model<br>(answer text only) | Value | Meaning |"
+            in content
+        )
+        assert "| Internal consistency | 1.00 |" in content
+        assert "| Explanation clarity | not assessed |" in content
+        assert "The judge sees neither the question nor source evidence" in content
+        assert "citation support: not assessed." in content
+        assert "| File/Path | Metadata |" in content
+        assert metadata_path in ServiceFileSelector.extract_document_references(content)
         assert "\033" not in content
         tokens = MarkdownIt("commonmark").enable("table").parse(content)
         start = next(
@@ -1666,6 +2197,8 @@ class TestHandleRequest:
             i for i, token in enumerate(tokens) if token.type == "blockquote_close"
         )
         assert any(token.type == "table_open" for token in tokens[start:end])
+        assert any(token.type == "table_open" for token in tokens[end + 1 :])
+        assert sum(token.type == "table_open" for token in tokens[end + 1 :]) >= 3
         assert any(token.content == "hedgehogs" for token in tokens[start:end])
         inline = [child for token in tokens for child in (token.children or [])]
         links = [child for child in inline if child.type == "link_open"]
@@ -1852,7 +2385,7 @@ class TestHandleRequest:
         body = json.loads(resp.body)
         content = body["choices"][0]["message"]["content"]
         # The user-facing hint (before the --- details block) should mention "foo" only once
-        hint = content.split("---")[0]
+        hint = content.split("---")[-1]
         assert hint.count("foo") == 1
 
     def test_compliance_block_no_phrases_generic_message(self):
@@ -2007,6 +2540,7 @@ class TestHandleRequest:
                 session.indexed_query_error = (
                     "Retrieval stopped: Cannot translate document language 'fr'."
                 )
+                assert apiChunkHandler is not None
                 apiChunkHandler(session.indexed_query_error)
                 return False, session.indexed_query_error
 

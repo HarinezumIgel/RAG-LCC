@@ -8,9 +8,10 @@ import sys
 # Third-party imports
 import time
 from collections import OrderedDict
+from html import escape
 from pathlib import Path
-from typing import Any, ClassVar, Optional, OrderedDict, Tuple, cast
-from urllib.parse import ParseResult, urlparse
+from typing import Any, ClassVar, Mapping, Optional, OrderedDict, Tuple, cast
+from urllib.parse import ParseResult, quote, urlparse
 
 import pytesseract  # type: ignore[reportMissingTypeStubs]
 import torch  # type: ignore[reportMissingImports]
@@ -35,8 +36,6 @@ from docx import Document  # type: ignore[reportUnusedImport]  # for Word files
 from nltk.corpus import \
     stopwords  # type: ignore[reportMissingTypeStubs, reportUnusedImport]
 from openpyxl import load_workbook  # type: ignore[reportUnusedImport]
-from pdf2image import \
-    convert_from_path  # type: ignore[reportMissingImports]; type: ignore[reportUnknownVariableType, reportUnusedImport]
 from pptx import Presentation  # type: ignore[reportUnusedImport]
 
 from Commons.DriveRootGuard import (HomeShorthandPathError, is_drive_root,
@@ -48,11 +47,15 @@ from Config.Config import Config
 from Configuration import Config_Global
 from Globals.CounterInstance import FailedCount, ProcessedCount
 from Globals.Globals import Globals
-from Gui.Colors import BRIGHT_RED, ORANGE, RED, RESET, VIOLET
+from Gui.Colors import (BRIGHT_BLUE, BRIGHT_CYAN, BRIGHT_GREEN, BRIGHT_MAGENTA,
+                        BRIGHT_RED, BRIGHT_YELLOW, ORANGE, RED, RESET,
+                        UNDERLINE, VIOLET)
 from Gui.PrettyWriter import PrettyWriter
-from Helpers.FileUtils import resolve_cache_root_absolute
+from Helpers.FileUtils import FileUtils, resolve_cache_root_absolute
 from Helpers.ModelSelection import (apply_provider_slot, provider_overrides,
                                     resolve_model_entry)
+from Helpers.SourcePathLinkifier import SourcePathLinkifier
+from Helpers.TLS import resolve_tls_verification, tls_diagnostics
 
 
 def truncate_for_print(content: str, width: int) -> str:
@@ -64,36 +67,109 @@ def truncate_for_print(content: str, width: int) -> str:
     return content[:left] + "..." + content[-(chars - left) :]
 
 
-def align_retriever_sources_for_print(sources: str, width: int = 24) -> str:
-    """Render retriever sources in fixed slots for stable debug-table alignment.
+def _metadata_table_cell(value: Any) -> str:
+    text = re.sub(r"[\r\n]+", " ", str(value))
+    return re.sub(r"([\\`*_~\[\]|])", r"\\\1", escape(text, quote=False))
 
-    Local retrievers are displayed in this fixed order with blank padding when
-    missing: Vector, BM25, Graph, Regex. Non-local labels (for example "Web")
-    fall back to a width-limited plain string.
-    """
+
+RETRIEVER_SOURCES_COLUMN_WIDTH = 14
+RETRIEVAL_TEXT_PREVIEW_LENGTH = 60
+
+
+def chunk_id_for_print(doc: Any) -> str:
+    """Return a stored chunk ID, without presenting a derived key as an ID."""
+    metadata: dict[str, Any] = getattr(doc, "metadata", {}) or {}
+    return str(metadata.get("chunk_id") or getattr(doc, "id", None) or "<unavailable>")
+
+
+def retrieval_text_preview(
+    text: Any, width: int = RETRIEVAL_TEXT_PREVIEW_LENGTH
+) -> str:
+    """Return a single-line, bounded preview for retrieval tables."""
+    return " ".join(str(text or "").split())[:width]
+
+
+_RETRIEVER_SLOTS = (
+    ("Vector", "V", BRIGHT_BLUE),
+    ("HyDE", "H", BRIGHT_CYAN),
+    ("BM25", "B", BRIGHT_GREEN),
+    ("Graph", "G", BRIGHT_MAGENTA),
+    ("Regex", "R", BRIGHT_YELLOW),
+    ("Web", "W", BRIGHT_RED),
+)
+_RETRIEVER_COLORS = {initial: color for _, initial, color in _RETRIEVER_SLOTS}
+_MARKER_SEPARATOR = r"(?: |\n[ \t]*(?:↳|->)[ \t]*)"
+_RETRIEVER_MARKER = re.compile(
+    r"\[([V-])"
+    + "".join(_MARKER_SEPARATOR + f"([{initial}-])" for initial in "HBGRW")
+    + r"\]"
+)
+
+
+def colorize_retriever_sources(text: str) -> str:
+    """Color the first compact retriever marker in already-wrapped output."""
+
+    def color_marker(match: re.Match[str]) -> str:
+        parts: list[str] = []
+        cursor = match.start()
+        for index in range(1, 7):
+            char = match.group(index)
+            parts.append(text[cursor : match.start(index)])
+            parts.append(
+                f"{_RETRIEVER_COLORS[char]}{char}{RESET}" if char != "-" else char
+            )
+            cursor = match.end(index)
+        parts.append(text[cursor : match.end()])
+        return "".join(parts)
+
+    return _RETRIEVER_MARKER.sub(color_marker, text, count=1)
+
+
+def colorize_retriever_legend(text: str) -> str:
+    """Highlight the initial of each retriever name in the legend."""
+    return re.sub(
+        r"\[([VBGRHW])\]",
+        lambda match: (
+            f"{_RETRIEVER_COLORS[match.group(1)]}{UNDERLINE}" f"{match.group(1)}{RESET}"
+        ),
+        text,
+    )
+
+
+def write_retriever_legend(pretty: PrettyWriter, channel: str, severity: str) -> None:
+    names = "  ".join(f"[{initial}]{name[1:]}" for name, initial, _ in _RETRIEVER_SLOTS)
+    pretty.write(
+        severity,
+        channel,
+        f"Retrievers: {names}  (- = absent; + = other)",
+        display_formatter=colorize_retriever_legend,
+    )
+
+
+def align_retriever_sources_for_print(
+    sources: str, width: int = RETRIEVER_SOURCES_COLUMN_WIDTH
+) -> str:
+    """Render retriever initials in fixed slots, retaining unknown-only labels."""
     raw = str(sources or "")
     labels = [part.strip() for part in raw.split(",") if part.strip()]
     if not labels:
         return " " * width
 
-    ordered_slots: tuple[tuple[str, int], ...] = (
-        ("Vector", 6),
-        ("BM25", 4),
-        ("Graph", 5),
-        ("Regex", 5),
-    )
     label_set = {label.lower() for label in labels}
-    local_names = {name.lower() for name, _ in ordered_slots}
+    known_names = {name.lower() for name, _, _ in _RETRIEVER_SLOTS}
 
-    if any(name in label_set for name in local_names):
-        parts = [
-            (name if name.lower() in label_set else "").ljust(slot_width)
-            for name, slot_width in ordered_slots
-        ]
-        aligned = " ".join(parts)
-        if len(aligned) > width:
-            return truncate_for_print(aligned, width)
-        return aligned.ljust(width)
+    if label_set & known_names:
+        marker = (
+            "["
+            + " ".join(
+                initial if name.lower() in label_set else "-"
+                for name, initial, _ in _RETRIEVER_SLOTS
+            )
+            + "]"
+        )
+        if label_set - known_names:
+            marker += "+"
+        return truncate_for_print(marker, width).ljust(width)
 
     return truncate_for_print(",".join(labels), width).ljust(width)
 
@@ -137,6 +213,26 @@ def _current_uid() -> str:
 
 
 class Helpers:
+    @staticmethod
+    def web_search_notice(session: Any) -> str:
+        if str(os.environ.get("WEB_SEARCH_MODE", "0")).strip().lower() != "1":
+            return (
+                "\U0001f6ab **Web search unavailable** \u2014 "
+                "disabled by the administrator "
+                '(`WEB_SEARCH_MODE != "1"` in `Config_Internet_Env.py`).'
+                "\n\n---\n\n"
+            )
+        if getattr(session, "web_search", False):
+            return ""
+        mode = str(getattr(session, "retrieve_mode", "") or "").strip().upper()
+        if mode != "WEB":
+            return (
+                "\U0001f4da **Local-only search** \u2014 "
+                "web search is off; only local sources are searched."
+                "\n\n---\n\n"
+            )
+        return ""
+
     def prepare_argos_runtime_dirs(self) -> None:
         """Configure Argos to keep runtime data under the project root.
 
@@ -268,6 +364,7 @@ class Helpers:
             nltk_path.append(self.custom_ntlk_data_dir)  # type: ignore[reportUnknownMemberType]
 
         self.label_alias: dict[str, Any] = self.cfg.get_dict("_LABEL_ALIAS")
+        self._path_guard: FileUtils | None = None
 
     def check_cpu_and_bits(self) -> None:
         """
@@ -366,13 +463,19 @@ class Helpers:
                 formatted_doc += f"  {key}: {value}\n"
         return formatted_doc
 
-    def build_document_metadata_md(self, chosen: list[Any]) -> str:
-        """Build a Markdown "Document metadata" section for local source files.
+    def build_document_metadata_md(
+        self,
+        chosen: list[Any],
+        *,
+        session: Any | None = None,
+        allow_local_file_uri: bool = True,
+        marked_docs_url_map: Mapping[str, str] | None = None,
+    ) -> str:
+        """Build a combined source-link and metadata table.
 
-        Lists, per distinct local file (in first-seen order), the harvested
-        metadata fields (author, dates, …) and the page labels referenced.
-        Returns ``""`` when disabled, when there are no local sources, or when
-        no harvested fields are present.
+        Shows local and web sources in first-seen order, with harvested metadata
+        fields and referenced page labels. Grounded links precede source links.
+        Returns ``""`` when disabled or when there are no chosen sources.
         """
         if not self.cfg.get_bool(
             "_METADATA_EXTRACTION.ENABLED", False, silent=True
@@ -393,20 +496,33 @@ class Helpers:
         doc_fields: list[str] = [str(k) for k in doc_info_map.keys()] + [
             str(k) for k in generic_map.keys()
         ]
-        order: list[str] = []
-        meta_by_file: dict[str, dict[str, Any]] = {}
-        pages_by_file: dict[str, list[str]] = {}
+        order: list[tuple[str, str]] = []
+        meta_by_source: dict[tuple[str, str], dict[str, Any]] = {}
+        pages_by_source: dict[tuple[str, str], list[str]] = {}
         for doc in chosen:
             meta: dict[str, Any] = getattr(doc, "metadata", {}) or {}
-            if str(meta.get("Source", "")).lower() == "web":
-                continue
+            is_web = str(meta.get("Source", "")).casefold() == "web"
+            file_path = str(meta.get("FilePath", "")).strip()
             file_name: str = str(meta.get("FileName", "")).strip()
-            if not file_name:
+            if is_web:
+                if not file_path:
+                    continue
+                source_key = ("web", file_path)
+            elif file_name:
+                source_key = (
+                    "local",
+                    (
+                        os.path.normcase(os.path.normpath(file_path))
+                        if file_path
+                        else file_name
+                    ),
+                )
+            else:
                 continue
-            if file_name not in meta_by_file:
-                meta_by_file[file_name] = meta
-                pages_by_file[file_name] = []
-                order.append(file_name)
+            if source_key not in meta_by_source:
+                meta_by_source[source_key] = meta
+                pages_by_source[source_key] = []
+                order.append(source_key)
             page: Any = (
                 meta.get("PageLabel")
                 if meta.get("PageLabel") not in (None, "")
@@ -414,97 +530,134 @@ class Helpers:
             )
             if page is not None:
                 page_str = str(page).strip()
-                if page_str not in pages_by_file[file_name]:
-                    pages_by_file[file_name].append(page_str)
+                if page_str not in pages_by_source[source_key]:
+                    pages_by_source[source_key].append(page_str)
 
-        emitted: list[str] = []
-        for file_name in order:
-            meta = meta_by_file[file_name]
-            emitted.append(f"- **{file_name}**")
+        marked_url_map: Mapping[str, str] = (
+            marked_docs_url_map
+            if marked_docs_url_map is not None
+            else getattr(session, "marked_docs_url_map", {}) or {}
+        )
+        marked_paths = {
+            os.path.normcase(os.path.normpath(str(path)))
+            for path, _ in (getattr(session, "marked_documents", []) or [])
+        }
+        marked_urls_by_path = {
+            os.path.normcase(os.path.normpath(str(path))): str(url)
+            for path, url in marked_url_map.items()
+        }
+        source_name_counts: dict[str, int] = {}
+        for key in order:
+            if key[0] == "local":
+                name = os.path.normcase(
+                    str(meta_by_source[key].get("FileName", "")).strip()
+                )
+                source_name_counts[name] = source_name_counts.get(name, 0) + 1
+        marked_by_name: dict[str, list[str]] = {}
+        for path in marked_urls_by_path:
+            if path in marked_paths:
+                marked_by_name.setdefault(os.path.basename(path), []).append(path)
+
+        def link(label: str, url: str) -> str:
+            parsed = urlparse(url)
+            if parsed.scheme.lower() not in {"http", "https"} and not (
+                allow_local_file_uri and parsed.scheme.lower() == "file"
+            ):
+                return _metadata_table_cell(label)
+            safe_url = quote(url, safe=":/?#[]@!$&'*,;=+%")
+            safe_label = escape(re.sub(r"[\r\n]+", " ", label), quote=False)
+            safe_label = safe_label.replace("|", "&#124;")
+            safe_label = safe_label.replace("[", "&#91;").replace("]", "&#93;")
+            return f"[{safe_label}]({safe_url})"
+
+        def source_path_link(path: str, label: str) -> str:
+            if allow_local_file_uri and path:
+                try:
+                    return link(label, Path(path).resolve(strict=False).as_uri())
+                except (OSError, ValueError):
+                    pass
+            return _metadata_table_cell(label)
+
+        rows: list[tuple[bool, str, str]] = []
+        for source_key in order:
+            source_type, source_id = source_key
+            meta = meta_by_source[source_key]
             file_path = str(meta.get("FilePath", "")).strip()
-            if file_path:
-                emitted.append(f"    - FilePath: {file_path}")
+            details: list[str] = []
             # Only show attributes that actually carry content (skip empties).
-            for field in doc_fields:
+            fields = ["Title"] if source_type == "web" else doc_fields
+            for field in fields:
                 value = meta.get(field)
                 if value not in (None, ""):
-                    emitted.append(f"    - {field}: {value}")
-            pages = pages_by_file.get(file_name, [])
+                    details.append(f"{field}: {value}")
+            pages = pages_by_source.get(source_key, [])
             if pages:
-                emitted.append(
-                    f"    - Pages: {', '.join(sorted(pages, key=_page_label_sort_key))}"
+                details.append(
+                    f"Pages: {', '.join(sorted(pages, key=_page_label_sort_key))}"
                 )
-
-        if not emitted:
-            return ""
-        return "\n\n---\n### Document metadata\n\n" + "\n".join(emitted)
-
-    def build_selected_sources_md(self, chosen: list[Any]) -> str:
-        """Build a deterministic selected-sources section from chosen chunks.
-
-        Includes both local and web sources so API/service consumers can see
-        exactly which distinct sources were selected independent of model output.
-        """
-        if not chosen:
-            return ""
-
-        local_order: list[tuple[str, str]] = []
-        local_pages_by_source: dict[tuple[str, str], list[str]] = {}
-        web_order: list[tuple[str, str]] = []
-
-        for doc in chosen:
-            meta: dict[str, Any] = getattr(doc, "metadata", {}) or {}
-            source_kind = str(meta.get("Source", "")).strip().lower()
-            file_name = str(meta.get("FileName", "")).strip()
-            file_path = str(meta.get("FilePath", "")).strip()
-            display_name = file_name or file_path or "<unknown source>"
-            source_key = (display_name, file_path)
-
-            if source_kind == "web":
-                if source_key not in web_order:
-                    web_order.append(source_key)
-                continue
-
-            if source_key not in local_order:
-                local_order.append(source_key)
-                local_pages_by_source[source_key] = []
-
-            page = (
-                meta.get("PageLabel")
-                if meta.get("PageLabel") not in (None, "")
-                else meta.get("PageNumber")
+            grounded_url = marked_urls_by_path.get(
+                os.path.normcase(os.path.normpath(file_path))
             )
-            if page is None:
-                continue
-            page_str = str(page).strip()
-            if page_str and page_str not in local_pages_by_source[source_key]:
-                local_pages_by_source[source_key].append(page_str)
-
-        lines: list[str] = []
-        if local_order:
-            lines.append(f"- Local sources ({len(local_order)}):")
-            for display_name, file_path in local_order:
-                source_key = (display_name, file_path)
-                lines.append(f"    - **{display_name}**")
-                if file_path:
-                    lines.append(f"        - FilePath: {file_path}")
-                pages = local_pages_by_source.get(source_key, [])
-                if pages:
-                    lines.append(
-                        f"        - Pages: {', '.join(sorted(pages, key=_page_label_sort_key))}"
+            marked_path = os.path.normcase(os.path.normpath(file_path))
+            if source_type == "local" and not grounded_url:
+                name = os.path.normcase(str(meta.get("FileName", "")).strip())
+                candidates = marked_by_name.get(name, [])
+                if (
+                    source_name_counts.get(name) == 1
+                    and len(candidates) == 1
+                    and (not file_path or not os.path.dirname(candidates[0]))
+                ):
+                    marked_path = candidates[0]
+                    grounded_url = marked_urls_by_path[marked_path]
+            is_grounded = (
+                source_type == "local"
+                and bool(grounded_url)
+                and marked_path in marked_paths
+            )
+            if source_type == "web":
+                source_label = SourcePathLinkifier.http_origin(file_path)
+                if source_label:
+                    path_cell = f"Source: {link(source_label, file_path)}"
+                else:
+                    path_cell = "Source: Web source URL unavailable"
+            elif is_grounded and grounded_url:
+                source_label = file_path or source_id
+                grounded_label = file_path or source_id
+                source_cell = (
+                    source_path_link(file_path, source_label)
+                    if file_path
+                    else _metadata_table_cell(source_label)
+                )
+                path_cell = (
+                    f"🟢 Grounded: {link(grounded_label, grounded_url)}<br>"
+                    f"Source: {source_cell}"
+                )
+            else:
+                source_url = marked_urls_by_path.get(
+                    os.path.normcase(os.path.normpath(file_path))
+                )
+                source_label = file_path or source_id
+                path_cell = (
+                    f"Source: {link(source_label, source_url)}"
+                    if source_url
+                    else (
+                        f"Source: {source_path_link(file_path, source_label)}"
+                        if file_path
+                        else f"Source: {_metadata_table_cell(source_label)}"
                     )
+                )
+            rows.append(
+                (is_grounded, path_cell, _metadata_table_cell("; ".join(details)))
+            )
 
-        if web_order:
-            lines.append(f"- Web sources ({len(web_order)}):")
-            for display_name, file_path in web_order:
-                lines.append(f"    - **{display_name}**")
-                if file_path:
-                    lines.append(f"        - FilePath: {file_path}")
-
-        if not lines:
+        if not rows:
             return ""
-
-        return "\n\n---\n### Selected sources (deterministic)\n\n" + "\n".join(lines)
+        rows.sort(key=lambda row: not row[0])
+        return (
+            "\n\n---\n### Grounded docs, sources and metadata\n\n"
+            "| File/Path | Metadata |\n| --- | --- |\n"
+            + "\n".join(f"| {path} | {details} |" for _, path, details in rows)
+        )
 
     def normalize_base_url(self, url: str, default_scheme: str = "http") -> str:
         """
@@ -542,6 +695,7 @@ class Helpers:
         default_port: int,
         headers: dict[str, str],
         label: str,
+        verify: bool | str = True,
     ) -> str | None:
         """Probe a provider endpoint, trying configured root first then fallback hosts/ports.
 
@@ -581,7 +735,11 @@ class Helpers:
         for i, root in enumerate(candidate_roots[:6]):
             probe_url = f"{root}{probe_path}"
             try:
-                requests.get(probe_url, headers=headers, timeout=2).raise_for_status()
+                with tls_diagnostics(self.cfg, self.pretty, probe_url, verify):
+                    response = requests.get(
+                        probe_url, headers=headers, timeout=2, verify=verify
+                    )
+                response.raise_for_status()
                 self.pretty.write("I", label, f"Probing {probe_url} → OK")
                 return f"{root}{generate_path}"
             except requests.RequestException as exc:
@@ -902,7 +1060,71 @@ class Helpers:
             overrides = provider_overrides(raw_entry, endpoint)
             overrides.pop("MODEL", None)
             args.update(overrides)
-        return args
+        return self.resolve_connection_args(args)
+
+    def resolve_connection_args(self, endpoint_args: dict[str, Any]) -> dict[str, Any]:
+        """Select the configured HTTP/HTTPS endpoint and TLS verification mode."""
+        connection_value: object = endpoint_args.get("CONNECTION")
+        if not isinstance(connection_value, dict):
+            raise ConfigurationError(
+                "Model endpoint configuration must define a CONNECTION block."
+            )
+        connection = cast(dict[str, object], connection_value)
+
+        use_tls_value = connection.get("USE_TLS")
+        if not isinstance(use_tls_value, bool):
+            raise ConfigurationError("CONNECTION.USE_TLS must be True or False.")
+        use_tls: bool = use_tls_value
+
+        http_value = connection.get("HTTP")
+        https_value = connection.get("HTTPS")
+        if not isinstance(http_value, dict) or not isinstance(https_value, dict):
+            raise ConfigurationError(
+                "CONNECTION must define both HTTP and HTTPS settings."
+            )
+        http_settings = cast(dict[str, object], http_value)
+        https_settings = cast(dict[str, object], https_value)
+
+        http_url_value = http_settings.get("BASE_URL")
+        https_url_value = https_settings.get("BASE_URL")
+        if not isinstance(http_url_value, str) or not isinstance(https_url_value, str):
+            raise ConfigurationError(
+                "CONNECTION.HTTP.BASE_URL and CONNECTION.HTTPS.BASE_URL are required."
+            )
+        http_url = http_url_value.strip()
+        https_url = https_url_value.strip()
+        if not http_url or not https_url:
+            raise ConfigurationError(
+                "CONNECTION.HTTP.BASE_URL and CONNECTION.HTTPS.BASE_URL are required."
+            )
+
+        for expected_scheme, url in (("http", http_url), ("https", https_url)):
+            try:
+                parsed = urlparse(url)
+                _ = parsed.port
+            except ValueError as exc:
+                raise ConfigurationError(
+                    f"CONNECTION.{expected_scheme.upper()}.BASE_URL is invalid: "
+                    f"{url!r}."
+                ) from exc
+            if parsed.scheme.lower() != expected_scheme or not parsed.hostname:
+                raise ConfigurationError(
+                    f"CONNECTION.{expected_scheme.upper()}.BASE_URL must be a full "
+                    f"{expected_scheme} URL; got {url!r}."
+                )
+
+        resolved = dict(endpoint_args)
+        resolved["BASE_URL"] = https_url if use_tls else http_url
+        resolved["VERIFY_TLS"] = resolve_tls_verification(
+            https_settings, use_tls, self.cfg, self.pretty, self._is_safe_tls_path
+        )
+        resolved["TLS_ENABLED"] = use_tls
+        return resolved
+
+    def _is_safe_tls_path(self, path: str) -> bool:
+        if self._path_guard is None:
+            self._path_guard = FileUtils(cfg=self.cfg, pretty=self.pretty)
+        return self._path_guard.is_safe_path(path)
 
     def embedder_collection_name(self, name: str | None = None) -> str:
         """Return the collection name with the active embedder appended.

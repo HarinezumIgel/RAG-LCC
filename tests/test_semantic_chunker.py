@@ -187,22 +187,6 @@ class TestBreakpoints:
         assert chunker._find_breakpoints([]) == []
 
 
-class TestGrouping:
-    def test_groups_sentences_at_breakpoints(self):
-        sentences = ["A", "B", "C", "D", "E"]
-        groups = _make_chunker()._group_sentences(sentences, [2, 4])
-        assert len(groups) == 3
-        assert groups[0] == "A B"
-        assert groups[1] == "C D"
-        assert groups[2] == "E"
-
-    def test_no_breakpoints_single_group(self):
-        sentences = ["A", "B", "C"]
-        groups = _make_chunker()._group_sentences(sentences, [])
-        assert len(groups) == 1
-        assert groups[0] == "A B C"
-
-
 class TestSemanticChunkerEndToEnd:
     def test_returns_langchain_docs(self):
         chunker = _make_chunker()

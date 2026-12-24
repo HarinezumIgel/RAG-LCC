@@ -83,13 +83,13 @@ It provides a quick visual overview of the architecture, the four applications, 
 
 ## 🧠 What it does — and why it exists
 
-Short: If you want to understand *why* your RAG fails, RAG-LCC gives you a playground to experiment with the parameters that matter. You can tune settings, compare alternatives on a small test corpus, and carry those insights back into your own RAG. You also get explicit confidence metrics per turn (`C_final`, `C_top`, `C_mean_top3`, `C_coverage`, `C_local`, `C_fallback_penalty`), so ingestion and retrieval changes can be evaluated with measurable signals instead of intuition. In other words, RAG-LCC is an insight tool with reusable ideas, not an everyday production RAG.
+Short: If you want to understand *why* your RAG fails, RAG-LCC gives you a playground to experiment with the parameters that matter. You can tune settings, compare alternatives on a small test corpus, and carry those insights back into your own RAG. You also get explicit heuristic metrics per turn (`C_heuristic`, `C_top_score`, `C_mean_top3`, `C_slot_utilization`, `C_local_share`, `C_fallback_penalty`), so ingestion and retrieval changes can be evaluated with measurable signals instead of intuition. In other words, RAG-LCC is an insight tool with reusable ideas, not an everyday production RAG.
 
 Standard RAG is deceptively simple: embed documents, embed query, retrieve by cosine similarity, prompt the LLM. In practice this produces systems that are brittle in exactly the ways that matter most — they hallucinate when the corpus has conflicting information, they drift in multi‑turn chat as pronouns accumulate, they fail silently on minority‑language documents, and they have no principled way to prevent prohibited content from being stored or returned.
 
 **RAG‑LCC** (Retrieval‑Augmented Generation — Local Corpus & Classification) is an experimental lab for studying and addressing these failure modes. Instead of pushing ever‑larger context windows, it treats **classification, chunking, retrieval strategy, and content filtering** as first‑class architectural decisions. Documents are analysed, compressed, filtered, and assembled *before* reaching the LLM to improve context quality; coherent or contradiction-free context is not guaranteed.
 
-To make tuning practical, every turn can emit a confidence breakdown that separates retrieval-quality signals (best hit quality, top-3 stability, evidence coverage, local-source share, and fallback penalties). This gives you a concrete feedback loop for improving ingestion and retrieval settings.
+To make tuning practical, every turn can emit a heuristic breakdown that separates retrieval signals (best hit score, top-3 mean, evidence-slot utilization, local-source share, and fallback penalties). The score is not a probability of answer correctness.
 
 The system is built around four applications that form a deliberate pipeline:
 
@@ -108,6 +108,12 @@ See a [Query Output Example](QUERY_OUTPUT_EXAMPLE.md) at standard debug level. P
 ### Almost everything is a configuration item
 
 The goal of the lab is facilitating quick experimentation. Instead of changing code, you change parameters. Then run and evaluate by having a look at the confidence scores. Note: these scores are determined dynamically by a LLM judge as well as by static scores. There is no comparision with "golden answers". At the highest abstraction level are [orchestration flows](CONFIGURATION_REFERENCE.md#-orchestration-flows-config_orchestratorpy), which define the pipeline flow, and [retrieval strategies](CONFIGURATION_REFERENCE.md#-chunk-selection-strategy), which configure how candidate chunks are selected and passed to the model.
+
+### Orchestration flow example
+
+The flow display makes the planned retrieval pipeline visible: compare configurations, identify disabled or conditional stages, and trace unexpected behavior. See [Reading the flow display](ARCHITECTURE.md#reading-the-flow-display) for its benefits and limitations.
+
+![Retrieval orchestration flow](Documentation/Pics/FlowChart.png)
 
 ### 📌 OpenWeb UI Example
 
@@ -191,7 +197,7 @@ Each query runs through a staged pipeline:
 2. **Query language** — the selected orchestrator flow keeps the user's language or normalises the query to English via Argos Translate
 3. **Query rewriting** — pronouns and referents from prior turns resolved by a dedicated rewrite LLM; prefix with `new:` to start a new topic and reset the conversation
 4. **[Compliance](LEGAL.md) and retrieval gates** — check each resolved information question before retrieval; underspecified or disallowed questions stop the turn. Detection is not guaranteed. Splitting replaces MultiQuery paraphrases; disabling it restores the existing MultiQuery path
-5. **Hybrid retrieval** — enabled Vector + BM25 + Graph + Regex retrievers search each information need; BM25 additionally searches the combined keywords when enabled with nonzero weight. Existing language routing, metadata filters, guardrail/original-language legs, and weighted Reciprocal Rank Fusion remain in place. The optional DuckDuckGo web leg keeps its existing query
+5. **Hybrid retrieval** — enabled Vector, BM25, Graph and Regex retrievers search each information need; BM25 additionally searches the combined keywords when enabled with nonzero weight. Optional HyDE searches using one hypothetical passage from the resolved main query, not one passage per split need. Existing language routing, metadata filters, guardrail/original-language legs, and weighted Reciprocal Rank Fusion remain in place. The optional DuckDuckGo web leg keeps its existing query
 6. **Near‑duplicate removal** — chunks sharing ≥ 85% token overlap collapsed before reranking
 7. **Cross‑encoder reranking** — with a split, score local chunks against their associated, language-shaped needs and keep each chunk's best raw score; keyword-only hits are scored against all needs. Retain the best local language and independently scored web candidates for the existing selector
 8. **Strategy‑gated context assembly** — five profiles from `NARROW` (20 chunks, single-document focus) to `ULTRA_WIDE` (1500 chunks, broad diagnostic retrieval). Only `BALANCED_FILE_CAP` enforces per-file diversity caps; no strategy guarantees complete evidence coverage
@@ -199,6 +205,7 @@ Each query runs through a staged pipeline:
 10. **[Compliance](LEGAL.md) post‑check** — configured checks may block a generated answer; streaming can emit tokens before the final answer check
 
 - **[Document summarization](HANDS_ON_TOUR.md#summarize-an-indexed-document)** — summarize all indexed chunks of a selected document with `summarize:` or `summary:`. With no CLI pin, the path picker opens directly.
+- **Flow preview** — enter `flow:` in RAGChat or OpenWebUI to show the current effective flow without running retrieval or a model.
 - **Split-query controls** — `keyword_action_splitter=false` disables splitting for the session; API requests use `"enable_keyword_action_splitter": false`. Selecting a flow resets its switches, so apply session overrides afterwards. Prompts and limits are documented in [keyword/action splitting configuration](CONFIGURATION_REFERENCE.md#optional-keywordaction-splitting).
 
 When grounding is enabled, answers are checked for overlap with retrieved evidence. An internal translated answer can validate cross-language evidence without changing the displayed answer. CLI overlap marks and source-document highlights require matching spans in the original answer; translated validation alone does not authorise local source highlighting.
@@ -306,6 +313,8 @@ Raw documents
 │  │  BM25/Graph/Regex: matching-language queries + documents    │    │
 │  │    split: enabled retrievers per need + BM25 keyword leg    │    │
 │  │    guardrail/original-language legs: at most once per turn  │    │
+│  │  optional HyDE: hypothetical passage → vector search        │    │
+│  │    generated passage is not evidence                        │    │
 │  │  optional web arm: DuckDuckGo; existing query unchanged     │    │
 │  │                      │                                      │    │
 │  │                      ▼                                      │    │
@@ -360,7 +369,7 @@ Raw documents
 │  │                      │                                      │    │
 │  │                      ▼                                      │    │
 │  │          confidence evaluation + signals                    │    │
-│  │          (C_final, components, per-turn CSV)                │    │
+│  │          (C_heuristic, components, per-turn CSV)            │    │
 │  │          history: existing user query + delivered answer    │    │
 │  └─────────────────────────────────────────────────────────────┘    │
 │                                                                     │
@@ -375,11 +384,12 @@ A few refinements to keep in mind when reading the pipeline above:
 - **Context-window warning** — choosing a strategy in the CLI checks the active session `context_chunks`, not the configured preset count or candidate `fetch_k`. An approximate warning suggests fewer chunks, a narrower strategy, or a larger context window supported by the actual model/backend. It neither changes settings nor guarantees that a later prompt fits.
 - **Two rerank fallback guards (ordered)** — Guard A `run_low_score_fallback` runs first; when no local chunk clears threshold, strict rerank filtering is skipped and retrieval (RRF) order is used (`Rerank skipped`). Guard B `run_low_recall_rescue` runs only when Guard A does not fire; it re-adds query-overlap local misses from files already represented among the hits when strict thresholding leaves too few local hits in a large pool. If no table survived thresholding, one rescue slot is reserved for the best retrieval-ranked table fragment from those files, even without query-word overlap. The log identifies the retained table and its retrieval score. Rescue remains bounded by the retrieval/context settings; retaining a table does not guarantee the LLM will use or cite it.
 - **Multilingual retrieval routing** — local indexed retrievers (`BM25`, `Graph`, `Regex`) are dispatched by language bucket discovered from corpus metadata and active language config. Query-relevant language runs first, then remaining active-and-present buckets, so mixed-language corpora are still fully searched.
+- **Multilingual HyDE** — its primary vector search uses the generated passage. When indexed query shaping and translation are enabled, eligible additional corpus-language buckets are searched with Argos translations of that passage; missing translation pairs or an uncertain/mixed passage language can skip legs.
 - **Language-scoped reranking** — vector search stays language-agnostic, but its results join indexed results only in matching document-language buckets for local RRF and reranking. Unsplit queries use each bucket's primary language query, not concatenated alternatives. Split queries use the corresponding language-shaped information needs and retain the best raw score per chunk. The highest top raw reranker score chooses the local language passed to the existing threshold/strategy selector; web candidates remain separate and eligible. Missing language-query matches use the existing rerank query with a warning; without a language query plan, the legacy pool is preserved.
 - **Translation and grounding** — indexed query translation failures follow the configured `skip_language` or `stop` policy. Grounding may validate an internal answer translation against evidence without translating the user's displayed answer. Source highlighting is prepared only when the original answer has local matching spans, excluding the Sources section; otherwise stale highlights are cleared and no source-marker preparation messages are emitted.
-- **Metadata filtering** — harvested document metadata (author, title, dates, page labels, …) can be used as retrieval filters via the `metadata!` picker or `metadata=Field:Value`, narrowing all four local retrievers.
+- **Metadata filtering** — harvested document metadata (author, title, dates, page labels, …) can be used as retrieval filters via the `metadata!` picker or `metadata=Field:Value`, narrowing local searches, including HyDE.
 - **Correct source pages** — citations and highlighted source documents use the document's *printed* page label (e.g. front-matter `iii`), while highlighting is placed on the true physical page.
-- **Confidence evaluation loop** — final answer confidence and intermediate components (`C_top`, `C_mean_top3`, `C_coverage`, `C_local`, `C_fallback_penalty`) are emitted per turn; these signals help tune ingestion and retrieval (for example: low `C_coverage` suggests revisiting chunking/retriever breadth, low `C_top` suggests improving query/retrieval quality, low `C_local` can indicate over-reliance on web results).
+- **Confidence evaluation loop** — the retrieval heuristic and intermediate components (`C_top_score`, `C_mean_top3`, `C_slot_utilization`, `C_local_share`, `C_fallback_penalty`) are emitted per turn. Slot utilization counts filled evidence slots, not answer support; local share indicates provenance, not correctness.
 - **Retrieval and answer diagnostics** — retrieval signals and optional answer-text review are reported separately. The dedicated judge model assesses internal consistency and explanation clarity, not factual accuracy or grounding. Settings and the judge prompt live in [Config_Confidence.py](src/Configuration/Config_Confidence.py). Flat per-turn CSV exports retain individual values and repeated pipeline steps. See [confidence configuration and CSV columns](CONFIGURATION_REFERENCE.md#retrieval-diagnostics).
 
 The goal is **not** to feed the model *more* text — but to feed it **better, safer context**.
@@ -396,13 +406,14 @@ What it does today:
 - Defines the active turn flow profile and the confidence-evaluation handoff used by the answer-confidence output/logging path.
 - Applies retrieval gates before expensive retrieval legs run.
 - Runs keyword/action decomposition before normalization; only information questions are rewritten using the previous answer and checked before retrieval.
-- Plans and runs local retrieval stages (Vector, BM25, Graph, Regex), including guardrail dual-query execution and multilingual language-bucket routing.
+- Plans and runs local retrieval stages (Vector, BM25, Graph, Regex, and optional HyDE), including guardrail dual-query execution and multilingual language-bucket routing where applicable.
 - Runs the optional web leg with administrator gating and optional pre-filtering.
 - Aggregates stage outputs, merges candidates, and builds final LLM context.
 - Emits structured orchestration traces and counters for debugging and performance analysis.
 
 Architecture details:
 
+- Query forms and retrieval roles: [Query names and flow roles](ARCHITECTURE.md#query-names-and-flow-roles)
 - Flow-profile execution and contradiction precedence: [Orchestration Flows and CLI Override Precedence](ARCHITECTURE.md#orchestration-flows-and-cli-override-precedence)
 - Scoring model and signal persistence: [Confidence Evaluation and Signals](ARCHITECTURE.md#confidence-evaluation-and-signals)
 
@@ -438,20 +449,21 @@ Key capabilities organized by application. Full configuration details, defaults,
 
 ### 💬 RAGChat
 
-- **12 retrieval modes** — `VECTOR`, `BM25`, `GRAPH`, `REGEX`, six pairwise combinations, `ALL` (all four local retrievers), and `WEB` (web only). `BM25`, `GRAPH`, and `REGEX` are language-aware and execute per discovered corpus language bucket. See [Retrieval Stores & Search Modes](CONFIGURATION_REFERENCE.md#-retrieval-stores--search-modes).
+- **Retrievers and flows** — select an orchestration flow and adjust its Vector, BM25, Graph, Regex and optional HyDE switches. HyDE uses the existing vector store, not a separate index. BM25, Graph and Regex run per discovered corpus-language bucket; HyDE can also search translated passage legs for eligible buckets. Set `hyde_weight` to adjust its fusion contribution or zero to skip it. See [Retrieval Stores & Search Modes](CONFIGURATION_REFERENCE.md#-retrieval-stores--search-modes).
+- **Optional HyDE retrieval** — an LLM generates a hypothetical passage to search the vector store; only returned corpus chunks are evidence. Off in shipped flows: enable with `hyde!` or `hyde=true` after selecting a flow. It adds model and search costs and can send data to configured endpoints. See [HyDE configuration](CONFIGURATION_REFERENCE.md#optional-hyde-retrieval-config_hydepy).
 - **5 retrieval strategies** from `NARROW` (20 chunks, threshold 0.60, high precision) to `ULTRA_WIDE` (1 500 chunks, broad diagnostic retrieval); `BALANCED_FILE_CAP` enforces per-file diversity caps
 - **Multi-query expansion** — a dedicated LLM generates N alternate phrasings of the query; each variant runs an additional Vector search merged into the main pool before fusion
 - **Query rewriting / coreference resolution** — a second dedicated LLM resolves pronouns and referents from conversation history (`"are they mammals?"` → `"are hedgehogs mammals?"`); prefix with `new:` to start a new topic and reset the conversation
 - **Near-duplicate chunk removal** — Jaccard token-level deduplication of the retrieval pool runs after RRF fusion and before reranking
-- **Cross-encoder reranking** — the selected cross-encoder (BGE reranker by default) rescores candidates; a per-strategy sigmoid threshold drops weak matches. If low-score fallback is enabled and no local chunk clears the threshold, selection falls back to retrieval order.
-- **Flow-profile orchestration with contradiction-aware overrides** — retrieval turns are governed by named flow profiles; when session CLI knobs override flow intent, orchestration lines attribute the exact overriding knob (for example `force_retrieve_mode=WEB`, `mark_text=false`, `rerank=0`). Flow profiles also gate both rerank fallback actions (`run_low_score_fallback`, `run_low_recall_rescue`), with deterministic order: low-score fallback first, then low-recall rescue only if the first did not short-circuit. For a plain-language guide to every flow and how to compare them, see [ORCHESTRATION_FLOWS.md](ORCHESTRATION_FLOWS.md); internals in [Orchestration Flows and CLI Override Precedence](ARCHITECTURE.md#orchestration-flows-and-cli-override-precedence) and [ENGLISH_ALL_MULTILEG Orchestration Flow](Documentation/FlowCharts/THOROUGH_QUERY_REWRITE.md).
-- **Confidence evaluation signals** — per-stage execution events, final retrieval confidence, and answer quality scores are recorded each turn. Dedicated `CONFIDENCE_FLAT` CSV files expose scalar metrics and `step.<name>.<occurrence>.<field>` columns without JSON blobs or duplicate session result fields. See [Confidence Evaluation and Signals](ARCHITECTURE.md#confidence-evaluation-and-signals).
+- **Cross-encoder reranking** — rescores candidates using local language queries/split needs when available, otherwise the configured source (also used for web). Matching local language groups compete by their best raw score. If enabled and the best local sigmoid score is below threshold, fallback bypasses pool thresholding and uses retrieval-score ranking before strategy caps.
+- **Flow-profile orchestration with contradiction-aware overrides** — retrieval turns are governed by named flow profiles; when session CLI knobs override flow intent, orchestration lines attribute the exact overriding knob (for example `mark_text=false`, `rerank=0`). Flow profiles also gate both rerank fallback actions (`run_low_score_fallback`, `run_low_recall_rescue`), with deterministic order: low-score fallback first, then low-recall rescue only if the first did not short-circuit. For a plain-language guide to every flow and how to compare them, see [ORCHESTRATION_FLOWS.md](ORCHESTRATION_FLOWS.md); internals in [Orchestration Flows and CLI Override Precedence](ARCHITECTURE.md#orchestration-flows-and-cli-override-precedence) and [ENGLISH_ALL_MULTILEG Orchestration Flow](Documentation/FlowCharts/THOROUGH_QUERY_REWRITE.md).
+- **Confidence evaluation signals** — stage events, retrieval diagnostics and optional answer-only consistency/clarity ratings, not factual or source-support verification. When logging is enabled, `CONFIDENCE_FLAT` CSV files expose scalar metrics and `step.<name>.<occurrence>.<field>` columns without JSON blobs or duplicate session result fields. See [Confidence Evaluation and Signals](ARCHITECTURE.md#confidence-evaluation-and-signals).
 - **Answer grounding** — when enabled, matching answer/source spans may be highlighted in the CLI. `SERVE_RAGCHAT_GROUNDED_DOCS="1"` starts a loopback HTTP listener for HTML sources and answer pages (default port `11436`); other document formats retain file links/picker. On supported terminals the answer-page link hides its token in the clickable target; other terminals and redirected output show the full URL. Anyone with the complete link can access the page while it is available. Overlap does not establish factual accuracy.
 - **PDF page identity** — page-located chunks retain the physical PDF index in `PageNumber` for highlighting and use `PageLabel` for the printed label when known. Embedded-picture OCR chunks reuse available labels from prose or tables on the same page. LLM context and citations show the printed page (for example `Page 6`), or `PDF page 12` when no label is available. Re-ingest affected PDFs to update existing chunks; there is no compatibility conversion.
 - **Compliance checks** can block queries and generated responses; streaming may emit tokens before the final response check
 - **Multi-turn conversational memory** — rolling topic summary, configurable turn window, batch pruning; `new:` starts a new topic and resets the conversation
 - **Translation** — Argos Translate normalises non-English queries to English before retrieval and rewriting; the same Argos runtime translates banlists for document-language compliance checks
-- **Language-aware indexed retrievers** — `BM25`, `Graph`, and `Regex` run per discovered corpus language bucket constrained by active language config. Query-relevant language runs first, then remaining active-and-present buckets, preserving mixed-language recall. Configure active languages in [Config_Languages_Catalog.py](src/Configuration/Config_Languages_Catalog.py), spaCy models in [Config_Languages_Retrievers.py](src/Configuration/Config_Languages_Retrievers.py), and see [translation configuration](CONFIGURATION_REFERENCE.md#-translation-configuration-argos).
+- **Language-aware retrieval** — `BM25`, `Graph`, and `Regex` run per discovered corpus-language bucket constrained by active language config. Query-relevant language runs first, then remaining active-and-present buckets. Optional HyDE can use those buckets for translated passage searches when shaping and translation are enabled; its primary search remains separate. Configure active languages in [Config_Languages_Catalog.py](src/Configuration/Config_Languages_Catalog.py), spaCy models in [Config_Languages_Retrievers.py](src/Configuration/Config_Languages_Retrievers.py), and see [translation configuration](CONFIGURATION_REFERENCE.md#-translation-configuration-argos).
 - **Per-session web knobs** — `web_search` (`local_only` / `local_and_web` / `web_only`), `web_weight`, `web_fetch_k` (web document fetch count override), `fetch_page_content` (`snippets only` / `fetch pages`); see [Web Search Admin Knobs](CONFIGURATION_REFERENCE.md#-web-search--admin-knobs)
 
 ### 🌐 RAGChatService
@@ -465,7 +477,7 @@ Key capabilities organized by application. Full configuration details, defaults,
 ### 🔧 Cross-App
 
 - **Compliance pipeline is identical across all apps** — same algorithms (Regex+Levenshtein, Jaccard, BM25, KeyBERT), same banlist, per-app consensus thresholds
-- **18 named debug levels** (0–15000, including `None`) — `Standard 3000` shows pipeline flow; `Chat History Metadata 3010` shows conversation annotations; `Chunk Content 3200` dumps full retrieved text; `Chat Prompt 6000` shows the LLM input; changeable live in-chat.
+- **20 named debug levels** (0–15000, including `None`) — `Standard 3000` shows pipeline flow; `Chat History Metadata 3010` shows conversation annotations; `Chunk Content 3200` dumps full retrieved text; `Session 3320` shows selected session state; `Chat Prompt 6000` shows the LLM input; `TLS 8100` traces provider HTTPS verification; changeable live in-chat.
 - **Config hash verification** — startup rejects runs where any hash-pinned config file was edited without updating `_CRITICAL_CONFIG_HASHES` (`python src/Scripts/RecalcConfigHashes.py` to update). This includes `Config_Models.py`, `Config_Banned_Detection.py`, `Config_Banned_Content.py`, `Config_Banned_Prompts.py`, `Config_Load_Retrievers.py`, `Config_Load_Chunkers.py`, `Config_WebSearch.py`, and `Config_Internet_Env.py`.
 - **Offline configuration** — use local endpoints and available local models, disable web search, and set appropriate offline flags. Deployment disables the web-search master switch; other settings and development configurations may differ. Review [internet settings](INSTALL.md#-internet-access).
 - **License consent workflows** — RAG‑LCC does not bundle any model; consent is recorded per-model in `ModelGovernance/licenses/` before first use. Only the models selected by the `_ACTIVE_*` slots are checked. Switching to an unconsented model, or changing an active model's config, asks for consent again
@@ -490,7 +502,8 @@ deployments. Use it to serve the LLMs, embedder, and reranker required by RAG-LC
 | Area | What you configure | Why you'd tune it |
 |------|--------------------|-------------------|
 | **Chunking** | 8 chunker configurations (including Table, Semantic, Heading and PDF/Page); per-format routing; chunk size and overlap | Chunking quality determines retrieval precision — wrong boundaries produce noisy embeddings, referential ambiguity, and incoherent context |
-| **Retrieval mode** | `VECTOR`, `BM25`, `GRAPH`, `REGEX`, pairwise combinations, `ALL`, `WEB` — with per-retriever RRF weights | Switch between semantic recall, lexical precision, entity-graph traversal, and verb/noun pattern recall; `BM25`/`GRAPH`/`REGEX` run language-aware per corpus language bucket, and each store's influence is tunable independently |
+| **Retrievers** | Orchestration flow, individual Vector/HyDE/BM25/Graph/Regex switches and RRF weights | Combine semantic, lexical, entity-graph and verb/noun searches; indexed retrievers run per corpus-language bucket |
+| **HyDE** | Flow/session switch, `hyde_weight`, `_HYDE` prompt and limits | Optionally search the vector store with a hypothetical passage and eligible translations; the passage is not evidence |
 | **Retrieval strategy** | 5 profiles (`NARROW` → `ULTRA_WIDE`): chunk count to LLM, score threshold, per-file limits, retriever-k | Dial precision vs recall: 20 chunks for focused Q&A, 1500 for broad exploratory search; no exhaustive-coverage guarantee |
 | **Reranking** | Cross-encoder on/off per orchestration flow; per-strategy sigmoid score threshold | Neural relevance pass after retrieval — switch off for speed, tune threshold for precision |
 | **Query processing** | Multi-query expansion (N alternate phrasings); context-dependent rewriting; pronoun/referent resolution; meta-descriptor guard | Boost recall via vocabulary diversity; prevent stale chat history from poisoning retrieval |
@@ -500,7 +513,7 @@ deployments. Use it to serve the LLMs, embedder, and reranker required by RAG-LC
 | **Compliance** | 5-algorithm detection pipeline (Regex+Levenshtein, Jaccard, BM25, KeyBERT); per-app thresholds; masking; consensus count | Fine-tune false-positive/negative tradeoff independently for indexing vs chat |
 | **Content hardening** | Leet-speak and Unicode confusable normalization; WordNet synonym expansion; LLM guard model | Experiment with layered checks; detection is incomplete and streamed tokens may precede the final check |
 | **Classification** | Customisable extraction keys; `STRICT`/`BALANCED`/`RECALL` profiles; SQLite filter for selective indexing | Classify first, then load only the documents that match your query's domain |
-| **Language** | 28-language detection (Lingua); Argos query translation (installed source→EN pairs); Argos banlist translation; language-aware `BM25`/`GRAPH`/`REGEX` bucket routing | Retrieve and filter correctly even in multilingual document corpora |
+| **Language** | 28-language detection (Lingua); Argos translation; language-aware `BM25`/`GRAPH`/`REGEX` bucket routing and optional translated HyDE legs | Support multilingual retrieval and filtering when the needed models and translation pairs are available |
 | **Web search** | DuckDuckGo integration; 3-stage pre-filter (BM25 + cosine + rerank); intent blocking; per-session weight | Augment local retrieval with live web results; configure filtering aggressively enough to suppress noise |
 | **Answer grounding** | Sentence-level overlap detection; configurable match strictness; color markers per output mode | Inspect matching evidence; overlap does not establish accuracy |
 | **Integration** | Ollama or vLLM backend; `RAGChatService` (limited OpenAI-compatible REST); OpenWebUI integration | Explore the pipeline through CLI or supported API clients |

@@ -288,22 +288,6 @@ class SemanticChunker(ChunkerStrategy):
         )
         return [i + 1 for i, sim in enumerate(similarities) if sim < threshold]
 
-    def _group_sentences(
-        self, sentences: list[str], breakpoints: list[int]
-    ) -> list[str]:
-        """Merge sentences between breakpoints into chunk texts."""
-        groups: list[str] = []
-        start = 0
-        for bp in breakpoints:
-            joined = " ".join(sentences[start:bp])
-            if joined.strip():
-                groups.append(joined)
-            start = bp
-        tail = " ".join(sentences[start:])
-        if tail.strip():
-            groups.append(tail)
-        return groups
-
     def _group_ranges(
         self, n_sentences: int, breakpoints: list[int]
     ) -> list[tuple[int, int]]:

@@ -92,7 +92,7 @@ from the model selector and review session parameters in **Controls**.
 ### Check confidence level and confidence log
 
 After each answer, RAGChat can append an `Answer confidence` block with a level
-(`HIGH`, `MEDIUM`, `LOW`) and a final score (`C_final` in `[0,1]`).
+(`HIGH`, `MEDIUM`, `LOW`) and an uncalibrated retrieval heuristic (`C_heuristic` in `[0,1]`), not a probability of correctness.
 
 To configure logging, check
 [Config_Confidence.py](src/Configuration/Config_Confidence.py):
@@ -105,25 +105,29 @@ With defaults, one CSV file per run is written under:
 
 - `logs/RAGChat/RAGChat_CONFIDENCE_FLAT_YYYYMMDD_HHMMSS.csv`
 
-The answer block has two sections:
+Depending on `confidence_evaluation`, the answer block can include:
 
-- `Heuristic Confidence:` contains retrieval evidence metrics and `C_final`.
-- `Quality Dimensions (judge model: <model>):` contains aligned accuracy,
-  completeness, reasoning, and provenance scores. The optional judge uses the
-  answer-generation model and is enabled in the current defaults.
+- `Retrieval and heuristic confidence:` contains retrieval details and
+  `C_heuristic`; without retrieval details the heading is `Heuristic Confidence:`.
+- `Heuristic metric (no answer quality verification)` reports evidence relevance, count-based
+  retrieval capacity utilization and evidence availability, not answer completeness.
+- `Judge: <model> (answer text only)` rates internal
+  consistency and explanation clarity using `_ACTIVE_LLM_JUDGE`. The judge
+  sees neither the question nor source evidence.
 
-Set `_QUALITY_CONFIDENCE["llm_judge"]["enabled"] = False` to avoid the extra
-LLM call while retaining heuristics, or set
+Use `confidence_evaluation=heuristic` to avoid the extra judge call while
+retaining diagnostics, or set
 `_QUALITY_CONFIDENCE["emit_in_answer_block"] = False` to hide the quality section.
-Set `_QUALITY_CONFIDENCE["enabled"] = False` to disable quality evaluation.
-Quality scores do not change `C_final`; neither score is a correctness guarantee.
+Use `confidence_evaluation=off` to disable these additional evaluations.
+They do not change `C_heuristic`; neither diagnostics nor ratings verify factual
+accuracy, completeness, reasoning validity or source support.
 
 The CSV stores one turn per row, with individual metric/result columns rather
 than JSON blobs. Filter `step.<name>.<occurrence>.status` to find retries and
-fallbacks, compare `quality_<dimension>_heuristic`, `quality_<dimension>_llm`, and
-`quality_<dimension>_avg`, and inspect `quality_mode`, `quality_error`, and
-`quality_judge_model`. In `heuristic_only` mode the `llm` field mirrors the
-heuristic value; it does not represent a judge verdict.
+fallbacks, inspect `quality_<diagnostic>_heuristic` and
+`quality_<rating>_llm`, plus `quality_mode`, `quality_error`, and
+`quality_judge_model`. Diagnostics and judge ratings remain separate; no
+averages or heuristic values substituted for judge ratings are written.
 Older `CONFIDENCE` files are retained but not converted: truncated JSON and list
 placeholders in those files cannot recover their missing data.
 
@@ -150,7 +154,7 @@ RAGChat command grammar:
 Most-used keys in this tour:
 
 - `collection`, `chat_name`
-- `strategy`, `orchestrator_flow`, `force_retrieve_mode`
+- `strategy`, `orchestrator_flow`
 - `file`, `path`, `metadata`
 - `web_search`, `web_weight`, `web_fetch_k`, `fetch_page_content`
 - `mark_text`, `debug`
@@ -409,7 +413,7 @@ Try at least these (each one is explained step by step in `src/Configuration/Con
 - `NATIVE_ALL` (default: stays in the user's language)
 - `ENGLISH_ALL` (baseline: translates to English first)
 - `ENGLISH_ALL_MULTILEG` (baseline + extra retrieval legs)
-- `ENGLISH_ALL_NO_RERANK` (baseline without the reranker)
+- `ENGLISH_ALL_NO_RERANK` (also removes language-scoped fusion, best-language selection and fallback/rescue)
 - `ORIGINAL_VECTOR` (vector search on the untranslated question)
 
 Old names such as `THOROUGH_QUERY_REWRITE` are still accepted and mapped to the new name.
@@ -423,24 +427,27 @@ Then run the same query for each flow:
 Optional advanced override:
 
 ```text
-🛠️  > force_retrieve_mode=VECTOR
+🛠️  > hyde=true
+🛠️  > hyde_weight=0.5
 ```
 
-`force_retrieve_mode=VECTOR` runs only the vector retriever for the next turns
-(the other local retrievers are switched off). Clear override back to flow behavior:
-
-```text
-🛠️  > force_retrieve_mode-
-```
+This enables HyDE and sets its fusion weight for the session.
 
 Two more flow overrides are available the same way:
 
 ```text
 🛠️  > retrieval_language=native
-🛠️  > rerank_query_source=ORIGINAL_QUERY
+🛠️  > reranking_query_source=ORIGINAL_QUERY
 ```
 
-Tip: `orchestrator_flow*ENGLISH_ALL` resets to baseline flow defaults.
+Prepared document-language queries or split needs take precedence over
+`reranking_query_source` for matching local chunks; web/unmatched chunks retain it.
+Use `rerank=true` or `rerank=false` to override the flow, and `rerank-` to
+inherit it again. Use only `rerank`; the old `rerank_stage` and `enable_rerank`
+names are no longer supported.
+
+Tip: clear explicit rewrite modes with `query_rewrite-` before
+`orchestrator_flow*ENGLISH_ALL` to restore the full flow baseline.
 
 ---
 
@@ -584,8 +591,8 @@ Use this reset sequence at the end of experiments:
 
 ```text
 🛠️  > strategy*DEFAULT
+🛠️  > query_rewrite-
 🛠️  > orchestrator_flow*NATIVE_ALL
-🛠️  > force_retrieve_mode-
 🛠️  > file-
 🛠️  > path-
 🛠️  > metadata-
@@ -598,7 +605,8 @@ Use this reset sequence at the end of experiments:
 Important:
 
 - `strategy*DEFAULT` resets strategy slots (weights, thresholds, limits).
-- `orchestrator_flow*NATIVE_ALL` resets flow profile slots (query sources, retrieval language, secondary leg/rewrite/rerank/retriever switches) to the default flow.
+- `query_rewrite-` clears the explicit rewrite mode, which otherwise survives flow selection.
+- `orchestrator_flow*NATIVE_ALL` then resets flow profile slots (query sources, retrieval language, secondary leg/rewrite/rerank/retriever switches) to the default flow.
 - These defaults do **not** reset session web knobs: `web_search`, `web_fetch_k`, and `fetch_page_content`.
 - Keep `web_search=local_only` in the reset path for a local-only baseline.
 - If you previously used `web_search=web_only`, setting `web_search=local_only` also clears the implicit `retrieve_mode=WEB`.

@@ -133,11 +133,6 @@ class MermaidGrounder:
         parts.append(markdown[cursor:])
         return "".join(parts)
 
-    def extract_claims(self, source: str) -> tuple[str, ...] | None:
-        """Return flowchart node/edge claims, or None for unsupported syntax."""
-        extracted = self._extract_claims_with_lines(source)
-        return None if extracted is None else extracted[0]
-
     def with_grounding_styles(
         self, markdown: str, is_grounded: Callable[[str], bool]
     ) -> str:

@@ -227,6 +227,9 @@ def summarizer(monkeypatch: pytest.MonkeyPatch) -> Any:
         ("new: a question", ("new", "a question")),
         ("new topic: question", ("new", "question")),
         ("newtopic: question", ("new", "question")),
+        ("  FlOw:  ", ("flow", "")),
+        ("flow: extra", ("flow", "extra")),
+        ("explain flow: please", ("", "explain flow: please")),
         ("explain summarize: please", ("", "explain summarize: please")),
     ],
 )
@@ -1318,6 +1321,9 @@ def stub_history_annotations(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _chatter(rag):
     from Chat.Chatter import AnswerMarkdownBox, _store_chat_turn
+    from Gui.ScoreDigest import ScoreDigest
+    from Helpers.Helpers import Helpers
+    from Orchestrator.FlowVisionalizer import FlowVisionalizer
 
     if not hasattr(rag, "promptRewrite"):
         rag.promptRewrite = MagicMock()
@@ -1326,6 +1332,7 @@ def _chatter(rag):
         "Chatter",
         {
             "run",
+            "_run_flow",
             "_run_document_summary",
             "_build_answer_confidence_notice",
             "_build_answer_confidence_notice_cli",
@@ -1341,6 +1348,9 @@ def _chatter(rag):
         ModelOutput=SimpleNamespace,
         ANSWER_META_SEPARATOR=ANSWER_META_SEPARATOR,
         AnswerMarkdownBox=AnswerMarkdownBox,
+        ScoreDigest=ScoreDigest,
+        Helpers=Helpers,
+        FlowVisionalizer=FlowVisionalizer,
         _store_chat_turn=_store_chat_turn,
         LLMResultError=LLMResultError,
         CollectionNotFoundError=CollectionNotFoundError,
@@ -1709,6 +1719,23 @@ def test_cli_unpinned_summary_uses_path_picker_and_continues(rag, session, monke
     app.chatter.run.assert_called_once_with(session, original_query="summarize:")
 
 
+def test_cli_flow_command_bypasses_document_selection_and_filters(rag, session):
+    import re
+
+    session.query = "flow:"
+    session.file_name = "pinned.pdf"
+    app = _shell("src/Apps/RAGChat.py", "RAGChat", {"_process_query"}, re=re, CYAN="")
+    app.cp = SimpleNamespace(configure_and_query=MagicMock(return_value=session))
+    app.fileSelector = MagicMock()
+    app.chatter = SimpleNamespace(rag=rag, run=MagicMock())
+    app.pretty = MagicMock()
+
+    assert app._process_query() is True
+    app.chatter.run.assert_called_once_with(session, original_query="flow:")
+    app.fileSelector.select.assert_not_called()
+    app.pretty.write.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "file_name, file_path, target",
     [
@@ -1733,8 +1760,8 @@ def test_chat_calls_existing_summarizer_without_normal_retrieval(rag, session):
     success, answer = chatter.run(session, apiChunkHandler=callback)
     assert success is True
     assert answer.startswith("**Answer:**\n\n> " + CONFIRMATION.rstrip())
-    assert "**Answer confidence:**" in answer and "C_final=0.20" in answer
-    assert "```text\n" in answer
+    assert "**Answer confidence:**" in answer and "| C_heuristic | 0.20 |" in answer
+    assert "| Metric | Value | Meaning |" in answer
     assert "document summary" in chatter.print_llm_answer.call_args.args[0]
     assert chatter.print_llm_answer.call_args.kwargs["original_query"] is None
     documents = factory.return_value.summarize_documents.call_args.args[0]
@@ -1759,22 +1786,47 @@ def test_chat_calls_existing_summarizer_without_normal_retrieval(rag, session):
 
 
 @pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("unified_sources", [False, True])
+@pytest.mark.parametrize(
+    ("web_mode", "notice"),
+    [
+        ("0", "Web search unavailable"),
+        ("1", "Local-only search"),
+    ],
+)
 def test_grounded_document_link_is_opened_before_cli_answer(
-    rag, session, capsys, streaming
+    rag,
+    session,
+    capsys,
+    streaming,
+    monkeypatch,
+    web_mode,
+    notice,
+    unified_sources,
 ):
     from langchain_core.prompts import PromptTemplate
 
     from Chat.Chatter import Chatter
     from Commons.Exceptions import QueryTranslationError
     from Helpers.SourcePathLinkifier import SourcePathLinkifier
+    from Helpers.Helpers import Helpers
+    from Orchestrator.FlowVisionalizer import FlowVisionalizer
+    from Gui.RichAnswerRenderer import format_compliance_checks
 
+    monkeypatch.setenv("WEB_SEARCH_MODE", web_mode)
+    session.web_search = False
+    session.retrieve_mode = "ALL"
     events = []
     chatter = _chatter(rag)
+    chatter.cfg.get_str.return_value = "RAGChat"
     chatter.run.__func__.__globals__.update(
         PromptTemplate=PromptTemplate,
         QueryTranslationError=QueryTranslationError,
         DebugHelper=SimpleNamespace(check_session=MagicMock(return_value=False)),
         SourcePathLinkifier=SourcePathLinkifier,
+        Chatter=Chatter,
+        FlowVisionalizer=FlowVisionalizer,
+        format_compliance_checks=format_compliance_checks,
         os=os,
     )
     chatter._build_query_notice = MagicMock(return_value="")
@@ -1783,8 +1835,10 @@ def test_grounded_document_link_is_opened_before_cli_answer(
     chatter._build_answer_confidence_notice = MagicMock(return_value="")
     chatter._build_answer_confidence_notice_cli = MagicMock(return_value="")
     chatter._show_web_sources = MagicMock()
-    chatter.helpers = SimpleNamespace(
-        build_document_metadata_md=MagicMock(return_value="")
+    chatter.helpers = (
+        Helpers()
+        if unified_sources
+        else SimpleNamespace(build_document_metadata_md=MagicMock(return_value=""))
     )
     chatter.ollama_uses_gpu = True
     chatter.llm_model = "test-model"
@@ -1804,8 +1858,12 @@ def test_grounded_document_link_is_opened_before_cli_answer(
 
     chatter.print_llm_answer.side_effect = print_answer
 
-    def open_marked_documents(*_args: Any) -> None:
+    def open_marked_documents(*_args: Any, **kwargs: Any) -> dict[str, str]:
         events.append("link")
+        if unified_sources:
+            assert kwargs["table_mode"] is True
+            return {"document.pdf": "http://localhost/marked/document.pdf"}
+        return {}
 
     chatter._open_marked_documents.side_effect = open_marked_documents
 
@@ -1824,7 +1882,11 @@ def test_grounded_document_link_is_opened_before_cli_answer(
     session.mark_text = True
     session.enable_grounding = True
     session.use_chat_context = False
-    session.last_chosen_chunks = [SimpleNamespace(metadata={})]
+    session.last_chosen_chunks = [
+        SimpleNamespace(
+            metadata={"FileName": "document.pdf"} if unified_sources else {}
+        )
+    ]
     session.chunk_texts_for_grounding = ["Grounded evidence."]
     session.grounding_proxy_sentences = {}
     session.answer_confidence_result = SimpleNamespace(
@@ -1851,6 +1913,13 @@ def test_grounded_document_link_is_opened_before_cli_answer(
     assert success is True
     assert "Grounded answer." in answer
     assert events[0:2] == ["answer", "link"]
+    if unified_sources:
+        rendered = [call.args[0] for call in chatter.print_llm_answer.call_args_list]
+        assert any(
+            "🟢 Grounded: [document.pdf](http://localhost/marked/document.pdf)" in text
+            and "Source: document.pdf" in text
+            for text in rendered
+        )
     assert (
         chatter.print_llm_answer.call_args_list[0].kwargs["original_query"]
         == "question"
@@ -1859,6 +1928,7 @@ def test_grounded_document_link_is_opened_before_cli_answer(
     assert output.startswith(f"{YELLOW}Original query: question{RESET}\n")
     # The prefix line sits between the query line and the Rich-rendered answer.
     assert "Grounded answer." in output
+    assert notice in output
 
 
 def test_summary_displays_input_before_document_selection(rag, session):
@@ -1874,6 +1944,32 @@ def test_summary_displays_input_before_document_selection(rag, session):
         chatter.print_llm_answer.call_args_list[0].kwargs["original_query"]
         == "summary:"
     )
+
+
+@pytest.mark.parametrize(
+    ("web_mode", "expected"),
+    [
+        ("0", "Web search unavailable"),
+        ("1", "Local-only search"),
+    ],
+)
+def test_summary_answer_displays_web_status(
+    rag, session, monkeypatch, web_mode, expected
+):
+    monkeypatch.setenv("WEB_SEARCH_MODE", web_mode)
+    session.web_search = False
+    session.retrieve_mode = "ALL"
+    session.query = "summarize: doc.pdf"
+    chatter = _chatter(rag)
+    chatter.cfg.get_str.return_value = "RAGChat"
+    factory = chatter._run_document_summary.__func__.__globals__["ContextSummarizer"]
+    factory.return_value.summarize_documents.return_value = "document summary"
+
+    success, answer = chatter.run(session)
+
+    assert success and answer
+    assert answer.count(expected) == 1
+    assert expected in chatter.print_llm_answer.call_args_list[0].args[0]
 
 
 def test_cli_preserves_summary_input_when_selection_changes_command(rag, session):
@@ -1917,12 +2013,12 @@ def test_chat_explicit_target_without_pin(rag, session, target):
     success, answer = chatter.run(session)
 
     assert success is True
-    assert answer.startswith(CONFIRMATION + "## Summary of doc.pdf\n\ndocument summary")
+    assert CONFIRMATION + "## Summary of doc.pdf\n\ndocument summary" in answer
     assert (
         chatter.print_llm_answer.call_args_list[0].kwargs["original_query"]
         == session.query
     )
-    assert "**Answer confidence:**" in answer and "C_final=0.20" in answer
+    assert "**Answer confidence:**" in answer and "| C_heuristic | 0.20 |" in answer
     assert session.file_name is None and session.file_path is None
     history_query = chatter.chatContext.add_chat_turn.call_args.args[1]
     assert history_query == session.query
@@ -2261,7 +2357,7 @@ def test_short_summary_has_explicit_notice_and_zero_confidence(rag, session):
     success, answer = chatter.run(session)
 
     assert success is True
-    assert answer.startswith(CONFIRMATION + "Short answer.")
+    assert CONFIRMATION + "Short answer." in answer
     assert session.answer_confidence_result.score == 0
     chatter.grounder.has_grounded_evidence.assert_not_called()
     rag._mark_sources.assert_not_called()
@@ -2414,7 +2510,7 @@ def test_service_extracts_grounded_document_references():
         "b.md",
     ]
     assert extract(
-        "### Document metadata\n\n- **doc.pdf**\n"
+        "### Sources and metadata\n\n- **doc.pdf**\n"
         "    - FilePath: [D:\\docs\\doc.pdf](http://host/doc)\n"
     ) == [r"D:\docs\doc.pdf"]
     assert extract(CONFIRMATION + "## Summary of doc.pdf") == [r"D:\docs\doc.pdf"]
@@ -2440,6 +2536,39 @@ def test_service_auto_selects_single_indexed_path_from_history(rag, session):
     assert rag.collection.get.call_args.kwargs["where"] == {
         "FileName": {"$eq": "doc.pdf"}
     }
+
+
+def test_service_auto_selects_from_document_metadata_table(rag, session):
+    from Helpers.Helpers import Helpers
+
+    path = r"D:\docs\doc.pdf"
+    metadata = {"FileName": "doc.pdf", "FilePath": path, "Author": "Jane"}
+    block = Helpers().build_document_metadata_md([SimpleNamespace(metadata=metadata)])
+    rag.collection.get.return_value = {"metadatas": [metadata]}
+    messages = [("assistant", "Answer." + block), ("user", "summarize:")]
+
+    selection = ServiceFileSelector(rag, messages).select(_unpinned(session), "")
+
+    assert (selection.status, selection.target) == ("auto", path)
+
+
+def test_service_offers_paths_from_document_metadata_table(rag, session):
+    from Helpers.Helpers import Helpers
+
+    metadata = [
+        {"FileName": "doc.pdf", "FilePath": r"D:\docs\doc.pdf"},
+        {"FileName": "other.pdf", "FilePath": r"D:\docs\other.pdf"},
+    ]
+    block = Helpers().build_document_metadata_md(
+        [SimpleNamespace(metadata=item) for item in metadata]
+    )
+    rag.collection.get.return_value = {"metadatas": metadata}
+    messages = [("assistant", "Answer." + block), ("user", "summarize:")]
+
+    selection = ServiceFileSelector(rag, messages).select(_unpinned(session), "")
+
+    assert selection.status == "choose"
+    assert selection.candidates == tuple(item["FilePath"] for item in metadata)
 
 
 def test_service_does_not_reuse_sources_from_an_older_answer(rag, session):

@@ -94,6 +94,7 @@ class CommandProcessor:
             f"{ORANGE}{rewrite_hint}type {BOLD}summarize: [file name or path]{RESET}{ORANGE} "
             f"(alias: summary:) to summarize a file\n"
             f"  No argument: use the pinned document, or open the path picker if none is pinned.\n"
+            f"{BOLD}flow:{RESET}{ORANGE} show the current flow  ·  "
             f"{BOLD}clear:{RESET}{ORANGE} clear terminal output  ·  b: back to settings\n"
             f"↵ to enter query  ·  ↵↵ to quit RAGChat{RESET}"
         )

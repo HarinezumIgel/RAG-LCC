@@ -14,6 +14,7 @@ from Chat.Query.SubjectQuery import analyze_subject_query, is_subjectless_query
 from Globals.Session import Session
 from Gui.Colors import BRIGHT_BROWN, BROWN, CYAN
 from Helpers.DebugHelper import DebugHelper
+from Orchestrator.FlowVisionalizer import FlowVisionalizer
 
 
 class QueryNormalizer(QueryValidation, QueryExpansion):
@@ -62,6 +63,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
 
     def _detect_raw_query_language(self, mySession: Session, raw_query: str) -> str:
         """Detect and persist the user query language for this turn."""
+        FlowVisionalizer.print_label(mySession, "F02", "started")
         interim: tuple[str, str] | None = getattr(
             mySession, "interim_query_language", None
         )
@@ -179,6 +181,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
                 )
                 self._rewrite_latest_answer(mySession, pre_rewrite_query, input_nlp)
             elif mode != "off":
+                FlowVisionalizer.print_label(mySession, "F06", "started")
                 mySession.query = self.promptRewrite.rewrite(mySession)
 
         rewritten_query: str = mySession.query or ""
@@ -195,7 +198,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
             else "english"
         )
         self._drain_lang_detection_confidence_events(mySession)
-        mySession.rewritten_query = rewritten_query
+        mySession.history_rewrite_output_query = rewritten_query
         mySession.rewrite_language = rewrite_language
 
         return rewrite_language, was_rewritten
@@ -210,6 +213,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
         )
         if previous:
             previous_referents = session.last_topic_referents
+            FlowVisionalizer.print_label(session, "F06", "started")
             candidate = self.promptRewrite.rewrite(session, previous_answer=previous)
             if (
                 candidate != query
@@ -260,6 +264,9 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
                 ),
                 source="query_rewrite",
             )
+            FlowVisionalizer.print_label(
+                mySession, "F07", f"started Lang={target_language}"
+            )
             strict_candidate: str = (
                 self.promptRewrite.rewrite(mySession, strict_language=target_language)
                 or ""
@@ -275,7 +282,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
                 if strict_lang == target_language:
                     strict_accepted = True
                     mySession.query = strict_candidate
-                    mySession.rewritten_query = strict_candidate
+                    mySession.history_rewrite_output_query = strict_candidate
                     mySession.rewrite_language = strict_lang
                     self.pretty.write(
                         "I",
@@ -386,6 +393,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
                     previous_referents = getattr(
                         mySession, "last_topic_referents", None
                     )
+                    FlowVisionalizer.print_label(mySession, "F06", "started")
                     result = (
                         self.promptRewrite.rewrite(mySession, previous_topic=previous)
                         if modifier_fragment
@@ -420,7 +428,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
             else "english"
         )
         self._drain_lang_detection_confidence_events(mySession)
-        mySession.rewritten_query = rewritten
+        mySession.history_rewrite_output_query = rewritten
         mySession.rewrite_language = language
         return language, rewritten != subject
 
@@ -436,6 +444,9 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
             return False
 
         if translator is not None and mySession.query:
+            FlowVisionalizer.print_label(
+                mySession, "F15", f"started Lang={rewrite_language}"
+            )
             translated_after, translated_flag = self._translate_query_to_english(
                 mySession.query,
                 rewrite_language,
@@ -459,25 +470,25 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
         self,
         mySession: Session,
         raw_query_language: str,
-        orig_translated_query_en: str,
+        history_rewrite_input_query: str,
     ) -> None:
         """Emit standardized language-drift debug lines for retrieval stages."""
         self.pretty.write(
             "I",
             "LangDrift",
             f"raw_query_language={raw_query_language}  "
-            f"orig_translated_query_en={orig_translated_query_en!r}",
+            f"history_rewrite_input_query={history_rewrite_input_query!r}",
         )
         self.pretty.write(
             "I",
             "LangDrift",
             f"rewrite_language={mySession.rewrite_language}  "
-            f"rewritten_query={mySession.rewritten_query!r}",
+            f"history_rewrite_output_query={mySession.history_rewrite_output_query!r}",
         )
         self.pretty.write(
             "I",
             "LangDrift",
-            f"post_rewrite_query_en={mySession.post_rewrite_query_en!r}",
+            f"final_retrieval_query={mySession.final_retrieval_query!r}",
         )
 
     def _set_effective_query_metadata(
@@ -515,6 +526,12 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
             color=CYAN,
         )
 
+    def normalize_query(
+        self, mySession: Session, user_query_original: str
+    ) -> tuple[str, list[str]]:
+        """Normalize the user query and return its retrieval query variants."""
+        return self._normalize_query(mySession, user_query_original)
+
     def _normalize_query(
         self, mySession: Session, user_query_original: str
     ) -> tuple[str, list[str]]:
@@ -525,8 +542,8 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
           the original-language user query and store its decision on the session.
           1) Detect raw user language (user_language)
           2) Translate the incoming query when the selected flow requires English
-          3) Run legacy rewriting only if deterministic resolution did not run
-          4) Enforce retrieval language after a legacy rewrite
+          3) Run contextual rewriting only if deterministic resolution did not run
+          4) Enforce retrieval language after contextual rewriting
           5) Generate eligible alternate retrieval queries
 
         Returns (final_query, alternate_queries).
@@ -560,7 +577,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
             # Multilingual embedder/reranker: no translation before or after rewrite.
             translator = None
 
-        # Build the pre-legacy-rewrite retrieval form. When deterministic
+        # Build the contextual rewrite input. When deterministic
         # resolution ran earlier, this form already contains its expansion.
         source_language = raw_query_language
         if getattr(mySession, "subject_reuse_eligible", False) and not native_mode:
@@ -573,7 +590,13 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
                 stage_label="inherited_subject",
             )
             self._drain_lang_detection_confidence_events(mySession)
-        orig_translated_query_en, translated_orig_query = (
+        if bool(
+            translator is not None and raw_query and (source_language != "english")
+        ):
+            FlowVisionalizer.print_label(
+                mySession, "F05", f"started Lang={source_language}"
+            )
+        history_rewrite_input_query, translated_orig_query = (
             self._translate_query_to_english(
                 raw_query,
                 source_language,
@@ -584,13 +607,8 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
         )
         was_translated: bool = translated_orig_query
 
-        mySession.orig_translated_query_en = orig_translated_query_en
-        # Preserve the translated pre-legacy-rewrite form for guardrail legs.
-        # This is the expanded form when deterministic resolution is active,
-        # so those legs do not reintroduce the unresolved original reference.
-        mySession.seed_retrieval_query = orig_translated_query_en
-        mySession.t1_query = orig_translated_query_en
-        mySession.query = orig_translated_query_en
+        mySession.history_rewrite_input_query = history_rewrite_input_query
+        mySession.query = history_rewrite_input_query
 
         deterministic_resolution = (
             getattr(mySession, "referent_resolution", None) is not None
@@ -601,7 +619,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
         if deterministic_resolution:
             rewrite_language = raw_query_language
             was_rewritten = raw_query != user_query_original
-            mySession.rewritten_query = orig_translated_query_en
+            mySession.history_rewrite_output_query = history_rewrite_input_query
             mySession.rewrite_language = rewrite_language
         else:
             rewrite_language, was_rewritten = self._rewrite_query(
@@ -610,7 +628,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
         if native_mode and not deterministic_resolution:
             self._retry_native_rewrite_language(mySession, rewrite_language)
             rewrite_language = mySession.rewrite_language or rewrite_language
-            was_rewritten = mySession.query != orig_translated_query_en or bool(
+            was_rewritten = mySession.query != history_rewrite_input_query or bool(
                 getattr(mySession, "subject_reuse_eligible", False)
             )
         if DebugHelper.check_session(mySession, 3000):
@@ -621,7 +639,7 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
                 color=BROWN,
             )
 
-        # Only a legacy rewrite can introduce post-rewrite language drift.
+        # Only contextual rewriting here can introduce post-rewrite language drift.
         # English flows translate it directly without resolving the subject again.
         translated_post_rewrite = (
             False
@@ -637,15 +655,13 @@ class QueryNormalizer(QueryValidation, QueryExpansion):
         was_translated = translated_post_rewrite or was_translated
 
         final_query: str = mySession.query or ""
-        mySession.post_rewrite_query_en = final_query
         mySession.final_retrieval_query = final_query
-        mySession.t2_query = final_query
 
         if DebugHelper.check_session(mySession, 2900):
             self._log_query_language_drift(
                 mySession,
                 raw_query_language,
-                orig_translated_query_en,
+                history_rewrite_input_query,
             )
 
         self._set_effective_query_metadata(

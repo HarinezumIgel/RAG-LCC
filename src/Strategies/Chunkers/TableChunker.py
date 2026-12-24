@@ -1,12 +1,13 @@
 """Ordered Word/PDF extraction and format-independent table chunking."""
 
+from __future__ import annotations
+
 import re
 import uuid
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from docx.document import Document as WordDocument
-from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 from langchain_core.documents import Document
 from tqdm import tqdm
@@ -20,24 +21,10 @@ from Strategies.Chunkers.HeadingChunker import docx_heading_level
 
 if TYPE_CHECKING:
     from pdfplumber.table import Table as PdfTable
+    from transformers import PreTrainedTokenizerBase
 
 _PdfTextCell: TypeAlias = tuple[str, float, list[dict[str, Any]]]
 _PdfTextCandidate: TypeAlias = tuple[float, float, list[_PdfTextCell]]
-
-
-class TableTokenizer(Protocol):
-    """Only token counting is needed; no callable tokenizer interface."""
-
-    @property
-    def model_max_length(self) -> int: ...
-
-    def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]: ...
-
-
-class _HeaderFlag(Protocol):
-    """Typed XML attribute access absent from python-docx's lxml annotations."""
-
-    def get(self, key: str, default: str) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -69,13 +56,13 @@ class TableChunker:
 
     def __init__(
         self,
-        tokenizer: TableTokenizer,
+        tokenizer: PreTrainedTokenizerBase,
         max_tokens: int,
         *,
         pretty: PrettyWriter | None = None,
     ) -> None:
         self.tokenizer = tokenizer
-        self.max_tokens = min(max_tokens, tokenizer.model_max_length)
+        self.max_tokens = min(max_tokens, tokenizer.model_max_length)  # type: ignore[reportUnknownMemberType,reportUnknownArgumentType]
         self.pretty = pretty or PrettyWriter()
         if self.max_tokens <= 0:
             raise DataProcessingError("Table chunk token budget must be positive.")
@@ -140,17 +127,12 @@ class TableChunker:
                 values.extend([""] * (width - len(values)))
                 rows.append(tuple(values))
                 # python-docx has no public API for repeating header flags.
-                flags = cast(
-                    list[_HeaderFlag],
+                if len(rows) == explicit + 1 and bool(
                     row._tr.xpath(  # type: ignore[reportPrivateUsage]
-                        "w:trPr/w:tblHeader"
-                    ),
-                )
-                flag = flags[0] if flags else None
-                if (
-                    len(rows) == explicit + 1
-                    and flag is not None
-                    and flag.get(qn("w:val"), "true") not in ("0", "false", "off")
+                        "(w:trPr/w:tblHeader)[1]"
+                        "[not(@w:val) or (@w:val != '0' "
+                        "and @w:val != 'false' and @w:val != 'off')]"
+                    )
                 ):
                     explicit += 1
             data = tuple(rows)
@@ -288,7 +270,7 @@ class TableChunker:
                     continue
             runs.append([candidate])
 
-        tables = []
+        tables: list[tuple[tuple[float, float, float, float], DocumentBlock]] = []
         for run in runs:
             # Repeated alignment, rather than a single spaced sentence, signals a table.
             if len(run) < 3:
@@ -342,7 +324,7 @@ class TableChunker:
         blocks: list[DocumentBlock] = []
         table_index = 0
         try:
-            raw_labels = PdfPageChunker._page_labels(PdfReader(file_path))
+            raw_labels = PdfPageChunker._page_labels(PdfReader(file_path))  # type: ignore[reportPrivateUsage]
             labels: dict[int, str] = {}
             with pdfplumber.open(file_path) as pdf:
                 detected: list[
@@ -419,7 +401,7 @@ class TableChunker:
                     1,
                 ):
                     printed = (
-                        PdfPageChunker._detect_printed_label(page.extract_text() or "")
+                        PdfPageChunker._detect_printed_label(page.extract_text() or "")  # type: ignore[reportPrivateUsage]
                         if detect_printed_labels
                         else ""
                     )
@@ -540,7 +522,7 @@ class TableChunker:
 
     def fits(self, text: str) -> bool:
         return (
-            len(self.tokenizer.encode(text, add_special_tokens=True)) <= self.max_tokens
+            len(self.tokenizer.encode(text, add_special_tokens=True)) <= self.max_tokens  # type: ignore[reportUnknownMemberType]
         )
 
     @staticmethod

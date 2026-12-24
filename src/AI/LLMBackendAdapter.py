@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import re
 from abc import ABC, abstractmethod
-from typing import Any, Iterator, cast
+from typing import Any, Callable, Iterator, cast
 
 import requests
 
 from Config.Config import Config
 from Gui.PrettyWriter import PrettyWriter
 from Helpers.Helpers import Helpers
+from Helpers.TLS import tls_diagnostics
 
 
 class LLMBackendAdapter(ABC):
@@ -42,24 +43,36 @@ class LLMBackendAdapter(ABC):
         (get_active_endpoint_args) and older lightweight test doubles that
         only expose get_model_args().
         """
+        args: dict[str, Any] | None = None
         if hasattr(self.helpers, "get_active_endpoint_args"):
             if self.model_role:
                 try:
-                    return self.helpers.get_active_endpoint_args(self.model_role)
+                    args = self.helpers.get_active_endpoint_args(self.model_role)
                 except (TypeError, ValueError):
                     pass  # no per-model slot available: use the generic entry
-            try:
-                return self.helpers.get_active_endpoint_args()
-            except (AttributeError, NotImplementedError, TypeError, ValueError):
-                pass
+            if args is None:
+                try:
+                    args = self.helpers.get_active_endpoint_args()
+                except (AttributeError, NotImplementedError, TypeError, ValueError):
+                    pass
 
-        endpoint = str(self.cfg.get_str("_ACTIVE_ENDPOINT", "ollama")).lower()
-        try:
-            return self.helpers.get_model_args(endpoint, role=f"_{endpoint.upper()}")
-        except TypeError:
-            if endpoint == "vllm":
-                return self.helpers.get_model_args("_ACTIVE_VLLM")
-            return self.helpers.get_model_args("_ACTIVE_OLLAMA")
+        if args is None:
+            endpoint = str(self.cfg.get_str("_ACTIVE_ENDPOINT", "ollama")).lower()
+            try:
+                args = self.helpers.get_model_args(
+                    endpoint, role=f"_{endpoint.upper()}"
+                )
+            except TypeError:
+                if endpoint == "vllm":
+                    args = self.helpers.get_model_args("_ACTIVE_VLLM")
+                else:
+                    args = self.helpers.get_model_args("_ACTIVE_OLLAMA")
+        if "CONNECTION" in args:
+            resolver = getattr(self.helpers, "resolve_connection_args", None)
+            if callable(resolver):
+                return cast(Callable[[dict[str, Any]], dict[str, Any]], resolver)(args)
+            return Helpers(pretty=self.pretty).resolve_connection_args(args)
+        return args
 
     @property
     def base_url(self) -> str:
@@ -172,13 +185,16 @@ class OllamaBackendAdapter(LLMBackendAdapter):
     def get_context_limit(self, model_name: str) -> int | None:
         base_url = self.provider_args.get("BASE_URL", "")
         show_url = base_url.replace("/api/generate", "/api/show")
+        verify = self.provider_args.get("VERIFY_TLS", True)
         try:
-            response = requests.post(
-                show_url,
-                json={"name": model_name},
-                headers=self.headers(),
-                timeout=10,
-            )
+            with tls_diagnostics(self.cfg, self.pretty, show_url, verify):
+                response = requests.post(
+                    show_url,
+                    json={"name": model_name},
+                    headers=self.headers(),
+                    timeout=10,
+                    verify=verify,
+                )
             response.raise_for_status()
             data: dict[str, Any] = response.json()
 
@@ -254,7 +270,12 @@ class VllmBackendAdapter(LLMBackendAdapter):
 
     def iter_chunks(self, response: requests.Response) -> Iterator[Any]:
         request = getattr(response, "request", None)
-        if request is not None and request.method == "POST":
+        content_type = response.headers.get("content-type", "").lower()
+        if (
+            request is not None
+            and request.method == "POST"
+            and not content_type.startswith("text/event-stream")
+        ):
             try:
                 data = response.json()
             except ValueError:
@@ -333,11 +354,17 @@ class VllmBackendAdapter(LLMBackendAdapter):
         # Derive /v1/models base from /v1/chat/completions
         models_base = base_url.replace("/chat/completions", "/models")
         headers = self.headers()
+        verify = self.provider_args.get("VERIFY_TLS", True)
         try:
             # Primary: individual model endpoint (/v1/models/{model_id})
-            resp = requests.get(
-                f"{models_base}/{model_name}", headers=headers, timeout=10
-            )
+            model_url = f"{models_base}/{model_name}"
+            with tls_diagnostics(self.cfg, self.pretty, model_url, verify):
+                resp = requests.get(
+                    model_url,
+                    headers=headers,
+                    timeout=10,
+                    verify=verify,
+                )
             if resp.status_code == 200:
                 data: dict[str, Any] = resp.json()
                 max_len = data.get("max_model_len")
@@ -345,7 +372,13 @@ class VllmBackendAdapter(LLMBackendAdapter):
                     return int(max_len)
             # Fallback: list endpoint (/v1/models) — handles names with slashes that
             # may be mis-routed as path segments by some HTTP stacks
-            resp = requests.get(models_base, headers=headers, timeout=10)
+            with tls_diagnostics(self.cfg, self.pretty, models_base, verify):
+                resp = requests.get(
+                    models_base,
+                    headers=headers,
+                    timeout=10,
+                    verify=verify,
+                )
             resp.raise_for_status()
             listing: dict[str, Any] = resp.json()
             entries: list[Any] = listing.get("data", [])
@@ -382,7 +415,13 @@ class VllmBackendAdapter(LLMBackendAdapter):
                 f"/v1/models did not yield max_model_len for {model_name!r}; "
                 f"retrying via LiteLLM /model/info endpoint",
             )
-            info_resp = requests.get(model_info_url, headers=headers, timeout=10)
+            with tls_diagnostics(self.cfg, self.pretty, model_info_url, verify):
+                info_resp = requests.get(
+                    model_info_url,
+                    headers=headers,
+                    timeout=10,
+                    verify=verify,
+                )
             if info_resp.status_code == 200:
                 info_data: dict[str, Any] = info_resp.json()
                 for item in info_data.get("data", []):

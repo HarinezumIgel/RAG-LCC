@@ -2,6 +2,7 @@
 import os
 # Standard library imports
 import re
+import shutil
 from typing import Any, List
 
 from InquirerPy import inquirer as _inquirer  # type: ignore[attr-defined]
@@ -9,25 +10,21 @@ from InquirerPy import inquirer as _inquirer  # type: ignore[attr-defined]
 inquirer: Any = _inquirer
 from InquirerPy.base.control import Choice  # type: ignore[attr-defined]
 from InquirerPy.validator import ValidationError  # type: ignore[attr-defined]
+from rich.console import Console
+from rich.text import Text
 
 from AI.TokenBudget import TokenBudget
 from Chat.ContextSummarizer import ContextSummarizer
-from Chat.Query.QueryCommandMetadata import (_ASK_DIRECT_VALUE_TOKENS,
-                                             _FLOW_SWITCH_TO_SESSION_ATTR,
-                                             _FRIENDLY_TOKEN_MAP,
-                                             _PARSER_ONLY_TOKENS,
-                                             _SET_DIRECT_VALUE_TOKENS,
-                                             _SETTINGS_LAYOUT)
 from Chat.Query.QueryCommandMetadata import COMMAND_SPECS as _COMMAND_SPECS
 from Chat.Query.QueryCommandMetadata import EXTRA_TOKENS
 from Chat.Query.QueryRewriteMode import resolve_rewrite_mode
 from Chat.Query.ReferentResolver import ReferentResolver
-from Chat.QueryPartsProtocol import QueryPartsContext
 from Chat.QuerySettingsPresenter import QuerySettingsPresenter
 from Chat.RAGChatImpl import RAGChatImpl
 from Chat.SessionSettingsApplier import SessionSettingsApplier
 from Commons.SingletonMixin import SingletonMixin
 from Config.Config import Config
+from Configuration.Config_QueryCommand import QUERY_COMMAND_CONFIG
 from Globals.Session import Session
 from Gui.CollectionPicker import CollectionPicker
 from Gui.FileList import FileList
@@ -51,7 +48,7 @@ class Cmd:
 
 
 class QuerySettingsPicker:
-    def _pick_file(self: QueryPartsContext, session: Session, mode: str) -> bool:
+    def _pick_file(self: Any, session: Session, mode: str) -> bool:
         store = f"{session.collection_name}_{session.chat_name}"
         entries = self.fileList.select(store, "File")
         if not entries:
@@ -63,7 +60,7 @@ class QuerySettingsPicker:
         session.file_path_select = mode
         return True
 
-    def _pick_debug_mode(self: QueryPartsContext, level: int) -> str:
+    def _pick_debug_mode(self: Any, level: int) -> str:
         return pick_value(
             inquirer,
             message="Choose comparison mode (level 0 is silent):",
@@ -84,7 +81,7 @@ class QuerySettingsPicker:
             default=self.session.debug_mode or "le",
         )
 
-    def _ask_value(self: QueryPartsContext, tok: str):
+    def _ask_value(self: Any, tok: str):
         s = self.session
         spec = self.COMMAND_SPECS.get(tok, {})
 
@@ -128,9 +125,19 @@ class QuerySettingsPicker:
             self._read_and_apply_value(tok, str(choice), from_interactive=True)
             return
 
-        if tok.startswith("enable_") and hasattr(s, tok):
+        if tok in (
+            "rerank",
+            "flow_visualizer",
+            "indexed_queries_alternatives",
+            "rerank_low_score_fallback",
+        ) or (tok.startswith("enable_") and hasattr(s, tok)):
             current_value = getattr(s, tok, None)
-            default_enabled = True if current_value is None else bool(current_value)
+            default_enabled = (
+                bool(self.session_values()[tok])
+                if current_value is None
+                and tok in ("indexed_queries_alternatives", "rerank_low_score_fallback")
+                else True if current_value is None else bool(current_value)
+            )
             enabled = pick_value(
                 inquirer,
                 message=f"Set {tok}:",
@@ -141,8 +148,6 @@ class QuerySettingsPicker:
                 default=0 if default_enabled else 1,
             )
             setattr(s, tok, bool(enabled))
-            if tok == "enable_rerank":
-                s.rerank = bool(enabled)
             return
 
         if mode == "metadata":
@@ -180,37 +185,16 @@ class QuerySettingsPicker:
                 message="Choose orchestration flow:",
                 choices=self._orchestration_flow_choices(),
                 default=s.orchestrator_flow or self._default_orchestration_flow(),
+                multiline=True,
+                max_height="100%",
             )
             self.applyOrchestrationFlowDefaults(choice)
             return
 
-        if tok == "force_retrieve_mode":
-            allowed_modes: list[str] = [
-                str(item).strip().upper()
-                for item in self.cfg.get_list("_ALLOWED_RETRIEVE_MODES")
-                if str(item).strip()
-            ]
-            if not allowed_modes:
-                print("⚠ No retrieve modes configured in _ALLOWED_RETRIEVE_MODES")
-                return
-            current_mode = (
-                str(getattr(s, "force_retrieve_mode", "") or "").strip().upper()
-            )
-            choice = pick_value(
-                inquirer,
-                message="Choose force_retrieve_mode:",
-                choices=allowed_modes,
-                default=(
-                    current_mode if current_mode in allowed_modes else allowed_modes[0]
-                ),
-            )
-            self._read_and_apply_value(tok, str(choice), from_interactive=True)
-            return
-
         if tok in (
-            "main_query_source",
-            "secondary_query_source",
-            "rerank_query_source",
+            "main_retrieval_query_source",
+            "secondary_guardrail_query_source",
+            "reranking_query_source",
         ):
             allowed_sources: list[str] = FlowConfig.allowed_query_sources(self.cfg)
             current_source = str(getattr(s, tok, "") or "").strip().upper()
@@ -452,13 +436,13 @@ class QueryParts(
 ):
 
     COMMAND_SPECS = _COMMAND_SPECS
-    _FLOW_SWITCH_TO_SESSION_ATTR = _FLOW_SWITCH_TO_SESSION_ATTR
-    _FRIENDLY_TOKEN_MAP = _FRIENDLY_TOKEN_MAP
-    _PARSER_ONLY_TOKENS = _PARSER_ONLY_TOKENS
+    _FLOW_SWITCH_TO_SESSION_ATTR = QUERY_COMMAND_CONFIG.flow_switch_to_session_attr
+    _FRIENDLY_TOKEN_MAP = QUERY_COMMAND_CONFIG.friendly_token_map
+    _PARSER_ONLY_TOKENS = QUERY_COMMAND_CONFIG.parser_only_tokens
     EXTRA_TOKENS = EXTRA_TOKENS
-    _ASK_DIRECT_VALUE_TOKENS = _ASK_DIRECT_VALUE_TOKENS
-    _SET_DIRECT_VALUE_TOKENS = _SET_DIRECT_VALUE_TOKENS
-    _SETTINGS_LAYOUT = _SETTINGS_LAYOUT
+    _ASK_DIRECT_VALUE_TOKENS = QUERY_COMMAND_CONFIG.ask_direct_value_tokens
+    _SET_DIRECT_VALUE_TOKENS = QUERY_COMMAND_CONFIG.set_direct_value_tokens
+    _SETTINGS_LAYOUT = QUERY_COMMAND_CONFIG.settings_layout
 
     def __new__(cls, *args: Any, **kwargs: Any) -> "QueryParts":
         return SingletonMixin.__new__(cls)
@@ -540,11 +524,17 @@ class QueryParts(
     def _orchestration_flow_choices(self) -> list[Any]:
         flow_map = FlowConfig.load_flow_map(self.cfg)
         choices: list[Any] = []
+        width = max(1, shutil.get_terminal_size().columns - 4)
+        console = Console(width=width)
         for flow_name in self.allowed_orchestration_flows:
             explanation = str(
                 flow_map.get(flow_name, {}).get("explanation", "")
             ).strip()
             label = f"{flow_name} — {explanation}" if explanation else flow_name
+            lines = Text(label).wrap(console, width, overflow="fold")
+            label = "\n".join(
+                ("  " if index else "") + line.plain for index, line in enumerate(lines)
+            )
             choices.append(Choice(name=label, value=flow_name))
         return choices
 
@@ -629,19 +619,20 @@ class QueryParts(
 
     def apply(self, cmd: Cmd):
         """Apply a parsed settings command."""
+        tok = self._normalize_token(cmd.token)
         if cmd.op == "?":
-            if cmd.token == "show":
+            if tok == "show":
                 self.print_values()
                 return
-            return self._show(cmd.token)
+            return self._show(tok)
         if cmd.op == "=":
-            return self._set(cmd.token, cmd.payload)
+            return self._set(tok, cmd.payload)
         if cmd.op == "!":
-            return self._ask(cmd.token)
+            return self._ask(tok)
         if cmd.op == "-":
-            return self._clear(cmd.token)
+            return self._clear(tok)
         if cmd.op == "*":
-            return self._defaults(cmd.token, cmd.payload)
+            return self._defaults(tok, cmd.payload)
 
     # ——— Showing current values ———
 
@@ -676,6 +667,10 @@ class QueryParts(
 
         if tok == "enable_query_rewrite":
             print(f"[query_rewrite] {resolve_rewrite_mode(self.cfg, s)}")
+            return
+        if tok in ("indexed_queries_alternatives", "rerank_low_score_fallback"):
+            source = "config" if getattr(s, tok) is None else "session"
+            print(f"[{tok}] {self.session_values()[tok]} ({source})")
             return
         if tok.startswith("enable_") and hasattr(s, tok):
             print(f"[{tok}] {getattr(s, tok)}")
@@ -811,6 +806,8 @@ class QueryParts(
                             inquirer,
                             message="Choose orchestration flow defaults:",
                             choices=self._orchestration_flow_choices(),
+                            multiline=True,
+                            max_height="100%",
                             default=(
                                 current_flow
                                 if current_flow in self.allowed_orchestration_flows
@@ -873,13 +870,13 @@ class QueryParts(
             "orig_lang_vector": "Run the original-language vector retrieval leg.",
             "vector_alternates": "Enable MultiQuery alternate fanout for vector retrieval.",
             "vector": "Enable the vector local retriever leg.",
+            "hyde": "Enable hypothetical-document vector retrieval; generated text is not evidence.",
             "bm25": "Enable the BM25 local retriever leg.",
             "graph": "Enable the graph local retriever leg.",
             "regex": "Enable the regex local retriever leg.",
             "query_rewrite": "Choose salient, salient_fallback, last_answer or off; true/false remain supported.",
             "keyword_action_splitter": "Split local retrieval needs/keywords from answer operations; web and history stay unchanged.",
             "pronoun_subst": "Enable pronoun referent substitution during rewriting.",
-            "rerank_stage": "Set baseline reranking; the session rerank switch can override it per turn.",
             "low_score_fallback": "Allow low-score reranking fallback to retrieval order.",
             "low_recall_rescue": "Rescue query-overlap local chunks when hits are sparse; reserve the best retrieval-ranked table if no table survived.",
             "grounding": "Enable answer grounding and visual marking.",

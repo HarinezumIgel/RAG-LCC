@@ -13,7 +13,7 @@ from Orchestrator.OrchestratorTypes import (OrchestrationFlowProfile,
 class OrchestratorOverrides:
     """Resolve flow baselines and apply session/CLI override precedence."""
 
-    _DEFAULT_QUERY_SOURCE = FlowConfig.DEFAULT_MAIN_QUERY_SOURCE
+    _DEFAULT_QUERY_SOURCE = FlowConfig.DEFAULT_MAIN_RETRIEVAL_QUERY_SOURCE
 
     # Profile field -> flow config key (derived from the shared mapping).
     _FLOW_PROFILE_CONFIG_KEYS: dict[str, str] = {
@@ -28,18 +28,11 @@ class OrchestratorOverrides:
     )
 
     def __init__(self, rag_chat_impl: Any) -> None:
+        """Bind flow resolution and configuration access to the chat instance."""
         self._rag_chat_impl = rag_chat_impl
 
-    def cfg_get_list(self, key: str, default: list[Any]) -> list[Any]:
-        cfg = getattr(self._rag_chat_impl, "cfg", None)
-        if cfg is None or not hasattr(cfg, "get_list"):
-            return list(default)
-        try:
-            return cast(list[Any], cfg.get_list(key, default))
-        except Exception:
-            return list(default)
-
     def cfg_get_dict(self, key: str, default: dict[str, Any]) -> dict[str, Any]:
+        """Read a config dictionary, copying the fallback if unavailable."""
         cfg = getattr(self._rag_chat_impl, "cfg", None)
         if cfg is None or not hasattr(cfg, "get_dict"):
             return dict(default)
@@ -49,6 +42,7 @@ class OrchestratorOverrides:
             return dict(default)
 
     def cfg_get_str(self, key: str, default: str) -> str:
+        """Read a config string or return its fallback when unavailable."""
         cfg = getattr(self._rag_chat_impl, "cfg", None)
         if cfg is None or not hasattr(cfg, "get_str"):
             return default
@@ -60,12 +54,11 @@ class OrchestratorOverrides:
 
     @property
     def _cfg(self) -> Any:
+        """Expose the chat instance's configuration for flow resolution."""
         return getattr(self._rag_chat_impl, "cfg", None)
 
-    def cfg_get_allowed_retrieve_modes(self) -> set[str]:
-        return FlowConfig.allowed_retrieve_modes(self._cfg)
-
     def cfg_get_allowed_query_sources(self) -> list[str]:
+        """Return the query sources allowed by the active configuration."""
         return FlowConfig.allowed_query_sources(self._cfg)
 
     def resolve_orchestration_flow_profile(
@@ -80,32 +73,21 @@ class OrchestratorOverrides:
         )
         profile_raw = flow_map.get(selected, {})
 
-        retrieve_mode_override = FlowConfig.normalize_name(
-            profile_raw.get("force_retrieve_mode", "")
-        )
-        allowed_modes = self.cfg_get_allowed_retrieve_modes()
-        if (
-            retrieve_mode_override
-            and allowed_modes
-            and retrieve_mode_override not in allowed_modes
-        ):
-            retrieve_mode_override = ""
-
         allowed_sources = self.cfg_get_allowed_query_sources()
         primary_source = FlowConfig.normalize_query_source(
-            profile_raw.get("main_query_source"),
+            profile_raw.get("main_retrieval_query_source"),
             allowed_sources,
-            FlowConfig.DEFAULT_MAIN_QUERY_SOURCE,
+            FlowConfig.DEFAULT_MAIN_RETRIEVAL_QUERY_SOURCE,
         )
         guardrail_source = FlowConfig.normalize_query_source(
-            profile_raw.get("secondary_query_source"),
+            profile_raw.get("secondary_guardrail_query_source"),
             allowed_sources,
-            FlowConfig.DEFAULT_SECONDARY_QUERY_SOURCE,
+            FlowConfig.DEFAULT_SECONDARY_GUARDRAIL_QUERY_SOURCE,
         )
         rerank_source = FlowConfig.normalize_query_source(
-            profile_raw.get("rerank_query_source"),
+            profile_raw.get("reranking_query_source"),
             allowed_sources,
-            FlowConfig.DEFAULT_RERANK_QUERY_SOURCE,
+            FlowConfig.DEFAULT_RERANKING_QUERY_SOURCE,
         )
         language_mode = (
             FlowConfig.normalize_retrieval_language(
@@ -116,7 +98,9 @@ class OrchestratorOverrides:
 
         # A missing on/off key counts as enabled (documented in Config_Orchestrator).
         switch_defaults = {
-            field_name: bool(profile_raw.get(config_key, True))
+            field_name: bool(
+                profile_raw.get(config_key, FlowConfig.flow_switch_default(config_key))
+            )
             for field_name, config_key in self._FLOW_PROFILE_CONFIG_KEYS.items()
         }
         switch_defaults["enable_keyword_action_splitter"] = bool(
@@ -125,13 +109,12 @@ class OrchestratorOverrides:
 
         resolved_profile = OrchestrationFlowProfile(
             name=selected,
-            retrieve_mode_override=retrieve_mode_override,
-            primary_query_source=primary_source,
-            guardrail_query_source=guardrail_source,
+            main_retrieval_query_source=primary_source,
+            secondary_guardrail_query_source=guardrail_source,
             confidence_evaluation=QualityDimensionEvaluator.validate_mode(
                 profile_raw.get("confidence_evaluation", "both")
             ),
-            rerank_query_source=rerank_source,
+            reranking_query_source=rerank_source,
             retrieval_language_mode=language_mode,
             explanation=profile_raw.get("explanation", ""),
             **switch_defaults,
@@ -154,37 +137,34 @@ class OrchestratorOverrides:
                 QualityDimensionEvaluator.validate_mode(confidence_mode)
             )
         for field_name in self._FLOW_SWITCH_FIELDS:
-            session_value = getattr(mySession, field_name, None)
+            session_attr = "rerank" if field_name == "enable_rerank" else field_name
+            session_value = getattr(mySession, session_attr, None)
             if session_value is None:
                 continue
             overrides[field_name] = bool(session_value)
 
-        session_mode = (
-            str(getattr(mySession, "force_retrieve_mode", "") or "").strip().upper()
-        )
-        if session_mode:
-            allowed_modes = self.cfg_get_allowed_retrieve_modes()
-            if not allowed_modes or session_mode in allowed_modes:
-                overrides["retrieve_mode_override"] = session_mode
-
         allowed_sources = self.cfg_get_allowed_query_sources()
         session_primary_source = (
-            str(getattr(mySession, "main_query_source", "") or "").strip().upper()
+            str(getattr(mySession, "main_retrieval_query_source", "") or "")
+            .strip()
+            .upper()
         )
         if session_primary_source and session_primary_source in allowed_sources:
-            overrides["primary_query_source"] = session_primary_source
+            overrides["main_retrieval_query_source"] = session_primary_source
 
         session_secondary_source = (
-            str(getattr(mySession, "secondary_query_source", "") or "").strip().upper()
+            str(getattr(mySession, "secondary_guardrail_query_source", "") or "")
+            .strip()
+            .upper()
         )
         if session_secondary_source and session_secondary_source in allowed_sources:
-            overrides["guardrail_query_source"] = session_secondary_source
+            overrides["secondary_guardrail_query_source"] = session_secondary_source
 
         session_rerank_source = FlowConfig.normalize_name(
-            getattr(mySession, "rerank_query_source", "")
+            getattr(mySession, "reranking_query_source", "")
         )
         if session_rerank_source and session_rerank_source in allowed_sources:
-            overrides["rerank_query_source"] = session_rerank_source
+            overrides["reranking_query_source"] = session_rerank_source
 
         session_language = FlowConfig.normalize_retrieval_language(
             getattr(mySession, "retrieval_language_override", None)
@@ -196,32 +176,6 @@ class OrchestratorOverrides:
             return flow_profile
         return replace(flow_profile, **overrides)
 
-    @staticmethod
-    def narrow_retrievers_for_mode(
-        flow_profile: OrchestrationFlowProfile,
-        retrieve_mode: str | None,
-    ) -> OrchestrationFlowProfile:
-        """Limit local retrievers to an explicitly forced retrieve mode.
-
-        Only an explicit force_retrieve_mode (flow or session) narrows; the
-        plain session retrieve_mode never does.  ALL/WEB leave the run_*
-        switches unchanged (WEB skips local retrieval elsewhere).
-        """
-        if not flow_profile.retrieve_mode_override:
-            return flow_profile
-        if not FlowConfig.narrows_local_retrievers(retrieve_mode):
-            return flow_profile
-        vector, bm25, graph, regex = FlowConfig.mode_flags_for_local_retrievers(
-            retrieve_mode
-        )
-        return replace(
-            flow_profile,
-            enable_vector_retriever=flow_profile.enable_vector_retriever and vector,
-            enable_bm25_retriever=flow_profile.enable_bm25_retriever and bm25,
-            enable_graph_retriever=flow_profile.enable_graph_retriever and graph,
-            enable_regex_retriever=flow_profile.enable_regex_retriever and regex,
-        )
-
     def query_from_source(
         self,
         mySession: Session,
@@ -232,7 +186,7 @@ class OrchestratorOverrides:
         """Resolve query text from a configured source selector."""
         source = str(source_name or self._DEFAULT_QUERY_SOURCE).strip().upper()
         if source == "TRANSLATED_QUERY":
-            candidate = plan.orig_translated_query_en
+            candidate = plan.flow_translation_source_query
         elif source == "ORIGINAL_QUERY":
             if getattr(mySession, "keyword_action_split", None) is not None:
                 candidate = getattr(mySession, "resolved_subject_query", None)
@@ -243,28 +197,12 @@ class OrchestratorOverrides:
                     or plan.user_query_original
                 )
         else:
-            candidate = plan.bm25_query
+            candidate = plan.main_retrieval_query
 
         query_text = str(candidate or "").strip()
         if query_text:
             return query_text
-        return str(plan.bm25_query or "")
-
-    def resolve_retrieve_mode_for_flow(
-        self,
-        *,
-        default_retrieve_mode: str,
-        flow_profile: OrchestrationFlowProfile,
-    ) -> str:
-        """Resolve effective retrieve_mode for this turn."""
-        override = str(flow_profile.retrieve_mode_override or "").strip().upper()
-        if not override:
-            return str(default_retrieve_mode or "VECTOR").upper()
-
-        allowed_modes = self.cfg_get_allowed_retrieve_modes()
-        if allowed_modes and override not in allowed_modes:
-            return str(default_retrieve_mode or "VECTOR").upper()
-        return override
+        return str(plan.main_retrieval_query or "")
 
     def resolve_grounding_cli_contradiction(
         self,
@@ -295,7 +233,7 @@ class OrchestratorOverrides:
         rerank_raw = getattr(mySession, "rerank", None)
         # When rerank is unset on the session, inherit flow baseline.
         rerank_enabled = bool(flow_enabled) if rerank_raw is None else bool(rerank_raw)
-        effective_enabled = bool(flow_enabled and rerank_enabled)
+        effective_enabled = rerank_enabled
 
         if flow_enabled == rerank_enabled:
             return False, effective_enabled, None, None
@@ -317,20 +255,9 @@ class OrchestratorOverrides:
     ) -> None:
         """Persist per-flow toggles on the session object."""
         for field_name in cls._FLOW_SWITCH_FIELDS:
-            setattr(mySession, field_name, bool(getattr(flow_profile, field_name)))
+            session_attr = "rerank" if field_name == "enable_rerank" else field_name
+            setattr(mySession, session_attr, bool(getattr(flow_profile, field_name)))
 
-        rerank_raw = getattr(mySession, "rerank", None)
-        rerank_enabled = True if rerank_raw is None else bool(rerank_raw)
-        mySession.enable_low_score_fallback = bool(  # type: ignore[attr-defined]
-            flow_profile.enable_low_score_fallback
-            and flow_profile.enable_rerank
-            and rerank_enabled
-        )
-        mySession.enable_low_recall_rescue = bool(  # type: ignore[attr-defined]
-            flow_profile.enable_low_recall_rescue
-            and flow_profile.enable_rerank
-            and rerank_enabled
-        )
         mySession.enable_grounding = bool(flow_profile.enable_grounding)  # type: ignore[attr-defined]
         mySession.retrieval_language_mode = str(  # type: ignore[attr-defined]
             getattr(flow_profile, "retrieval_language_mode", "ENGLISH") or "ENGLISH"
@@ -356,13 +283,14 @@ class OrchestratorOverrides:
         plan: RetrievalPlan,
         flow_profile: OrchestrationFlowProfile,
     ) -> None:
+        """Set a session rerank override when the selected flow requires one."""
         # None preserves the reranker's legacy fallback to the normalized query.
-        mySession.rerank_query = (
+        mySession.reranking_query = (
             None
-            if flow_profile.rerank_query_source == "REWRITTEN_QUERY"
+            if flow_profile.reranking_query_source == "REWRITTEN_QUERY"
             else self.query_from_source(
                 mySession,
                 plan=plan,
-                source_name=flow_profile.rerank_query_source,
+                source_name=flow_profile.reranking_query_source,
             )
         )

@@ -2,6 +2,7 @@
 import ntpath
 import os
 import threading
+from collections.abc import Callable
 # ── Standard Library Imports ──
 from typing import Any, Sequence, Tuple
 
@@ -33,12 +34,16 @@ from Gui.PrettyWriter import PrettyWriter
 from Helpers.ChromaDBHelper import ChromaDBHelper
 from Helpers.ConfidenceLogger import ConfidenceLogger
 from Helpers.FileUtils import FileUtils
-from Helpers.Helpers import (Helpers, align_retriever_sources_for_print,
-                             truncate_for_print)
+from Helpers.Helpers import (RETRIEVAL_TEXT_PREVIEW_LENGTH,
+                             RETRIEVER_SOURCES_COLUMN_WIDTH, Helpers,
+                             align_retriever_sources_for_print,
+                             chunk_id_for_print, colorize_retriever_sources,
+                             retrieval_text_preview, write_retriever_legend)
 from Helpers.PerfLogger import PerfLogger
 from Orchestrator.Orchestrator import Orchestrator
 from Retrievers.BM25Retriever import BM25Retriever
 from Retrievers.GraphRetriever import GraphRetriever
+from Retrievers.HyDE import HyDE
 from Retrievers.RegexRetriever import RegexRetriever
 from Retrievers.RetrieverProtocol import RetrieverProtocol
 from Retrievers.WebPreFilter import WebPreFilter
@@ -51,6 +56,7 @@ _CHAT_COMMANDS: tuple[str, ...] = (
     "newtopic:",
     "summarize:",
     "summary:",
+    "flow:",
 )
 
 
@@ -71,6 +77,7 @@ class RAGChatImpl(
         pretty: "PrettyWriter | None" = None,
         helpers: "Helpers | None" = None,
     ) -> None:
+        """Initialize retrieval services and wire the orchestration pipeline."""
         if self._initialized:
             return
         self._initialized = True
@@ -114,6 +121,7 @@ class RAGChatImpl(
         self.regex_retriever: RegexRetriever = RegexRetriever()
         self.web_retriever: WebRetriever = WebRetriever()
         self.perf_logger: PerfLogger = PerfLogger()
+        self.hyde_retriever: HyDE = HyDE(self)
         self.web_pre_filter: WebPreFilter = WebPreFilter(
             cfg=self.cfg, embedder=self.embedder, pretty=self.pretty
         )
@@ -154,7 +162,16 @@ class RAGChatImpl(
         with self._lock:
             return self._set_vector_store(mySession)
 
+    def set_vector_store_for_retrieval(self, mySession: Session) -> bool:
+        """Set up the store while the retrieval caller holds the lock."""
+        return self._set_vector_store(mySession)
+
+    def prepare_session(self, mySession: Session) -> str:
+        """Prepare the session for retrieval and return its original query."""
+        return self._prepare_session(mySession)
+
     def _set_vector_store(self, mySession: Session) -> bool:
+        """Select and initialize the vector store for the session collection."""
         self.collection_name, self.persist_directory = (
             self.chromaDBHelper.change_chroma_collection(
                 mySession.collection_name, True
@@ -176,13 +193,13 @@ class RAGChatImpl(
             self.pretty.write("E", "Collection", msg, color=RED)
             raise CollectionNotFoundError(msg)
 
-        local_retrievers: list[tuple[str, RetrieverProtocol]] = [
-            ("BM25", self.bm25_retriever),
-            ("Graph", self.graph_retriever),
-            ("Regex", self.regex_retriever),
+        local_retrievers: list[tuple[str, RetrieverProtocol, Callable[[str], str]]] = [
+            ("BM25", self.bm25_retriever, self.bm25_retriever.get_bm25_dir),
+            ("Graph", self.graph_retriever, self.graph_retriever.get_graph_dir),
+            ("Regex", self.regex_retriever, self.regex_retriever.get_regex_dir),
         ]
-        for label, retriever in local_retrievers:
-            index_dir = retriever.get_index_dir(self.collection_name)
+        for label, retriever, directory_for_collection in local_retrievers:
+            index_dir = directory_for_collection(self.collection_name)
             index_filename = str(getattr(retriever, "INDEX_FILENAME", "")).strip()
             if not index_filename:
                 msg = (
@@ -218,7 +235,9 @@ class RAGChatImpl(
         )
         return True
 
-    def _print_chroma_debug(self, docs: Sequence[Any]) -> None:
+    def _print_chroma_debug(
+        self, docs: Sequence[Any], *, channel: str = "Chroma"
+    ) -> None:
         """
         Prints a table of chroma stats for each doc when DEBUG is enabled.
         docs: a sequence of objects with doc.metadata containing:
@@ -232,19 +251,27 @@ class RAGChatImpl(
         #    return
 
         # column formats: add position column first
-        header = "{:>6}  {:>12}  {:>9}  {:>8}  {:>24}   {}"
-        row = "{:>6}  {:>12.4f}  {:>9.4f}  {:>8.4f}  {:>24}   {}"
+        header = f"{{:>6}}  {{:>12}}  {{:>9}}  {{:>8}}  {{:>{RETRIEVER_SOURCES_COLUMN_WIDTH}}}   {{:<40}}  {{}}"
+        row = f"{{:>6}}  {{:>12.4f}}  {{:>9.4f}}  {{:>8.4f}}  {{:>{RETRIEVER_SOURCES_COLUMN_WIDTH}}}   {{:<40}}  {{}}"
 
         # print header + separator once
+        write_retriever_legend(self.pretty, channel, "D")
+        header_text = header.format(
+            "Pos",
+            "ChromaScore",
+            "ChromaSim",
+            "Distance",
+            "Retrievers",
+            "File",
+            "Chunk ID",
+        )
         self.pretty.write(
             "D",
-            "Chroma",
-            header.format(
-                "Pos", "ChromaScore", "ChromaSim", "Distance", "Retrievers", "File"
-            ),
+            channel,
+            header_text,
             color=CYAN,
         )
-        self.pretty.write("D", "Chroma", "-" * 90, color=CYAN)
+        self.pretty.write("D", channel, "-" * len(header_text), color=CYAN)
 
         # print one row per doc
         for i, doc in enumerate(docs, start=1):
@@ -253,12 +280,15 @@ class RAGChatImpl(
             sim: Any = md.get("chroma_sim", 0.0)
             dist: Any = md.get("dist", sim)
             sources: str = align_retriever_sources_for_print(
-                str(md.get("retriever_sources", "")), 24
+                str(md.get("retriever_sources", ""))
             )
-            fn: Any = md.get("FileName", "<unknown>")
+            fn = str(md.get("FileName", "<unknown>"))
 
             self.pretty.write(
-                "D", "Chroma", row.format(i, score, sim, dist, sources, fn)
+                "D",
+                channel,
+                row.format(i, score, sim, dist, sources, fn, chunk_id_for_print(doc)),
+                display_formatter=colorize_retriever_sources,
             )
 
     def retrieve(self, mySession: Session) -> Tuple[str, int]:
@@ -267,19 +297,26 @@ class RAGChatImpl(
             return self._retrieve(mySession)
 
     def _retrieve(self, mySession: Session) -> Tuple[str, int]:
+        """Delegate a retrieval turn to the orchestrator."""
         return self.orchestrator.run(mySession)
 
     @staticmethod
     def parse_chat_command(query: str) -> tuple[str, str]:
+        """Split a recognized in-chat command prefix from its argument."""
         query = query.strip()
         for prefix in _CHAT_COMMANDS:
             if query.lower().startswith(prefix):
-                command = "summarize" if prefix in ("summarize:", "summary:") else "new"
+                command = (
+                    "summarize"
+                    if prefix in ("summarize:", "summary:")
+                    else "flow" if prefix == "flow:" else "new"
+                )
                 return command, query[len(prefix) :].strip()
         return "", query
 
     @staticmethod
     def summary_selection_warning(session: Session, target: str = "") -> str | None:
+        """Explain when a summary request lacks a selected or named document."""
         if target.strip() or (
             (session.file_name or session.file_path)
             and session.file_name != "Chat Context"
@@ -546,52 +583,62 @@ class RAGChatImpl(
         file_key: str,
     ) -> None:
         """Print a standard single-score retriever debug table."""
-        header = "{:>6}  {:>12}  {:>24}   {}"
-        row = "{:>6}  {:>12.4f}  {:>24}   {}"
+        header = f"{{:>6}}  {{:>12}}  {{:>{RETRIEVER_SOURCES_COLUMN_WIDTH}}}   {{:<40}}  {{}}"
+        row = f"{{:>6}}  {{:>12.4f}}  {{:>{RETRIEVER_SOURCES_COLUMN_WIDTH}}}   {{:<40}}  {{}}"
+        write_retriever_legend(self.pretty, channel, "D")
+        header_text = header.format(
+            "Pos", score_header, "Retrievers", file_header, "Chunk ID"
+        )
         self.pretty.write(
             "D",
             channel,
-            header.format("Pos", score_header, "Retrievers", file_header),
+            header_text,
             color=CYAN,
         )
-        self.pretty.write("D", channel, "-" * 71, color=CYAN)
+        self.pretty.write("D", channel, "-" * len(header_text), color=CYAN)
         for i, doc in enumerate(docs[:20], start=1):
             score = doc.metadata.get(score_key, 0.0)
             sources = align_retriever_sources_for_print(
-                str(doc.metadata.get("retriever_sources", "")), 24
+                str(doc.metadata.get("retriever_sources", ""))
             )
-            file_value = doc.metadata.get(file_key, "<unknown>")
+            file_value = str(doc.metadata.get(file_key, "<unknown>"))
             self.pretty.write(
                 "D",
                 channel,
-                row.format(i, score, sources, file_value),
+                row.format(i, score, sources, file_value, chunk_id_for_print(doc)),
+                display_formatter=colorize_retriever_sources,
             )
 
     def _print_regex_debug(self, docs: list[Any]) -> None:
         """Print regex retrieval debug table (shown at debug_level >= 3000)."""
-        header = "{:>6}  {:>12}  {:>8}  {:>8}  {:>24}   {}"
-        row = "{:>6}  {:>12.4f}  {:>8}  {:>8}  {:>24}   {}"
+        header = f"{{:>6}}  {{:>12}}  {{:>8}}  {{:>8}}  {{:>{RETRIEVER_SOURCES_COLUMN_WIDTH}}}   {{:<40}}  {{}}"
+        row = f"{{:>6}}  {{:>12.4f}}  {{:>8}}  {{:>8}}  {{:>{RETRIEVER_SOURCES_COLUMN_WIDTH}}}   {{:<40}}  {{}}"
+        write_retriever_legend(self.pretty, "Regex", "D")
+        header_text = header.format(
+            "Pos", "RegexScore", "VerbHit", "NounHit", "Retrievers", "File", "Chunk ID"
+        )
         self.pretty.write(
             "D",
             "Regex",
-            header.format(
-                "Pos", "RegexScore", "VerbHit", "NounHit", "Retrievers", "File"
-            ),
+            header_text,
             color=CYAN,
         )
-        self.pretty.write("D", "Regex", "-" * 94, color=CYAN)
+        self.pretty.write("D", "Regex", "-" * len(header_text), color=CYAN)
         for i, doc in enumerate(docs[:20], start=1):
             score = doc.metadata.get("regex_score", 0.0)
             verb_hits = doc.metadata.get("regex_verb_hits", 0)
             noun_hits = doc.metadata.get("regex_noun_hits", 0)
             sources = align_retriever_sources_for_print(
-                str(doc.metadata.get("retriever_sources", "")), 24
+                str(doc.metadata.get("retriever_sources", ""))
             )
-            fn = doc.metadata.get("FileName", "<unknown>")
+            fn = str(doc.metadata.get("FileName", "<unknown>"))
             self.pretty.write(
                 "D",
                 "Regex",
-                row.format(i, score, verb_hits, noun_hits, sources, fn),
+                row.format(
+                    i, score, verb_hits, noun_hits, sources, fn, chunk_id_for_print(doc)
+                ),
+                display_formatter=colorize_retriever_sources,
             )
 
     def _print_web_prefilter_debug(
@@ -602,26 +649,44 @@ class RAGChatImpl(
         threshold: float,
     ) -> None:
         """Print a kept/dropped table after a web pre-filter step."""
-        header = "{:>6}  {:>8}  {:>10}   {:40}  {}"
-        row = "{:>6}  {:>8}  {:>10.4f}   {:40}  {}"
+        header = f"{{:>6}}  {{:>8}}  {{:>10}}   {{:40}}  {{:<{RETRIEVAL_TEXT_PREVIEW_LENGTH}}}  {{}}"
+        row = f"{{:>6}}  {{:>8}}  {{:>10.4f}}   {{:40}}  {{:<{RETRIEVAL_TEXT_PREVIEW_LENGTH}}}  {{}}"
         tag = f"WebPF/{filter_name}"
+        header_text = header.format(
+            "Status", "Pos", "Score", "URL", "Snippet", "Chunk ID"
+        )
         self.pretty.write(
             "D",
             tag,
-            header.format("Status", "Pos", "Score", "URL", "Snippet"),
+            header_text,
             color=CYAN,
+            wrap=False,
         )
-        self.pretty.write("D", tag, "-" * 100, color=CYAN)
+        self.pretty.write("D", tag, "-" * len(header_text), color=CYAN, wrap=False)
         for i, doc in enumerate(kept, start=1):
             score = float(doc.metadata.get("chroma_score") or 0.0)  # type: ignore[arg-type]
             url = str(doc.metadata.get("FilePath", "") or "")[:40]
-            snip = str(doc.metadata.get("snippet") or doc.page_content or "")[:60]
-            self.pretty.write("D", tag, row.format("KEPT", i, score, url, snip))
+            snip = retrieval_text_preview(
+                doc.metadata.get("snippet") or doc.page_content
+            )
+            self.pretty.write(
+                "D",
+                tag,
+                row.format("KEPT", i, score, url, snip, chunk_id_for_print(doc)),
+                wrap=False,
+            )
         for i, doc in enumerate(dropped, start=1):
             score = float(doc.metadata.get("chroma_score") or 0.0)  # type: ignore[arg-type]
             url = str(doc.metadata.get("FilePath", "") or "")[:40]
-            snip = str(doc.metadata.get("snippet") or doc.page_content or "")[:60]
-            self.pretty.write("D", tag, row.format("DROP", i, score, url, snip))
+            snip = retrieval_text_preview(
+                doc.metadata.get("snippet") or doc.page_content
+            )
+            self.pretty.write(
+                "D",
+                tag,
+                row.format("DROP", i, score, url, snip, chunk_id_for_print(doc)),
+                wrap=False,
+            )
 
     def _print_web_debug(self, docs: list[Any]) -> None:
         """Print web retrieval debug table (shown at debug_level >= 1000)."""
@@ -634,29 +699,42 @@ class RAGChatImpl(
             file_key="FilePath",
         )
 
+    def print_web_debug(self, docs: list[Any]) -> None:
+        """Print web-retrieval scores and sources when debug output is enabled."""
+        self._print_web_debug(docs)
+
     def _print_merged_debug(self, docs: list[Any]) -> None:
         """Print RRF-merged results debug table with retriever origin and filename.
 
         Column widths mirror the Rerank debug table so Pos / Retrievers / File
         stay visually aligned across both outputs:
-          Pos(6)  RRFScore(10)  [blank AdjScore](10)  Retrievers(24)  File(30)
+          Pos(6)  RRFScore(10)  [blank AdjScore](10)  Retrievers(10)  File(30)
         """
-        header = "{:>6}  {:>10}  {:>10}  {:>24}  {:<30}"
-        row = "{:>6}  {:>10.4f}  {:>10}  {:>24}  {:<30}"
+        header = f"{{:>6}}  {{:>10}}  {{:>10}}  {{:>{RETRIEVER_SOURCES_COLUMN_WIDTH}}}  {{:<30}}  {{}}"
+        row = f"{{:>6}}  {{:>10.4f}}  {{:>10}}  {{:>{RETRIEVER_SOURCES_COLUMN_WIDTH}}}  {{:<30}}  {{}}"
+        write_retriever_legend(self.pretty, "Merge", "D")
+        header_text = header.format(
+            "Pos", "RRFScore", "", "Retrievers", "File", "Chunk ID"
+        )
         self.pretty.write(
             "D",
             "Merge",
-            header.format("Pos", "RRFScore", "", "Retrievers", "File"),
+            header_text,
             color=CYAN,
         )
-        self.pretty.write("D", "Merge", "-" * 82, color=CYAN)
+        self.pretty.write("D", "Merge", "-" * len(header_text), color=CYAN)
         for i, doc in enumerate(docs, start=1):
             score = doc.metadata.get("rrf_score", 0.0)
             sources = align_retriever_sources_for_print(
-                str(doc.metadata.get("retriever_sources", "")), 24
+                str(doc.metadata.get("retriever_sources", ""))
             )
-            fn = doc.metadata.get("FileName", "<unknown>")
-            self.pretty.write("D", "Merge", row.format(i, score, "", sources, fn))
+            fn = str(doc.metadata.get("FileName", "<unknown>"))
+            self.pretty.write(
+                "D",
+                "Merge",
+                row.format(i, score, "", sources, fn, chunk_id_for_print(doc)),
+                display_formatter=colorize_retriever_sources,
+            )
 
     # ── Multi-Query Expansion ──────────────────────────────────────────────────
 

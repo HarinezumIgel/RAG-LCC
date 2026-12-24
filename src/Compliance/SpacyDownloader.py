@@ -117,10 +117,6 @@ class SpacyDownloader:
         )
         return True
 
-    def report_consent_status(self) -> None:
-        """Emit the consent-valid message if metadata exists and is valid."""
-        self._check_existing_consent()
-
     def assert_consent_current_or_raise(self) -> None:
         """Require current consent metadata; raise with script guidance if stale."""
         if self._check_existing_consent():

@@ -31,6 +31,7 @@ _STRATEGIES: dict[str, dict[str, int | float | bool | str]] = {
         "top_k": 20,  # Narrow token sampling — focused word choices
         "top_p": 0.8,  # Tight nucleus sampling — conservative candidate pool
         "vector_weight": 1,  # RRF weight for vector retriever (1 = full, 0 = off)
+        "hyde_weight": 1.0,  # RRF weight for HyDE (0 skips generation and search)
         "bm25_weight": 1,  # RRF weight for BM25 retriever (1 = full, 0 = off)
         "graph_weight": 0,  # Graph disabled — SingleDocumentSelector discards cross-file results anyway
         "regex_weight": 1,  # RRF weight for regex retriever (1 = full, 0 = off)
@@ -50,6 +51,7 @@ _STRATEGIES: dict[str, dict[str, int | float | bool | str]] = {
         "top_k": 40,  # Moderate token sampling — some variety
         "top_p": 0.92,  # Moderate nucleus sampling
         "vector_weight": 1,  # RRF weight for vector retriever (1 = full, 0 = off)
+        "hyde_weight": 1.0,  # RRF weight for HyDE (0 skips generation and search)
         "bm25_weight": 1,  # RRF weight for BM25 retriever (1 = full, 0 = off)
         "graph_weight": 1,  # RRF weight for graph retriever (1 = full, 0 = off)
         "regex_weight": 1,  # RRF weight for regex retriever (1 = full, 0 = off)
@@ -69,6 +71,7 @@ _STRATEGIES: dict[str, dict[str, int | float | bool | str]] = {
         "top_k": 40,  # Moderate token sampling — some variety
         "top_p": 0.92,  # Moderate nucleus sampling
         "vector_weight": 1,  # RRF weight for vector retriever (1 = full, 0 = off)
+        "hyde_weight": 1.0,  # RRF weight for HyDE (0 skips generation and search)
         "bm25_weight": 1,  # RRF weight for BM25 retriever (1 = full, 0 = off)
         "graph_weight": 1,  # RRF weight for graph retriever (1 = full, 0 = off)
         "regex_weight": 1,  # RRF weight for regex retriever (1 = full, 0 = off)
@@ -88,6 +91,7 @@ _STRATEGIES: dict[str, dict[str, int | float | bool | str]] = {
         "top_k": 100,  # Broad token sampling — 100 candidates per step
         "top_p": 0.97,  # Wide nucleus sampling — most of the probability mass
         "vector_weight": 1,  # RRF weight for vector retriever (1 = full, 0 = off)
+        "hyde_weight": 1.0,  # RRF weight for HyDE (0 skips generation and search)
         "bm25_weight": 1,  # RRF weight for BM25 retriever (1 = full, 0 = off)
         "graph_weight": 1,  # RRF weight for graph retriever (1 = full, 0 = off)
         "regex_weight": 1,  # RRF weight for regex retriever (1 = full, 0 = off)
@@ -107,6 +111,7 @@ _STRATEGIES: dict[str, dict[str, int | float | bool | str]] = {
         "top_k": 100,  # Broad token sampling — 100 candidates per step
         "top_p": 0.97,  # Wide nucleus sampling — most of the probability mass
         "vector_weight": 1,  # RRF weight for vector retriever (1 = full, 0 = off)
+        "hyde_weight": 1.0,  # RRF weight for HyDE (0 skips generation and search)
         "bm25_weight": 1,  # RRF weight for BM25 retriever (1 = full, 0 = off)
         "graph_weight": 1,  # RRF weight for graph retriever (1 = full, 0 = off)
         "regex_weight": 1,  # RRF weight for regex retriever (1 = full, 0 = off)

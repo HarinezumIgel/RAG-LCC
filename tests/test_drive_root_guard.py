@@ -7,7 +7,7 @@ path-guards would be disabled.
 Covered (real implementations — no reimplemented copies):
   * Commons.DriveRootGuard.is_drive_root / assert_not_drive_root / drive_root_message
   * Helpers.Helpers.is_in_drive_root
-  * Commons.StartupCommons._ensure_started_from_project_root
+  * Commons.StartupCommons._ensure_safe_startup_root
 
 Everything runs in-process (fast). The drive/filesystem root is derived from
 this file's own drive, so the suite is identical on Windows and POSIX.
@@ -540,16 +540,15 @@ class TestHelpersIsInDriveRoot:
 
 # ---------------------------------------------------------------------------
 # Commons.StartupCommons startup path guards
-#   _ensure_started_from_project_root compares configured root vs cwd.
-#   _ensure_safe_startup_root additionally rejects drive roots.
+#   _ensure_safe_startup_root rejects drive roots and mismatched cwd.
 # ---------------------------------------------------------------------------
-class TestEnsureStartedFromProjectRoot:
+class TestEnsureSafeStartupRoot:
     def test_passes_when_cwd_equals_configured_root(self, tmp_path, monkeypatch):
         from Commons.StartupCommons import StartupCommons
 
         monkeypatch.chdir(tmp_path)
         cfg = StubConfig(str(tmp_path))
-        assert StartupCommons._ensure_started_from_project_root(cfg) is None
+        assert StartupCommons._ensure_safe_startup_root(cfg) is None
 
     def test_aborts_when_cwd_differs_from_configured_root(self, tmp_path, monkeypatch):
         from Commons.StartupCommons import StartupCommons
@@ -563,7 +562,7 @@ class TestEnsureStartedFromProjectRoot:
         monkeypatch.chdir(tmp_path)
         cfg = StubConfig(str(tmp_path / "elsewhere"))
         with pytest.raises(SystemExit):
-            StartupCommons._ensure_started_from_project_root(cfg)
+            StartupCommons._ensure_safe_startup_root(cfg)
 
     def test_aborts_when_configured_root_is_drive_root(self, tmp_path, monkeypatch):
         from Commons.StartupCommons import StartupCommons

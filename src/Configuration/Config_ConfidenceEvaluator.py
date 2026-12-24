@@ -11,16 +11,16 @@ from typing import Any
 # chroma_score clamped to [0, 1]. Chunks scored only on unknown scales
 # (RRF, BM25, graph, regex) get unknown_scale_score instead of 0.
 #
-# C_final = weight_top      * top_score       (best selected chunk)
+# C_heuristic = weight_top  * top_score       (best selected chunk)
 #         + weight_mean_top * mean_top3       (mean of the top 3 chunks)
-#         + weight_coverage * coverage        (selected / final_chunks_to_llm)
+#         + weight_coverage * slot_utilization (selected / final_chunks_to_llm)
 #         + weight_local    * local_share     (share of non-web chunks)
 #         - fallback_penalty                  (only if the low-confidence
 #                                              rerank fallback was triggered)
-# clamped to [0, 1]. Keep the four weights summing to 1.0 so C_final stays a
-# comparable 0..1 score.
+# clamped to [0, 1]. Keep the four weights summing to 1.0. This is an
+# uncalibrated heuristic, not a probability of answer correctness.
 #
-# Levels: HIGH when C_final >= level_high, MEDIUM when >= level_medium,
+# Levels: HIGH when C_heuristic >= level_high, MEDIUM when >= level_medium,
 # otherwise LOW.
 # -----------------------------------------------------------------------------
 _CONFIDENCE_EVALUATOR: dict[str, Any] = {

@@ -6,7 +6,178 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [Released] — 2026-12-24
+
+### Changed - Retriever controls
+
+- Remove `force_retrieve_mode` from flows, CLI and API. Use individual
+  retriever switches, or `web_search=web_only` for web-only retrieval.
+- Move `_HYDE.weight` to per-strategy `hyde_weight`, with session and API
+  overrides. Migrate custom values into each strategy.
+
+### Changed - Answer and flow presentation
+
+- Combine grounded-document and source links with metadata, and streamline
+  compliance and confidence sections in CLI and service answers.
+- Keep the flow overview and live markers without repeating unobserved steps
+  at the end of a turn.
+
+### Changed - Quality diagnostic tables
+
+- Present static retrieval diagnostics and answer-text LLM review side by side
+  below the retrieval table, retaining their limitations and unassessed ratings.
+
+### Changed - Retrieval debug output
+
+- Add chunk IDs to retrieval, fusion, reranking and selection tables; show a
+  short text preview in the Vector/HyDE comparison, with cyan summary lines.
+- Display generated and translated HyDE reference passages in pastel yellow.
+- Show the unique HyDE retrieval count alongside original-query-leg counts in
+  pre-rerank diagnostics, with their different meanings identified.
+- Keep retrieval debug rows with text previews and chunk IDs on one application
+  output line; terminals may still wrap lines wider than their viewport.
+
+### Changed - Retriever language breakdown
+
+- Show retriever hits and native best scores by document language, retaining
+  distinct indicators for unknown language and successful searches with no hits.
+
+### Added - Fusion and reranker digest
+
+- Add fusion, reranker and retriever-hit summaries beside the heuristic,
+  with responsive terminal layout and explicit score semantics.
+
+### Added - Retriever score digest
+
+- Show each retriever's best native pre-fusion score alongside heuristic
+  confidence, with its score direction and non-comparability explained.
+
+### Changed - Document metadata display
+
+- Display document metadata in a compact table in RAGChat and RAGChatService,
+  retaining source paths for later document selection.
+
+### Changed - Score digest
+
+- Extract confidence summary and notice formatting into `Gui/ScoreDigest.py`;
+  scoring and displayed content remain unchanged.
+
+### Changed - Retrieval heuristic naming
+
+- Rename confidence metrics in current output to distinguish the retrieval
+  heuristic, evidence-slot utilization, and source share from factual grounding.
+  Keep legacy component keys as aliases; weights, bands, and grounding behavior
+  are unchanged.
+
+### Changed - Model endpoint TLS configuration
+
+- Move Ollama and vLLM model-call URLs and TLS settings into provider-specific
+  `CONNECTION` blocks. Setup recommends TLS and asks about certificate
+  verification only when TLS is enabled; provider settings may differ.
+- Configure server certificate verification with a project-local PEM CA bundle.
+  Relative paths use `_ABSOLUTE_PATH`; unsafe paths are rejected by the shared
+  path guard. The configured bundle is also used for endpoint probes and vLLM
+  embedding and reranking requests.
+- Default the bundle path to `certs/caddy-root.crt` and exclude `certs/` from
+  Git without adding an SVN ignore rule.
+- Treat model-level `CONNECTION` overrides as complete atomic blocks and reject
+  incomplete overrides instead of inheriting mismatched TLS settings.
+- Remove the unused legacy global TLS transport helper.
+
+### Tests - Model endpoint configuration
+
+- Cover TLS URL selection, certificate verification, startup probes, and
+  rejection of partial model-level connection overrides. Align vLLM selector
+  expectations with the configured model aliases.
+
+### Changed - Web-search notices
+
+- Show local-only or administrator-disabled web-search notices in RAGChat and
+  OpenWebUI answers, including streamed and buffered service responses.
+
+### Removed - Unused public helpers
+
+- Remove unused `FileUtils.delete_path` and `is_file_or_path`,
+  `Helpers.build_selected_sources_md`, `Grounder.clear_cache`,
+  `MermaidGrounder.extract_claims`, `OrchestratorOverrides.cfg_get_list`,
+  `SharedHelpers.refresh_installed_languages`, the Argos and spaCy downloaders'
+  `report_consent_status`, `NetworkTracer.is_tracer_enabled`,
+  `HFDownloader.get_local_path`, `DebugHelper.only`,
+  `Session.export_session_state_as_cell`, and `regex_alias_family`.
+- Remove `build_and_persist` from the BM25, Graph and Regex retrievers and their
+  protocol. `load_or_rebuild` still loads or rebuilds an index as needed, but
+  does not force a rebuild. External callers of removed APIs must migrate.
+
+### Changed - Query names and flow selectors
+
+- Rename flow configuration, CLI, and API keys `main_query_source`,
+  `secondary_query_source`, and `rerank_query_source` to
+  `main_retrieval_query_source`, `secondary_guardrail_query_source`, and
+  `reranking_query_source`. Migrate existing clients and custom flow profiles:
+  the old keys are rejected, not aliased. The query source values are unchanged.
+- Distinguish history rewrite input/output, final retrieval query, and flow
+  roles. Split turns retain per-need rewrite pairs and keep their combined
+  resolved query separate; query selection and safety-net behavior are unchanged.
+- Rename session query and hit-count fields, including original-language leg
+  diagnostics. New confidence CSVs use the new columns; existing CSV headers
+  keep removed columns empty for newly appended rows. Existing chat-history
+  metadata keys remain unchanged.
+
+### Changed - Visual markers
+
+- Share text-matching helpers across PDF, DOCX, PPTX, and text markers without
+  changing format-specific highlighting behavior.
+
+### Changed - Session diagnostics
+
+- Remove the redundant `t2_query` and four legacy retrieval top-k aliases from
+  session state and new confidence CSVs. The final query and guardrail counts
+  remain available under `final_retrieval_query`, `guardrail_retrieval_hit_count`,
+  and `main_retrieval_hit_count`.
+  Existing CSV headers retain the old columns with empty values in new rows.
+
+### Changed - Retrieval orchestration internals
+
+- Use each indexed retriever's own directory method for index validation and
+  loading, removing the redundant `get_index_dir` aliases.
+- Replace the orchestrator's shared-state protocol and inherited stage mixins
+  with composed local and indexed planning, execution, dispatch, and
+  original-language result helpers. Indexed stages share per-orchestrator state
+  and restore temporary planning and dispatch settings after failures.
+- Expose language normalization and indexed-query shaping as public retriever
+  operations while retaining validation of malformed query-shaping results.
+- Use `main_retrieval_query` for the query shared by vector and indexed retrieval,
+  and indexed-query terminology for planning shared by BM25, Graph, and Regex.
+  Reuse one language/query iteration plan across indexed dispatch groups instead
+  of copying it into separate BM25 invocation records.
+- Remove `QueryPartsProtocol` and expose query-command metadata through
+  `QueryCommandConfig` in `Configuration.Config_QueryCommand`.
+- Expand function and constructor hover documentation for orchestration flows
+  and mark callback arguments explicitly.
+- The separate `RagRetrievalContext` protocol and RAGChat responsibility
+  mixins remain in place.
+
+### Fixed - Retrieval typing diagnostics
+
+- Fix strict Pylance/Pyright diagnostics in chat history, pending clarification,
+  rewrite-mode resolution, query validation, orchestration messages, and the
+  related orchestration tests without weakening malformed-input validation.
+- Make retriever operations called by the local retrieval pipeline public and
+  keep their declarations, implementations, and test doubles consistent.
+
+### Added - Session diagnostics
+
+- Add Session debug level 3320 for selected state at turn reset, query planning,
+  and local retrieval. `Session.debug(show_all=True)` displays all attributes;
+  passing dotted paths displays selected fields. Output can include conversation
+  and retrieval data.
+
 ## [Released] — 2026-12-02
+
+### Fixed - vLLM streaming
+
+- Process vLLM server-sent events as they arrive instead of buffering the
+  entire response before delivering chunks.
 
 ### Changed - Ungrounded summaries
 

@@ -23,7 +23,7 @@ flowchart TD
     G --> H["Resolve shared query plan<br/>salient modes resolve references before splitting;<br/>last_answer rewrites during normalization; off skips rewriting"]
     H --> I{"Retrieval and intent gates pass?"}
     I -- No --> NORESULT["Clarification or no-result response"]
-    I -- Yes --> J["Retrieve enabled local candidates:<br/>vector, BM25, graph and regex"]
+    I -- Yes --> J["Retrieve enabled local candidates:<br/>vector, BM25, graph, regex and optional HyDE"]
     I -- Yes --> K["Optionally retrieve web candidates"]
     J --> L["Merge candidates, remove duplicates<br/>and optionally rerank"]
     K --> L

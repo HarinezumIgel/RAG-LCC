@@ -132,14 +132,6 @@ class BM25Scorer(SingletonMixin, ScorerBase):
     # ----------------------------
     # Compute IDF and avg_len (cached helpers)
     # ----------------------------
-    def _get_idf_for_lang(
-        self, lang: str, prepared: List[Dict[str, Any]]
-    ) -> Dict[str, float]:
-        cached: Dict[str, float] | None = self.idf_cache.get(lang)
-        if cached is not None:
-            return cached
-        return self._compute_idf_from_prepared(prepared)
-
     def _compute_idf_from_prepared(
         self, prepared: List[Dict[str, Any]]
     ) -> Dict[str, float]:

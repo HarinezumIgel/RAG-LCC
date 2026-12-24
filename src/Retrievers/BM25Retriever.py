@@ -2,8 +2,7 @@
 
 Builds an Okapi-BM25 index over chunk texts stored in a ChromaDB collection.
 The index can be:
-  - Persisted to disk during RAGLoad (``build_and_persist``)
-  - Loaded from disk during RAGChat  (``load_or_rebuild``)
+  - Loaded from disk or rebuilt and persisted (``load_or_rebuild``)
   - Updated incrementally per file   (``remove_by_filepath`` / ``add_chunks``)
 
 Scoring at query time returns LangChain Documents with ``bm25_score`` in
@@ -16,7 +15,6 @@ import hashlib
 import math
 import os
 import pickle
-import re
 import time
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple, cast
@@ -151,13 +149,6 @@ class BM25Retriever(SingletonMixin, RetrieverBase):
                 )
 
         RetrieverBase.__init__(self, perf_component="BM25Retriever")
-
-    @staticmethod
-    def _basic_tokenize(text: str) -> List[str]:
-        """Fallback tokenizer matching the current BM25 default behavior."""
-        if not text:
-            return []
-        return [token.lower() for token in re.findall(r"[A-Za-z0-9]+", text) if token]
 
     def _fallback_tokenize(self, text: str) -> List[str]:
         """Tokenize through the shared helper when spaCy is not used."""
@@ -330,10 +321,6 @@ class BM25Retriever(SingletonMixin, RetrieverBase):
             self.cfg.get_str("_BM25_INDEX.BM25_INDEX_DIR"), collection_name
         )
 
-    def get_index_dir(self, collection_name: str) -> str:
-        """Protocol alias for ``get_bm25_dir``."""
-        return self.get_bm25_dir(collection_name)
-
     @property
     def rrf_k(self) -> int:
         """Reciprocal Rank Fusion constant (public read-only access)."""
@@ -409,16 +396,6 @@ class BM25Retriever(SingletonMixin, RetrieverBase):
             "load_or_rebuild",
             f"stop  load (rebuilt) collection={collection_name} n={self._data.N}",
         )
-
-    def build_and_persist(
-        self,
-        bm25_directory: str,
-        collection_name: str,
-        collection: Any,
-    ) -> None:
-        """Full rebuild from collection + write to disk.  Called from RAGLoad."""
-        self._rebuild_from_collection(collection_name, collection)
-        self._persist(self._index_path(bm25_directory))
 
     def _can_remove_filepath(self, file_path: str) -> bool:
         """Guard remove_by_filepath with the shared jailbreak-safe path check."""
@@ -579,6 +556,15 @@ class BM25Retriever(SingletonMixin, RetrieverBase):
     # ------------------------------------------------------------------
 
     @staticmethod
+    def fusion_document_key(doc: LangchainDocument) -> str:
+        """Return the document identity used by reciprocal rank fusion."""
+        return str(
+            doc.metadata.get("chunk_id")
+            or getattr(doc, "id", None)
+            or hashlib.md5(doc.page_content.encode("utf-8")).hexdigest()
+        )
+
+    @staticmethod
     def reciprocal_rank_fusion(
         *ranked_lists: List[LangchainDocument],
         k: int = 60,
@@ -649,13 +635,7 @@ class BM25Retriever(SingletonMixin, RetrieverBase):
                 #   3. md5(page_content)   — last-resort content hash
                 # Relying purely on doc.id or id(doc) (memory address) would cause
                 # Vector and BM25 objects to look distinct and fail to fuse.
-                meta: Dict[str, Any] = cast(Dict[str, Any], doc.metadata)  # type: ignore[reportUnknownMemberType]
-                doc_id: Any = (
-                    meta.get("chunk_id")
-                    or getattr(doc, "id", None)
-                    or hashlib.md5(doc.page_content.encode("utf-8")).hexdigest()
-                )
-                key: str = str(doc_id)
+                key = BM25Retriever.fusion_document_key(doc)
                 rrf_scores[key] = rrf_scores.get(key, 0.0) + weight / (k + rank)
                 if key not in doc_map:
                     doc_map[key] = doc

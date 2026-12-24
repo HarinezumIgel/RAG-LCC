@@ -511,7 +511,6 @@ class TestDownload:
     @pytest.mark.parametrize(
         ("method", "field"),
         [
-            ("get_local_path", "local_path"),
             ("get_model_dir", "local_path"),
             ("get_model_dir", "model_dir"),
         ],

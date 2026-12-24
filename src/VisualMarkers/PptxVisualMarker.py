@@ -34,14 +34,11 @@ import re
 from pathlib import Path
 from typing import Any, Sequence
 
+from VisualMarkers.TextMatchHelpers import para_matches, tokenize
 from VisualMarkers.VisualMarker import ChunkSnippet, VisualMarker
 
 # Strip "Slide N" or "Slide N: title" prefix added by SlideChunker.
 _SLIDE_PREFIX_RX = re.compile(r"^\s*Slide\s+\d+(?::[^\n]*)?\n+", re.IGNORECASE)
-
-_MIN_PARA_TOKENS = 4
-_MIN_FRAGMENT_LEN = 12
-_PUNCT_RX = re.compile(r"[^\w\s]")
 
 # Named highlight colours → 6-char uppercase hex strings for
 # <a:srgbClr val="…">.
@@ -120,7 +117,7 @@ class PptxVisualMarker(VisualMarker):
             text = _SLIDE_PREFIX_RX.sub("", snippet.text or "").strip()
             if not text:
                 continue
-            snippet_tokens = _tokenize(text)
+            snippet_tokens = tokenize(text)
             if not snippet_tokens:
                 continue
 
@@ -162,8 +159,8 @@ def _mark_slide(
             para_text = "".join(run.text for run in para.runs)
             if not para_text.strip():
                 continue
-            para_tokens = _tokenize(para_text)
-            if _para_matches(para_tokens, snippet_tokens, snippet_text):
+            para_tokens = tokenize(para_text)
+            if para_matches(para_tokens, snippet_tokens, snippet_text):
                 for run in para.runs:
                     _highlight_pptx_run(run._r, hex_color, qn, etree)
 
@@ -178,52 +175,3 @@ def _highlight_pptx_run(r_elem: Any, hex_color: str, qn: Any, etree: Any) -> Non
     hl = etree.SubElement(rPr, qn("a:highlight"))
     srgb = etree.SubElement(hl, qn("a:srgbClr"))
     srgb.set("val", hex_color)
-
-
-# ---------------------------------------------------------------------------
-# Matching helpers (mirrors DocxVisualMarker)
-# ---------------------------------------------------------------------------
-
-
-def _para_matches(
-    para_tokens: list[str],
-    snippet_tokens: list[str],
-    snippet_text: str,
-) -> bool:
-    if len(para_tokens) >= _MIN_PARA_TOKENS and _contains_sequence(
-        snippet_tokens, para_tokens
-    ):
-        return True
-    for frag in _iter_fragments(snippet_text):
-        frag_tokens = _tokenize(frag)
-        if frag_tokens and _contains_sequence(para_tokens, frag_tokens):
-            return True
-    return False
-
-
-def _contains_sequence(haystack: list[str], needle: list[str]) -> bool:
-    n = len(needle)
-    if n == 0 or len(haystack) < n:
-        return False
-    for i in range(len(haystack) - n + 1):
-        if haystack[i : i + n] == needle:
-            return True
-    return False
-
-
-def _tokenize(text: str) -> list[str]:
-    return _PUNCT_RX.sub(" ", text.lower()).split()
-
-
-def _iter_fragments(text: str):
-    seen: set[str] = set()
-    for line in text.splitlines():
-        stripped = line.strip()
-        if len(stripped) >= _MIN_FRAGMENT_LEN and stripped not in seen:
-            seen.add(stripped)
-            yield stripped
-    for sent in re.split(r"(?<=[\.\!\?])\s+", text):
-        stripped = sent.strip()
-        if len(stripped) >= _MIN_FRAGMENT_LEN and stripped not in seen:
-            seen.add(stripped)
-            yield stripped

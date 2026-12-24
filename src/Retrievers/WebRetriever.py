@@ -61,6 +61,7 @@ from Configuration.Config_Banned_Content import (HARDBLOCK_PATTERNS,
 from Configuration.Config_WebSearch import WEB_SEARCH_INTENT_EXTENSIONS
 from Gui.Colors import YELLOW
 from Gui.PrettyWriter import PrettyWriter
+from Helpers.SourcePathLinkifier import SourcePathLinkifier
 from Retrievers.RetrieverBase import RetrieverBase
 from Retrievers.WebSearchFilter import WebSearchFilter
 
@@ -84,6 +85,7 @@ class WebRetriever(RetrieverBase):
         cfg: "Config | None" = None,
         pretty: "PrettyWriter | None" = None,
     ) -> None:
+        """Load web-search settings and initialize the selected backend."""
         RetrieverBase.__init__(self, perf_component="WebRetriever")
         self.cfg: Config = cfg or Config()
         self.pretty: PrettyWriter = pretty or PrettyWriter()
@@ -245,7 +247,22 @@ class WebRetriever(RetrieverBase):
             )
             return []
 
-        # Log after execution — we now know the actual result count
+        valid_results: List[Dict[str, Any]] = []
+        for result in raw_results:
+            url = result.get("href", "") or result.get("url", "")
+            if SourcePathLinkifier.http_origin(url):
+                valid_results.append(result)
+        skipped_results = len(raw_results) - len(valid_results)
+        if skipped_results:
+            self.pretty.write(
+                "W",
+                "Web",
+                f"Skipped {skipped_results} web result(s) with missing, relative, "
+                "or invalid HTTP(S) URLs.",
+            )
+        raw_results = valid_results
+
+        # Log after execution — we now know the usable result count.
         self._log_web_query(
             status="EXECUTED",
             gate="NONE",
@@ -490,6 +507,7 @@ class WebRetriever(RetrieverBase):
         return results
 
     def _search_brave(self, query: str, k: int) -> List[Dict[str, Any]]:  # noqa: ARG002
+        """Raise until the Brave Search backend is implemented."""
         raise NotImplementedError(
             "Brave Search backend is not yet implemented. "
             "Set _WEB_SEARCH.backend to 'duckduckgo' or implement _search_brave() "
@@ -499,6 +517,7 @@ class WebRetriever(RetrieverBase):
     def _search_tavily(
         self, query: str, k: int
     ) -> List[Dict[str, Any]]:  # noqa: ARG002
+        """Raise until the Tavily Search backend is implemented."""
         raise NotImplementedError(
             "Tavily backend is not yet implemented. "
             "Set _WEB_SEARCH.backend to 'duckduckgo' or implement _search_tavily() "
@@ -506,6 +525,7 @@ class WebRetriever(RetrieverBase):
         )
 
     def _search_bing(self, query: str, k: int) -> List[Dict[str, Any]]:  # noqa: ARG002
+        """Raise until the Bing Search backend is implemented."""
         raise NotImplementedError(
             "Bing Search backend is not yet implemented. "
             "Set _WEB_SEARCH.backend to 'duckduckgo' or implement _search_bing() "
@@ -538,19 +558,23 @@ class WebRetriever(RetrieverBase):
                 """Minimal HTML-to-text converter using the stdlib parser."""
 
                 def __init__(self) -> None:
+                    """Initialize the HTML text collector."""
                     super().__init__()
                     self.parts: List[str] = []
                     self._skip: bool = False
 
                 def handle_starttag(self, tag: str, attrs: Any) -> None:  # noqa: ARG002
+                    """Ignore text inside non-content HTML sections."""
                     if tag in ("script", "style", "nav", "footer", "header", "aside"):
                         self._skip = True
 
                 def handle_endtag(self, tag: str) -> None:
+                    """Resume collecting text after a skipped HTML section."""
                     if tag in ("script", "style", "nav", "footer", "header", "aside"):
                         self._skip = False
 
                 def handle_data(self, data: str) -> None:
+                    """Collect visible text nodes from the fetched page."""
                     if not self._skip:
                         stripped = data.strip()
                         if stripped:

@@ -7,7 +7,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Sequence, cast
+from typing import Any, Callable, Dict, Sequence, cast
 
 from Gui.Colors import ORANGE, RESET
 from Helpers.LanguageConfig import (get_active_language_codes,

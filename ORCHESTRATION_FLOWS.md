@@ -26,6 +26,7 @@ For the orchestration overview and controls, see [ORCHESTRATOR.md](ORCHESTRATOR.
 - [Choosing and overriding a flow](#choosing-and-overriding-a-flow)
 - [Writing your own flow](#writing-your-own-flow)
 - [Key reference](#key-reference)
+- [Regression checks](#regression-checks)
 - [Related documents](#related-documents)
 
 ---
@@ -62,17 +63,20 @@ The query sources mean:
   reference resolution and splitting.
 - **TRANSLATED_QUERY**: the input to contextual rewriting, translated when English
   retrieval requires it. In salient modes it can already contain deterministic
-  reference resolution.
+  reference resolution. With split requests this source is the combined
+  normalized questions, so a safety-net query does not restore unresolved references.
 - **REWRITTEN_QUERY**: the mode-specific result. It may equal the translated
   query when no rewrite runs.
 
-Three flow keys choose between these sources: `main_query_source` for the
-main search, `secondary_query_source` for the optional safety-net search, and
-`rerank_query_source` for the reranker.
+Three flow keys choose between these sources: `main_retrieval_query_source` for the
+main search, `secondary_guardrail_query_source` for the optional safety-net search, and
+`reranking_query_source` for the rerank query used by web and unmatched local
+candidates. Prepared local language queries and split needs take precedence
+as described [below](#after-retrieval).
 
 When splitting is enabled, normalization and retrieval gates run on each
 information question before retrieval. Local main retrieval uses those normalized
-questions rather than `main_query_source`. The original request and action
+questions rather than `main_retrieval_query_source`. The original request and action
 remain available for answer generation. Answer compliance is checked after generation.
 
 ### The retrieval language
@@ -97,7 +101,7 @@ automatically for non-English questions.
 
 ### The retrievers
 
-Four local search engines, called *retrievers*, can take part in a turn:
+Four standard local search engines, called *retrievers*, can take part in a turn:
 
 - **Vector** search looks for chunks with a similar *meaning*. It compares
   embeddings stored in ChromaDB and therefore copes well with different wording.
@@ -106,6 +110,33 @@ Four local search engines, called *retrievers*, can take part in a turn:
 - **Graph** search finds chunks that mention the same people, places and things
   together (entity co-occurrence).
 - **Regex** search matches verb and noun patterns.
+- **HyDE** is an optional fifth retriever: an LLM drafts a hypothetical answer,
+  which is embedded and used to search the existing vector store. Only the
+  returned corpus chunks are evidence; the draft is not.
+
+HyDE is off in every shipped flow. After selecting a flow, use `hyde!` in the
+session picker or `hyde=true` to enable it; use `hyde=false` to disable it.
+Alternatively set `run_hyde` in a flow. Its results participate in the same
+fusion and reranking as other local candidates.
+
+HyDE follows the resolved main retrieval query: normally the native language in
+native flows, English in English flows, or the selected original query when
+that source is used. It asks the model to preserve mixed languages and
+identifiers. With indexed query shaping and translation enabled, it uses the
+same active corpus-language buckets, translates the draft with Argos for
+additional languages, and searches each bucket. The source-language search is
+already covered by the primary leg. Uncertain or mixed detected passage
+languages skip translation legs with a warning; language detection and model
+adherence are heuristic, not guarantees. Missing translation pairs skip only
+the affected leg. Translated legs are merged as one HyDE contribution.
+
+HyDE adds one LLM call and embedding/vector searches per enabled language.
+The query is sent to the configured rewrite-model endpoint and the generated
+draft to the configured embedder and, if enabled, Argos. At debug level 3000,
+the draft and successful translations are displayed as search aids and can be
+written to application logs; they are not stored in the query-translation
+cache. Review the privacy and logging policies of external providers.
+Settings and limits are in [`Config_HyDE.py`](src/Configuration/Config_HyDE.py).
 
 BM25, Graph and Regex are called **indexed retrievers**. Their indexes are
 built separately for every document language, the *language buckets*. A German
@@ -124,13 +155,13 @@ A **leg** is a retrieval pass with one query source. A turn can use main,
 secondary and original-language legs; split questions and alternates can add
 searches. Their results are combined before reranking.
 
-The **main leg** uses `main_query_source`, normally the rewritten question,
+The **main leg** uses `main_retrieval_query_source`, normally the rewritten question,
 and enabled retrievers when retrieval passes its gates. Split local retrieval
 uses normalized information questions instead.
 
 The **secondary leg** is an optional safety net, sometimes called the
 *guardrail*. It runs the same retrievers a second time with
-`secondary_query_source`, normally the translated but *un-rewritten* question.
+`secondary_guardrail_query_source`, normally the translated but *un-rewritten* question.
 Why? An LLM rewrite occasionally drifts, for example by resolving a pronoun to
 the wrong entity. The un-rewritten text may find other chunks in that case.
 The leg skips itself when its text is empty or identical to the main query.
@@ -188,14 +219,19 @@ in the resulting query; actual unresolved pronouns such as "them" still are.
 
 The resolved subject is used for local retrieval and its safety-net legs;
 MultiQuery paraphrases are not generated on successful splitting. Web scoring
-retains the configured `rerank_query_source` behavior.
+retains the configured `reranking_query_source` behavior.
+When keywords are available and BM25 is enabled with nonzero weight, one extra
+BM25-only leg uses their combined text. Its hits are fused with the per-question
+results; keyword-only candidates are reranked against all information needs.
 
-At debug level 3000, splitter output shows only `Query:` lines and `Action:`.
-Splitter inputs, answer instructions, entities, keywords, and timing are not
-dumped. Failures still emit warnings.
+At debug level 3000, the splitter's own summary shows `Query:` lines and
+`Action:`, not its full input/output object. Pipeline diagnostics additionally
+show per-question searches, the BM25 keyword query and selected-context counts.
+Failures still emit warnings.
 
-Local reranking uses the corresponding language-shaped information need and
-retains per-need scores for diagnostics. Existing fusion, candidate caps,
+Local reranking uses the corresponding language-shaped information needs,
+keeps the maximum raw score per chunk, and retains per-need scores for
+diagnostics. Existing fusion, candidate caps,
 best-language selection, deduplication, thresholds and chunk strategies remain
 unchanged: there is no round-robin selection or context quota per query.
 `NARROW` remains single-document focused, so use `DEFAULT`, `WIDE` or
@@ -210,26 +246,47 @@ Standard debug level
 3000 includes a final summary of the steps actually completed. There is no agent
 loop or tool execution, and `summarize:` retains its full-document path.
 
+### After retrieval
+
 Once the candidates are merged, several steps decide what finally reaches the
 answering LLM:
 
 - The **reranker**, a cross-encoder, reads every candidate together with the
-  question (`rerank_query_source`) and gives it a precise relevance score.
-  Only the best candidates survive. This is usually the biggest single quality
-  lever.
-- The **low-score fallback** handles the case where *every* rerank score falls
-  below the threshold. Instead of returning nothing, it keeps the retrieval
-  order.
-- The **low-recall rescue** steps in when the reranker keeps too few chunks.
-  It adds local chunks that share many words with the question.
+  question and assigns a relevance score. Local chunks with a prepared
+  document-language query use that query even without splitting; split chunks
+  use their corresponding language-shaped information needs.
+  `reranking_query_source` supplies the query for web results and local chunks
+  without a matching language query. When candidates match prepared language
+  queries, only the local language with the highest individual raw score
+  proceeds to selection, alongside web results.
+- The **low-score fallback** runs when local candidates exist and their best
+  raw rerank score, mapped through sigmoid, is below the local threshold.
+  Web scores do not determine the trigger. It bypasses threshold filtering of
+  the candidate pool and uses retrieval-score ordering before strategy caps.
+  The session command `rerank_low_score_fallback=true/false` overrides
+  `_RERANK_LOW_SCORE_FALLBACK.enabled`; `rerank_low_score_fallback-` restores
+  the config value. The effective flow `low_score_fallback` and `rerank`
+  switches must also allow it.
+- The **low-recall rescue** can restore a bounded number of already-retrieved
+  local misses when a sufficiently large pool has sparse surviving local hits.
+  Candidates are scoped to files represented by those hits when paths exist.
+  Ordinary candidates need query-word overlap; if no table survived, one slot
+  can preserve the best retrieval-ranked table fragment without overlap.
+  It does not retrieve new chunks or rescue web results.
 - **Grounding** looks for answer/source overlap and, with `mark_text`, may
   highlight matching spans in source documents. Overlap does not establish accuracy.
-- **Confidence evaluation** (`off`, `heuristic`, `llm` or `both`) scores the
-  quality of the answer. It never changes *which* chunks are retrieved; it only
-  measures. That makes it the natural yardstick when you compare flows.
+- **Confidence evaluation** (`off`, `heuristic`, `llm` or `both`) adds retrieval
+  diagnostics for evidence relevance, count-based coverage and availability,
+  and/or answer-only LLM ratings of internal consistency and
+  explanation clarity. The judge sees neither the question nor source evidence.
+  These signals do not verify factual accuracy, completeness, reasoning validity,
+  citations or claim-to-source support, and do not change retrieval. Use them
+  alongside evidence-based answer checks, not as a correctness score.
 
 The low-score fallback and the low-recall rescue only make sense when the
 reranker runs, so switching off the reranker switches them off as well.
+Fallback is evaluated first; if it fires, rescue is skipped. Rescued chunks
+still pass through normal strategy ranking and context/per-file caps.
 
 ---
 
@@ -241,12 +298,12 @@ Session overrides, rewrite mode, splitting and runtime gates affect what runs.
 
 | Flow | Retrieval language | Retrievers | Differs from `ENGLISH_ALL` by |
 | --- | --- | --- | --- |
-| `NATIVE_ALL` (default) | native | all four | stays in the user's language end-to-end |
+| `NATIVE_ALL` (default) | native | all four | native query normalization; indexed queries can still be translated per document language |
 | `ENGLISH_ALL` (baseline) | english | all four | — |
 | `ENGLISH_ALL_MULTILEG` | english | all four | adds the secondary and original-language legs |
 | `ENGLISH_ALL_WORDNET` | english | all four | WordNet synonym expansion of indexed queries |
 | `ENGLISH_ALL_NO_REWRITE` | english | all four | no LLM query rewrite / pronoun substitution |
-| `ENGLISH_ALL_NO_RERANK` | english | all four | no cross-encoder rerank (and therefore no fallback or rescue) |
+| `ENGLISH_ALL_NO_RERANK` | english | all four | no cross-encoder, language-scoped candidate fusion, best-language selection or fallback/rescue |
 | `ENGLISH_VECTOR` | english | vector only | BM25, Graph and Regex off |
 | `ENGLISH_BM25` | english | BM25 only | Vector, Graph and Regex off |
 | `ORIGINAL_VECTOR` | english | vector only | selects `ORIGINAL_QUERY`; split local retrieval uses normalized information questions |
@@ -263,8 +320,9 @@ and are suppressed for split requests. For document buckets in other languages,
 the indexed query is translated into the bucket's language, so a German
 question can still find English, French or Italian keyword matches. There is no
 secondary leg and no original-language leg in the configured baseline.
-Finally, all hits are reranked against the rewritten
-native question, followed by fallback, rescue and grounding.
+Finally, local hits use language-matched rerank queries or split needs; web and
+unmatched local hits use the configured query source. Fallback, rescue and
+grounding follow when applicable.
 
 Compare it with `ENGLISH_ALL` to answer the question: *is a native multilingual
 pipeline better than translating everything to English?*
@@ -276,9 +334,9 @@ pipeline better than translating everything to English?*
 Queries are normalized to English; rewriting depends on the rewrite mode. The
 main leg is configured to search across all four retrievers, with paraphrases
 when eligible. Indexed queries are shaped per language bucket and translated for
-non-English buckets. There is only this one leg, and no WordNet. The hits are
-reranked against the rewritten question, followed by fallback, rescue and
-grounding.
+non-English buckets. There are no safety-net legs or WordNet expansion; split
+requests can still add the keyword-only BM25 search. Reranking follows the
+language/need rules above, then fallback, rescue and grounding when applicable.
 
 `NATIVE_ALL` is exactly this flow with `retrieval_language = native`.
 
@@ -324,12 +382,14 @@ little difference. Follow-ups usually show a lot.
 
 *`ENGLISH_ALL` without the cross-encoder.*
 
-Retrieval is identical to the baseline, but the fused retrieval order is used
-directly. Because the low-score fallback and the low-recall rescue depend on
-reranking, they are off too. Grounding still runs.
+The same local searches run, but candidate processing also changes: fusion
+before the candidate cap is no longer language-scoped, and there is no
+reranker-driven best-language selection. The cross-encoder, low-score fallback
+and low-recall rescue are off. Deduplication, strategy thresholding, chunk
+selection and grounding still apply.
 
-Compare it with `ENGLISH_ALL` to see what the reranker is worth, usually a
-striking difference.
+Compare it with `ENGLISH_ALL` to measure the combined effect of this reranking
+path, not just cross-encoder ordering, especially on multilingual corpora.
 
 ### ENGLISH_VECTOR – the classic dense baseline
 
@@ -361,7 +421,7 @@ for reranking. When splitting is enabled, local vector retrieval instead uses
 the normalized information questions. Only the vector retriever is enabled,
 without vector paraphrases.
 
-This flow differs from `ENGLISH_VECTOR` only in `main_query_source`. Comparing
+This flow differs from `ENGLISH_VECTOR` only in `main_retrieval_query_source`. Comparing
 the two can measure the effect of this selector when splitting is disabled.
 
 ---
@@ -378,10 +438,12 @@ A good flow experiment changes one thing and keeps everything else constant.
 3. **Change one flow.** Run the same set with one variant, for example
    `ENGLISH_ALL_NO_RERANK`. Start a new chat for each run so that chat history
    does not leak between runs.
-4. **Compare.** Look at the answers, the retrieved sources, and the confidence
-   scores. With `confidence_evaluation` on (the default `both`), every turn is
-   written to the `*_CONFIDENCE_FLAT_*.csv` files under `logs/RAGChat/`, which
-   are easy to compare in a spreadsheet.
+4. **Compare.** Check answers against source evidence or known reference answers;
+   use confidence signals as diagnostics, not proof of improvement. The default
+   `confidence_evaluation=both` adds retrieval diagnostics and answer-text review.
+   With `_CONFIDENCE_LOGGING.enabled` and `csv_enabled`, turns are written to
+   `*_CONFIDENCE_FLAT_*.csv` under the application's log directory
+   (`logs/RAGChat/` for the CLI), independently of the evaluation mode.
 5. **Repeat** with the next variant.
 
 Typical questions and the flows that answer them:
@@ -457,8 +519,8 @@ RAGChatService inherits this value. `Config_RAGChatService.py` contains a
 commented line in case the service should use a different default.
 
 **Selecting a flow.** In the CLI, `orchestrator_flow!` opens a picker,
-`orchestrator_flow=NAME` selects directly, and `orchestrator_flow*NAME` resets
-all flow-controlled settings to that flow's values. Via the API, send the
+`orchestrator_flow=NAME` selects directly, and `orchestrator_flow*NAME` reapplies
+the flow defaults, subject to the rewrite-mode exception below. Via the API, send the
 request field `orchestrator_flow`. `_ALLOWED_ORCHESTRATION_FLOWS` can restrict
 which flows users may pick.
 
@@ -468,20 +530,35 @@ can be overridden for the session:
 | What | CLI example | API field |
 | --- | --- | --- |
 | Retrieval language | `retrieval_language=native` | `retrieval_language` |
-| Query versions | `main_query_source=ORIGINAL_QUERY`, `secondary_query_source=…`, `rerank_query_source=…` | same names |
-| Restrict retrievers | `force_retrieve_mode=VECTOR_BM25` | `force_retrieve_mode` |
-| Single stages | `query_rewrite=false`, `bm25=false`, `indexed_wordnet=true`, `rerank_stage=false`, … | — |
-| Answer scoring | `confidence_evaluation=llm` | `confidence_evaluation` |
+| Query versions | `main_retrieval_query_source=ORIGINAL_QUERY`, `secondary_guardrail_query_source=…`, `reranking_query_source=…` | same names |
+| Retriever switches | `hyde=true`, `bm25=false` | `enable_hyde_retriever`, `enable_bm25_retriever` |
+| HyDE weight | `hyde_weight=0.5` | `hyde_weight` |
+| Single stages | `query_rewrite=false`, `bm25=false`, `indexed_wordnet=true`, … | — |
+| Reranking | `rerank=true` / `rerank=false` (`1` / `0` also accepted) | `rerank` |
+| Diagnostics/text review | `confidence_evaluation=llm` | `confidence_evaluation` |
 
-`force_retrieve_mode` deserves a word of explanation. A local mode such as
-`VECTOR` or `VECTOR_BM25` limits the retrievers to the ones it names; it never
-switches on a retriever the flow has switched off. `ALL` does not restrict
-anything, and `WEB` skips local retrieval altogether (web search must be enabled
-by the administrator). When a retriever is skipped because of such an override,
-the orchestration status line names the responsible setting, for example
-`cli_knob=force_retrieve_mode=BM25`.
+**One rerank control.** The flow's `run_rerank` supplies the default;
+session/API `rerank` overrides it in either direction. `rerank-` clears the CLI
+override and inherits the flow again. The same resolved flag controls
+language-scoped fusion, cross-encoder execution and eligibility for fallback/rescue.
+For example, `rerank=true` enables reranking even with `ENGLISH_ALL_NO_RERANK`;
+that flow's separate fallback/rescue defaults remain off.
 
-Selecting a flow again resets all of these overrides to the flow's values.
+The former `rerank_stage` / `enable_rerank` control and its aliases are removed;
+use only `rerank`. API requests containing either old name return HTTP 400,
+even when `rerank` is also supplied. There is no separate session-stage gate.
+
+For web-only retrieval use `web_search=web_only` (web search must be enabled
+by the administrator). Select local retrievers using their individual switches.
+
+Selecting a flow again resets these overrides except an explicit
+`query_rewrite` mode (`salient`, `salient_fallback`, `last_answer` or `off`).
+That mode survives selection and reasserts the rewrite enable/disable state;
+for example, `query_rewrite=off` stays off after selecting `ENGLISH_ALL`.
+Use `query_rewrite-` **before** selecting the flow to clear the named-mode
+override and restore its rewrite baseline. Boolean `query_rewrite=true/false`
+settings do not retain a named-mode override, except when enabling rewriting
+must replace a configured `off` mode with `salient_fallback`.
 
 **Old names.** Flows that were renamed keep working under their old names
 through `_ORCHESTRATION_FLOW_ALIASES`: `BGE_ENC_XENC` → `NATIVE_ALL`,
@@ -519,17 +596,16 @@ Text keys:
 | --- | --- | --- | --- |
 | `explanation` | nonempty text | omitted | Flow baseline shown at retrieval start regardless of debug level; overrides and runtime gates can change actual execution. |
 | `retrieval_language` | `english`, `native` | `english` | Language the pipeline works in. |
-| `main_query_source` | `ORIGINAL_QUERY`, `TRANSLATED_QUERY`, `REWRITTEN_QUERY` | `REWRITTEN_QUERY` | Query version of the main leg. |
-| `secondary_query_source` | same | `TRANSLATED_QUERY` | Query version of the secondary leg. |
-| `rerank_query_source` | same | `REWRITTEN_QUERY` | Query version the reranker compares chunks with. Use `ORIGINAL_QUERY` only with a multilingual reranker. |
-| `force_retrieve_mode` | `""` or a mode from `_ALLOWED_RETRIEVE_MODES` (`VECTOR`, `BM25`, `GRAPH`, `REGEX`, pairs such as `VECTOR_BM25`, `ALL`, `WEB`) | `""` | Optional restriction of the retrievers, see above. |
-| `confidence_evaluation` | `off`, `heuristic`, `llm`, `both` | `both` | Answer-quality scoring; does not affect retrieval. |
+| `main_retrieval_query_source` | `ORIGINAL_QUERY`, `TRANSLATED_QUERY`, `REWRITTEN_QUERY` | `REWRITTEN_QUERY` | Query version of the main leg. |
+| `secondary_guardrail_query_source` | same | `TRANSLATED_QUERY` | Query version of the secondary leg. |
+| `reranking_query_source` | same | `REWRITTEN_QUERY` | Web/unmatched-local scoring query; prepared language queries or split needs take precedence for matching local chunks. Use `ORIGINAL_QUERY` only with a multilingual reranker. |
+| `confidence_evaluation` | `off`, `heuristic`, `llm`, `both` | `both` | Retrieval diagnostics and/or answer-only text ratings; not correctness verification. Does not affect retrieval. |
 
-On/off keys (`True`/`False`; missing means `True`):
+On/off keys (`True`/`False`; missing means `True`, except `run_hyde`, which defaults to `False`):
 
 | Key | When `True` | CLI name |
 | --- | --- | --- |
-| `use_query_rewrite` | allow rewriting according to the selected mode; `False` forces `off` (session setting also accepts mode names) | `query_rewrite` |
+| `use_query_rewrite` | baseline permission to rewrite; an explicit session mode survives flow selection and reasserts the rewrite state | `query_rewrite` |
 | `use_keyword_action_splitter` | split requests into retrieval questions and an answer action | `keyword_action_splitter` |
 | `use_pronoun_substitution` | allow contextual reference resolution | `pronoun_subst` |
 | `use_secondary_query` | run the secondary leg | `secondary_query` |
@@ -539,7 +615,8 @@ On/off keys (`True`/`False`; missing means `True`):
 | `translate_indexed_queries` | translation into each bucket's language | `indexed_translate` |
 | `expand_indexed_queries_with_synonyms` | add English WordNet synonyms during indexed query shaping | `indexed_wordnet` / `indexed_synonyms` |
 | `run_vector`, `run_bm25`, `run_graph`, `run_regex` | run that retriever | `vector`, `bm25`, `graph`, `regex` |
-| `run_rerank` | baseline rerank state (the session knob `rerank` wins) | `rerank_stage` |
+| `run_hyde` | run hypothetical-passage vector retrieval | `hyde` |
+| `run_rerank` | default rerank state; session `rerank` overrides it, unset inherits | `rerank` |
 | `run_low_score_fallback` | low-score fallback | `low_score_fallback` |
 | `run_low_recall_rescue` | low-recall rescue | `low_recall_rescue` |
 | `run_grounding` | grounding | `grounding` |
@@ -548,6 +625,33 @@ The global `_INDEXED_QUERY` block in the same file applies to every flow. It
 controls how many chunks are scanned to discover document languages, what
 happens when a bucket translation fails (`skip_language` or `stop`), and
 whether paraphrases also reach the indexed retrievers.
+
+---
+
+## Regression checks
+
+From the project root on Windows, use the project environment to check flow
+defaults, CLI/API overrides, removed-alias rejection, candidate handling and fallback/rescue:
+
+```powershell
+$python = ".\.venv\Scripts\python.exe"
+$tests = @(
+    "tests\test_flow_config.py",
+    "tests\test_query_parts_flow_overrides.py",
+    "tests\test_chat_completion_handler.py",
+    "tests\test_orchestrator.py",
+    "tests\test_orchestrator_helpers.py",
+    "tests\test_chunk_selector.py",
+    "tests\test_merge_dedup_config.py",
+    "tests\test_rerank_query_shadow.py"
+)
+& $python -m pytest @tests -q
+& $python -m pyright --pythonpath $python @tests
+```
+
+The flow-configuration fixture uses real `Session` instances, while API stubs
+declare the fields they exercise. These checks cover control wiring and typing,
+not live model or external-service availability.
 
 ---
 

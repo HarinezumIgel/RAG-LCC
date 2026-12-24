@@ -5,6 +5,7 @@ from typing import Any, cast
 from AI.LLMOptions import build_sampling_options
 from Chat.RagRetrievalContext import RagRetrievalContext
 from Globals.Session import Session
+from Orchestrator.FlowVisionalizer import FlowVisionalizer
 
 
 class QueryExpansion(RagRetrievalContext):
@@ -82,6 +83,7 @@ class QueryExpansion(RagRetrievalContext):
                 f"Alternate queries: generating up to {num_variants} retrieval variants from the normalized query.",
             )
 
+            FlowVisionalizer.print_label(mySession, "F08", "started")
             result: dict[str, str] = LLMCaller().call_llm(
                 model=llm_model,
                 prompt=formatted,
@@ -94,6 +96,7 @@ class QueryExpansion(RagRetrievalContext):
                 model_role="_ACTIVE_LLM_REWRITE_PROMPT",
             )
         except Exception as exc:
+            FlowVisionalizer.print_label(mySession, "F08", "failed: query expansion")
             self.pretty.write(
                 "W",
                 "MultiQuery",

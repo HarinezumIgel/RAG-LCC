@@ -112,10 +112,10 @@ class _StubSession:
         self.chat_name: str = "test_chat"
         self.debug_level: int = debug_level
         self.debug_mode: str = "ge"
-        self.post_rewrite_query_en: str | None = None
         self.final_retrieval_query: str | None = None
-        self.orig_translated_query_en: str | None = None
-        self.t1_query: str | None = None
+        self.rerank: bool | None = None
+        self.final_retrieval_query: str | None = None
+        self.history_rewrite_input_query: str | None = None
         self.enable_low_score_fallback: bool | None = low_score_fallback_enabled
         self.enable_low_recall_rescue: bool | None = low_recall_rescue_enabled
         self.rerank_low_confidence_fallback_triggered: bool = False
@@ -202,6 +202,18 @@ class TestSingleChunkBoostInit:
     def test_low_score_fallback_can_be_disabled(self):
         sel = _make_selector(_StubSession(fallback_enabled=False))
         assert sel.rerank_low_score_fallback_enabled is False
+
+    def test_rerank_toggle_gates_fallbacks_without_erasing_preferences(self):
+        session = _StubSession()
+        session.rerank = False
+        disabled = _make_selector(session)
+        assert disabled.rerank_low_score_fallback_enabled is False
+        assert disabled.rerank_low_recall_rescue_enabled is False
+
+        session.rerank = True
+        enabled = _make_selector(session)
+        assert enabled.rerank_low_score_fallback_enabled is True
+        assert enabled.rerank_low_recall_rescue_enabled is True
 
 
 # ===========================================================================
@@ -345,6 +357,78 @@ class TestFilterThresholdMessage:
 
 
 class TestPrintFinalScore:
+    def test_retriever_markers_are_styled_for_hits_and_misses(self):
+        from Helpers.Helpers import colorize_retriever_sources
+
+        session = _StubSession(debug_level=1000)
+        selector = _make_selector(session)
+        content = "x" * 140
+        miss = _make_chunk(
+            score=0.1, path="/docs/miss.txt", sources="Vector,HyDE", content=content
+        )
+        hit = _make_chunk(
+            score=0.9, path="/docs/hit.txt", sources="BM25,Web", content=content
+        )
+        miss.metadata["chunk_id"] = "miss-id"
+        hit.id = "hit-id"
+        selector._print_final_score([(miss, 0.1, 0.5, 0.1)], [(hit, 0.9, 0.5, 1.0)])
+
+        rows = [
+            call
+            for call in session.pretty.calls
+            if call[1].get("display_formatter") is colorize_retriever_sources
+        ]
+        assert len(rows) == 2
+        assert "[V H - - - -]" in rows[0][0][2]
+        assert "[- - B - - W]" in rows[1][0][2]
+        assert all("x" * 60 in row[0][2] and "x" * 61 not in row[0][2] for row in rows)
+        assert rows[0][0][2].endswith("miss-id")
+        assert rows[1][0][2].endswith("hit-id")
+        assert any("Chunk ID" in str(call[0][2]) for call in session.pretty.calls)
+
+    def test_selected_table_shows_id_and_marks_missing_id(self):
+        session = _StubSession()
+        selector = _make_selector(session)
+        first = _make_chunk(score=0.9, path="/docs/one.txt", content="first\nline")
+        first.metadata["chunk_id"] = "selected-id"
+        second = _make_chunk(score=0.8, path="/docs/two.txt")
+        selector._debugPrint([first, second])
+        messages = [call[0][2] for call in session.pretty.calls]
+        assert any("Chunk ID" in message for message in messages)
+        assert any(
+            "first line" in message and message.endswith("selected-id")
+            for message in messages
+        )
+        assert any(
+            "two.txt" in message and message.endswith("<unavailable>")
+            for message in messages
+        )
+
+    def test_selected_and_score_tables_do_not_wrap(self, capsys):
+        from Gui.PrettyWriter import PrettyWriter
+
+        writer = object.__new__(PrettyWriter)
+        writer.always_on = True
+        writer.logger = Mock()
+        writer.cfg = Mock()
+        writer.cfg.get.return_value = 100
+        selector = _make_selector(_StubSession())
+        selector.pretty = writer
+        doc = _make_chunk(score=0.9, path="/docs/test.pdf", content="example preview")
+        doc.metadata["chunk_id"] = "chunk-123"
+        selector._debugPrint([doc])
+        selector._print_final_score([], [(doc, 0.9, 0.5, 0.9)])
+
+        lines = capsys.readouterr().out.splitlines()
+        assert (
+            sum(
+                "test.pdf" in line and "example preview" in line and "chunk-123" in line
+                for line in lines
+            )
+            == 2
+        )
+        assert sum("Text" in line and "Chunk ID" in line for line in lines) == 2
+
     def test_smoke_no_crash_with_boosted_and_plain_chunks(self):
         session = _StubSession(threshold=0.59, boost=1.25, debug_level=1000)
         sel = _make_selector(session)
@@ -502,6 +586,32 @@ class TestFilterThresholdRerankSkip:
         assert result == []
         assert sel._rerank_skipped is False
 
+    @pytest.mark.parametrize(
+        ("configured", "override", "flow", "rerank", "expected"),
+        [
+            (False, True, True, True, True),
+            (True, False, True, True, False),
+            (False, True, False, True, False),
+            (False, True, True, False, False),
+        ],
+    )
+    def test_session_override_respects_other_gates(
+        self, configured, override, flow, rerank, expected
+    ):
+        session = _StubSession(
+            threshold=self._THRESHOLD,
+            boost=1.0,
+            fallback_enabled=configured,
+            low_score_fallback_enabled=flow,
+            low_recall_rescue_enabled=False,
+        )
+        session.rerank_low_score_fallback = override
+        session.rerank = rerank
+        selector = _make_selector(session)
+        chunk = _make_chunk(score=self._POOL_MAX, path="/docs/a.pdf")
+        selector.filter_threshold([chunk])
+        assert selector._rerank_skipped is expected
+
     def test_skip_message_not_emitted_when_fallback_disabled(self):
         """No 'Rerank skipped' message is printed when fallback is disabled."""
         session = _StubSession(
@@ -559,7 +669,7 @@ class TestFilterThresholdLowRecallRescue:
     def test_rescues_query_overlap_chunk_from_large_pool(self):
         """Large pools with sparse local hits rescue overlap misses by retrieval rank."""
         session = _StubSession(threshold=0.60, boost=1.0)
-        session.post_rewrite_query_en = (
+        session.final_retrieval_query = (
             "show me the pcie card slots for the lenovo thinkstation p620"
         )
         sel = _make_selector(session)
@@ -601,7 +711,7 @@ class TestFilterThresholdLowRecallRescue:
         self,
     ):
         session = _StubSession(threshold=0.60, boost=1.0)
-        session.post_rewrite_query_en = "show me the pcie card slots"
+        session.final_retrieval_query = "show me the pcie card slots"
         sel = _make_selector(session)
 
         hits = [
@@ -654,7 +764,7 @@ class TestFilterThresholdLowRecallRescue:
             boost=1.0,
             low_recall_rescue_enabled=False,
         )
-        session.post_rewrite_query_en = (
+        session.final_retrieval_query = (
             "show me the pcie card slots for the lenovo thinkstation p620"
         )
         sel = _make_selector(session)
@@ -695,7 +805,7 @@ class TestFilterThresholdLowRecallRescue:
     def test_does_not_rescue_when_query_overlap_absent(self):
         """No overlap terms means no rescue, even in a large sparse pool."""
         session = _StubSession(threshold=0.60, boost=1.0)
-        session.post_rewrite_query_en = "show me pcie card slots"
+        session.final_retrieval_query = "show me pcie card slots"
         sel = _make_selector(session)
 
         hits = [
@@ -723,7 +833,7 @@ class TestFilterThresholdLowRecallRescue:
     def test_rescue_log_reports_inputs_and_fixed_k_without_session_mutation(self):
         """Rescue trigger log includes input knobs and local fixed_k; session stays untouched."""
         session = _StubSession(threshold=0.60, boost=1.0)
-        session.post_rewrite_query_en = "show me pcie card slots"
+        session.final_retrieval_query = "show me pcie card slots"
         session.retriever_k = 30
         session.final_chunks_to_llm = 15
         sel = _make_selector(session)

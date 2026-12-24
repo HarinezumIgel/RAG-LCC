@@ -18,9 +18,9 @@ QUERY_SOURCES: tuple[str, ...] = (
     "TRANSLATED_QUERY",
     "ORIGINAL_QUERY",
 )
-DEFAULT_MAIN_QUERY_SOURCE = "REWRITTEN_QUERY"
-DEFAULT_SECONDARY_QUERY_SOURCE = "TRANSLATED_QUERY"
-DEFAULT_RERANK_QUERY_SOURCE = "REWRITTEN_QUERY"
+DEFAULT_MAIN_RETRIEVAL_QUERY_SOURCE = "REWRITTEN_QUERY"
+DEFAULT_SECONDARY_GUARDRAIL_QUERY_SOURCE = "TRANSLATED_QUERY"
+DEFAULT_RERANKING_QUERY_SOURCE = "REWRITTEN_QUERY"
 
 RETRIEVAL_LANGUAGE_MODES: tuple[str, ...] = ("ENGLISH", "NATIVE")
 DEFAULT_RETRIEVAL_LANGUAGE_MODE = "ENGLISH"
@@ -37,6 +37,7 @@ FLOW_SWITCH_KEY_TO_FIELD: dict[str, str] = {
     "translate_indexed_queries": "enable_indexed_query_translation",
     "expand_indexed_queries_with_synonyms": "enable_indexed_query_wordnet_expansion",
     "run_vector": "enable_vector_retriever",
+    "run_hyde": "enable_hyde_retriever",
     "run_bm25": "enable_bm25_retriever",
     "run_graph": "enable_graph_retriever",
     "run_regex": "enable_regex_retriever",
@@ -48,10 +49,9 @@ FLOW_SWITCH_KEY_TO_FIELD: dict[str, str] = {
 
 FLOW_VALUE_KEYS: tuple[str, ...] = (
     "explanation",
-    "force_retrieve_mode",
-    "main_query_source",
-    "secondary_query_source",
-    "rerank_query_source",
+    "main_retrieval_query_source",
+    "secondary_guardrail_query_source",
+    "reranking_query_source",
     "retrieval_language",
     "confidence_evaluation",
 )
@@ -63,24 +63,33 @@ KNOWN_FLOW_KEYS: frozenset[str] = frozenset(FLOW_SWITCH_KEY_TO_FIELD) | frozense
 LOCAL_RETRIEVERS: tuple[str, ...] = ("VECTOR", "BM25", "GRAPH", "REGEX")
 
 
+def flow_switch_default(key: str) -> bool:
+    """Keep new optional HyDE disabled in older/custom flow profiles."""
+    return key != "run_hyde"
+
+
 # ---------------------------------------------------------------------------
 # Config access
 # ---------------------------------------------------------------------------
 
 
 def _cfg_dict(cfg: Any, key: str) -> dict[str, Any]:
+    """Read a config dictionary, returning an empty mapping when unavailable."""
     return cfg.get_dict(key, {}) if cfg is not None else {}
 
 
 def _cfg_list(cfg: Any, key: str) -> list[Any]:
+    """Read a config list, returning an empty list when unavailable."""
     return cfg.get_list(key, []) if cfg is not None else []
 
 
 def _cfg_str(cfg: Any, key: str) -> str:
+    """Read and trim a config string, returning an empty string when unavailable."""
     return cfg.get_str(key, "").strip() if cfg is not None else ""
 
 
 def normalize_name(name: Any) -> str:
+    """Normalize a flow name or selector for case-insensitive lookup."""
     return str(name or "").strip().upper()
 
 
@@ -122,7 +131,6 @@ def load_flow_map(cfg: Any) -> dict[str, dict[str, Any]]:
     flow_map = normalize_flow_map(_cfg_dict(cfg, "_ORCHESTRATION_FLOWS"))
     validate_flow_profiles(
         flow_map,
-        allowed_retrieve_modes=allowed_retrieve_modes(cfg),
         allowed_query_sources=allowed_query_sources(cfg),
     )
     return flow_map
@@ -171,6 +179,7 @@ def flow_profile_raw(cfg: Any, flow_name: Any) -> dict[str, Any]:
 
 
 def allowed_retrieve_modes(cfg: Any) -> set[str]:
+    """Return configured retrieval modes in normalized form."""
     return {
         normalize_name(item)
         for item in _cfg_list(cfg, "_ALLOWED_RETRIEVE_MODES")
@@ -179,6 +188,7 @@ def allowed_retrieve_modes(cfg: Any) -> set[str]:
 
 
 def allowed_query_sources(cfg: Any) -> list[str]:
+    """Return configured query sources, or the built-in choices when unset."""
     allowed: list[str] = []
     for item in _cfg_list(cfg, "_ALLOWED_ORCHESTRATION_QUERY_SOURCES"):
         key = normalize_name(item)
@@ -188,6 +198,7 @@ def allowed_query_sources(cfg: Any) -> list[str]:
 
 
 def normalize_query_source(value: Any, allowed: list[str], default: str) -> str:
+    """Keep an allowed query source or select the configured fallback."""
     key = normalize_name(value)
     if key in allowed:
         return key
@@ -228,7 +239,6 @@ def narrows_local_retrievers(retrieve_mode: str | None) -> bool:
 def validate_flow_profiles(
     flow_map: dict[str, dict[str, Any]],
     *,
-    allowed_retrieve_modes: set[str] | None = None,
     allowed_query_sources: list[str] | None = None,
 ) -> None:
     """Raise ConfigurationError listing every invalid flow key or value."""
@@ -247,17 +257,6 @@ def validate_flow_profiles(
             elif key in FLOW_SWITCH_KEY_TO_FIELD:
                 if not isinstance(value, bool):
                     problems.append(f"{where}: must be True or False, got {value!r}")
-            elif key == "force_retrieve_mode":
-                mode = normalize_name(value)
-                if (
-                    mode
-                    and allowed_retrieve_modes
-                    and mode not in allowed_retrieve_modes
-                ):
-                    problems.append(
-                        f"{where}: {value!r} not in _ALLOWED_RETRIEVE_MODES "
-                        f"({', '.join(sorted(allowed_retrieve_modes))})"
-                    )
             elif key.endswith("_query_source"):
                 if normalize_name(value) not in sources:
                     problems.append(f"{where}: {value!r} not in {', '.join(sources)}")

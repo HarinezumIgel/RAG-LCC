@@ -725,13 +725,6 @@ class FileUtils:
             self._stopwords_cache[stopword_lang] = []
             return []
 
-    # Example of delegating to FileUtils
-    def delete_path(self, path: str) -> bool:
-        """
-        Delete a file or directory at the given path.
-        """
-        return self.delete_file_or_dir(path)
-
     def is_safe_path(self, filepath: str) -> bool:
         """Return True when a file or directory path passes the guard."""
         if not filepath or not filepath.strip():
@@ -950,26 +943,6 @@ class FileUtils:
         except Exception:
             pass
         return False, text
-
-    def is_file_or_path(self, filename: str) -> str:
-        """
-        Determine if filename is a file, directory, or path (Windows/relative).
-        """
-        p = Path(filename)
-
-        # Check if there's a drive letter (indicative of an absolute Windows path)
-        if p.drive:
-            if p.suffix:  # file extension exists → file with full path
-                return "FileWithPath"
-            else:
-                return "Directory"
-        else:
-            # It's a relative path or file name
-            if p.suffix:  # relative file with extension
-                return "File"
-            else:
-                # Relative file name without extension
-                return "file"
 
 
 def build_csv_path(friendly_name: str, status: str, stamp: str, log_dir: str) -> str:

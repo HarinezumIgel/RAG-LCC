@@ -85,7 +85,7 @@ class ClassifyHelper:
         top_n_first: int,
         top_n_second: int,
         embed_model_name: str,
-        embedding: torch.Tensor,
+        embedding: torch.Tensor | None,
     ) -> tuple[List[tuple[str, float]], torch.Tensor]:
         """
         Two-stage keyword extraction with KeyBERT and conversion into embeddings.

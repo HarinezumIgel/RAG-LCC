@@ -14,11 +14,9 @@ from typing import Any, Dict, List, Protocol, runtime_checkable
 class RetrieverProtocol(Protocol):
     """Shared contract for persistent local retrieval indexes."""
 
-    def get_index_dir(self, collection_name: str) -> str:
-        """Return the index directory for a collection."""
-
     def is_loaded_for(self, collection_name: str) -> bool:
         """Return True when in-memory state matches the collection."""
+        ...
 
     def load_or_rebuild(
         self,
@@ -28,15 +26,6 @@ class RetrieverProtocol(Protocol):
         /,
     ) -> None:
         """Load persisted index state or rebuild from the collection."""
-
-    def build_and_persist(
-        self,
-        index_directory: str,
-        collection_name: str,
-        collection: Any,
-        /,
-    ) -> None:
-        """Force full rebuild and persist to disk."""
 
     def persist(self, index_directory: str, /) -> None:
         """Persist current in-memory state to disk."""
@@ -59,3 +48,4 @@ class RetrieverProtocol(Protocol):
         file_filter: Dict[str, Any] | None = None,
     ) -> List[Any]:
         """Return ranked retrieval results as document-like objects."""
+        ...

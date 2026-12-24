@@ -706,6 +706,32 @@ def test_txt_marker_empty_snippets_returns_unchanged():
     assert out == original
 
 
+@pytest.mark.parametrize(
+    ("line", "snippet", "matched"),
+    [
+        ("a b c", "x a b c y", False),
+        ("a b c d", "x a b c d y", True),
+        ("prefix abcdefghijk suffix", "abcdefghijk", False),
+        ("prefix abcdefghijkl suffix", "abcdefghijkl", True),
+        ("élève jump CAFÉ_2 end", "ÉLÈVE—JUMP! café_2 END", True),
+        ("a b c d", "a b x c d", False),
+    ],
+)
+def test_txt_marker_matching_boundaries(
+    tmp_path: Path, line: str, snippet: str, matched: bool
+):
+    source = tmp_path / "source.txt"
+    source.write_text(line, encoding="utf-8")
+
+    result = (
+        PlainTextVisualMarker()
+        .mark_to_bytes(source, [ChunkSnippet(text=snippet)])
+        .decode("utf-8")
+    )
+
+    assert result == (f"<mark>{line}</mark>" if matched else line)
+
+
 @fish_txt_required
 def test_txt_marker_does_not_modify_source(tmp_path: Path):
     work = tmp_path / "Fish.txt"
@@ -930,3 +956,20 @@ def test_find_rects_prefers_full_match_over_windows():
     ]
     rects = _find_rects(page_words, page_height=100.0, text="one two three four")
     assert len(rects) == 1
+
+
+def test_find_rects_fragment_fallback_preserves_order_and_deduplicates():
+    from VisualMarkers.PdfVisualMarker import _find_rects
+
+    page_words = [
+        _word(word, i * 10)
+        for i, word in enumerate(
+            ["alpha", "bravo", "charlie", "zulu", "delta", "echo", "foxtrot"]
+        )
+    ]
+    text = "Alpha bravo charlie.\nAlpha bravo charlie.\nDelta echo foxtrot."
+
+    assert _find_rects(page_words, page_height=100.0, text=text) == [
+        (0, 95.0, 30, 100.0),
+        (40, 95.0, 70, 100.0),
+    ]

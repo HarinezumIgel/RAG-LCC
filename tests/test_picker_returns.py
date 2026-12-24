@@ -1,9 +1,12 @@
 from pathlib import Path
+import os
 from unittest.mock import MagicMock
 
 import pytest
 from InquirerPy import inquirer  # type: ignore[attr-defined]
+from InquirerPy.base.control import Choice  # type: ignore[attr-defined]
 from prompt_toolkit.application import create_app_session
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
@@ -35,6 +38,81 @@ def test_real_picker_return_with_keyboard_input() -> None:
             keyboard.send_text("\x1b[B\r")
             with pytest.raises(PickerCancelled):
                 pick_value(inquirer, choices=[True], message="Choose", default=True)
+
+
+def test_multiline_picker_shows_highlighted_choice_when_scrolling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FixedOutput(DummyOutput):
+        def get_size(self) -> Size:
+            return Size(rows=24, columns=40)
+
+    choices = [
+        Choice(
+            value=index,
+            name=f"FLOW_{index} START_{index}\n" + "  detail\n" * 11 + f"  END_{index}",
+        )
+        for index in range(8)
+    ]
+    monkeypatch.setattr("shutil.get_terminal_size", lambda: os.terminal_size((40, 24)))
+    snapshots: dict[int, str] = {}
+    with create_pipe_input() as keyboard:
+
+        class TrackingInquirer:
+            def select(self, **kwargs):
+                prompt = inquirer.select(**kwargs)
+                returning = False
+
+                def after_render(app):
+                    nonlocal returning
+                    screen = app.renderer._last_screen
+                    if screen is None:
+                        return
+                    index = prompt.content_control.selected_choice_index
+                    if not returning and index < 7:
+                        keyboard.send_text("\x1b[B")
+                    else:
+                        snapshots[index] = "\n".join(
+                            "".join(screen.data_buffer[y][x].char for x in range(40))
+                            for y in range(24)
+                        )
+                        if not returning:
+                            returning = True
+                            keyboard.send_text("\x1b[A")
+                        else:
+                            keyboard.send_text("\r")
+
+                prompt.application.after_render += after_render
+                return prompt
+
+        with create_app_session(input=keyboard, output=FixedOutput()):
+            selected = pick_value(
+                TrackingInquirer(),
+                choices=choices,
+                message="Choose",
+                default=0,
+                multiline=True,
+                max_height="100%",
+            )
+
+    assert selected == 6
+    for index in (6, 7):
+        assert f"START_{index}" in snapshots[index]
+        assert f"END_{index}" in snapshots[index]
+
+
+def test_multiline_picker_return_preserves_cancellation() -> None:
+    with create_pipe_input() as keyboard:
+        with create_app_session(input=keyboard, output=DummyOutput()):
+            keyboard.send_text("\x1b[B\r")
+            with pytest.raises(PickerCancelled):
+                pick_value(
+                    inquirer,
+                    choices=[Choice(0, name="Flow\n  explanation")],
+                    message="Choose",
+                    default=0,
+                    multiline=True,
+                )
 
 
 def test_file_history_return_preserves_current_selection(

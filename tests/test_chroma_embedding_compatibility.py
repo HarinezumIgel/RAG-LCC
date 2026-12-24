@@ -240,8 +240,9 @@ def test_ragchat_rejects_missing_collection_without_creating_it(
     rag.bm25_retriever = MagicMock(INDEX_FILENAME=index_filename)
     rag.graph_retriever = MagicMock(INDEX_FILENAME=index_filename)
     rag.regex_retriever = MagicMock(INDEX_FILENAME=index_filename)
-    for retriever in (rag.bm25_retriever, rag.graph_retriever, rag.regex_retriever):
-        retriever.get_index_dir.return_value = directory
+    rag.bm25_retriever.get_bm25_dir.return_value = directory
+    rag.graph_retriever.get_graph_dir.return_value = directory
+    rag.regex_retriever.get_regex_dir.return_value = directory
 
     with patch.object(helper, "get_or_create_collection") as create:
         with pytest.raises(CollectionNotFoundError, match="case-sensitive"):
@@ -255,6 +256,58 @@ def test_ragchat_rejects_missing_collection_without_creating_it(
         call.args[:2] == ("E", "Collection") and requested_name in call.args[2]
         for call in helper.pretty.write.call_args_list
     )
+
+
+@pytest.mark.parametrize("missing", [None, "Graph"])
+def test_ragchat_validates_index_directories_using_real_retrievers(
+    tmp_path: Path,
+    missing: str | None,
+) -> None:
+    from Chat.RAGChatImpl import RAGChatImpl
+    from Globals.Session import Session
+    from Retrievers.BM25Retriever import BM25Retriever
+    from Retrievers.GraphRetriever import GraphRetriever
+    from Retrievers.RegexRetriever import RegexRetriever
+
+    roots = {label: tmp_path / label for label in ("BM25", "Graph", "Regex")}
+    cfg = MagicMock()
+    cfg.get_str.side_effect = lambda key: {
+        "_BM25_INDEX.BM25_INDEX_DIR": str(roots["BM25"]),
+        "_GRAPH_INDEX.GRAPH_INDEX_DIR": str(roots["Graph"]),
+    }[key]
+    bm25 = object.__new__(BM25Retriever)
+    graph = object.__new__(GraphRetriever)
+    regex = object.__new__(RegexRetriever)
+    bm25.cfg = cfg
+    graph.cfg = cfg
+    regex._regex_index_dir = str(roots["Regex"])
+    for label, retriever in (("BM25", bm25), ("Graph", graph), ("Regex", regex)):
+        index_dir = roots[label] / "collection"
+        index_dir.mkdir(parents=True)
+        if label != missing:
+            (index_dir / retriever.INDEX_FILENAME).touch()
+
+    helper = MagicMock()
+    helper.change_chroma_collection.return_value = ("collection", str(tmp_path))
+    helper.get_chroma_client_and_collection.return_value = (MagicMock(), MagicMock())
+    rag = object.__new__(RAGChatImpl)
+    rag.chromaDBHelper = helper
+    rag.pretty = MagicMock()
+    rag.bm25_retriever = bm25
+    rag.graph_retriever = graph
+    rag.regex_retriever = regex
+    rag.embedder = MagicMock()
+
+    with patch("Chat.RAGChatImpl.Chroma"):
+        if missing:
+            with pytest.raises(CollectionNotFoundError, match="Graph index"):
+                rag._set_vector_store(Session())
+            helper.get_chroma_client_and_collection.assert_not_called()
+        else:
+            assert rag._set_vector_store(Session()) is True
+            helper.get_chroma_client_and_collection.assert_called_once_with(
+                str(tmp_path), "collection", create_if_missing=False
+            )
 
 
 @pytest.mark.parametrize("app_name", ["RAGChat", "RAGChatService", "RAGLoad"])

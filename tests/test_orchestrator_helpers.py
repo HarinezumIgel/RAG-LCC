@@ -10,19 +10,48 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from Globals.Session import Session
 from Gui.Colors import BRIGHT_MAGENTA, CYAN
 from Orchestrator.Orchestrator import Orchestrator
+from Orchestrator.IndexedRetrievalPlanner import IndexedRetrievalPlanner
+from Orchestrator.LocalRetrievalPipeline import LocalRetrievalPipeline
 from Orchestrator.OrchestratorHelper import OrchestratorHelper
 from Orchestrator.OrchestratorMessages import OrchestratorMessages
 from Orchestrator.OrchestratorOverrides import OrchestratorOverrides
 from Orchestrator.OrchestratorTypes import (
     GuardrailInputs,
+    IndexedStageIteration,
     IndexedStageResult,
     LocalDocs,
     OriginalQueryLeg,
     PostGatePipelineInputs,
     RetrievalPlan,
 )
+
+
+class _OrchestratorProbe(Orchestrator):
+    resolve_stage_execution_gates = Orchestrator._resolve_stage_execution_gates
+    run_post_gate_pipeline = Orchestrator._run_post_gate_pipeline
+    is_web_search_allowed = Orchestrator._is_web_search_allowed
+    apply_web_prefilters = Orchestrator._apply_web_prefilters
+
+
+class _PlannerProbe(IndexedRetrievalPlanner):
+    expand_stage_iterations = staticmethod(
+        IndexedRetrievalPlanner._expand_stage_iterations
+    )
+    indexed_guardrail_disabled_reason = (
+        IndexedRetrievalPlanner._indexed_guardrail_disabled_reason
+    )
+    shape_stage_iteration_queries = (
+        IndexedRetrievalPlanner._shape_stage_iteration_queries
+    )
+
+
+class _LocalPipelineProbe(LocalRetrievalPipeline):
+    run_original_query_indexed_leg = (
+        LocalRetrievalPipeline._run_original_query_indexed_leg
+    )
 
 
 class _PrettyStub:
@@ -63,18 +92,104 @@ def _query_status(messages: OrchestratorMessages, query: str) -> None:
         mySession=_debug_session(),
         flow_name="test",
         target_language="de",
-        primary_query_source="REWRITTEN_QUERY",
+        main_retrieval_query_source="REWRITTEN_QUERY",
         primary_source_language="en",
         was_translated=False,
-        primary_query=query,
+        main_retrieval_query=query,
         stage_primary_query=query,
-        guardrail_query_source="TRANSLATED_QUERY",
+        secondary_guardrail_query_source="TRANSLATED_QUERY",
         guardrail_source_language="en",
-        guardrail_query="",
+        secondary_guardrail_query="",
         stage_guardrail_query="",
         guardrail_disabled_reason="disabled_by_flow",
         indexed_shaping_enabled=False,
     )
+
+
+def test_orchestration_messages_forward_no_wrap() -> None:
+    _, messages, host = _helpers()
+    messages.write("I", "Stage", "content", color=CYAN, wrap=False)
+    assert host.pretty.options[-1] == {"color": CYAN, "wrap": False}
+
+
+def test_retriever_scores_preserve_native_direction_and_missing_values() -> None:
+    session = Session()
+    make = lambda **metadata: SimpleNamespace(metadata=metadata)
+    record = OrchestratorHelper.record_retriever_scores
+    record(session, "Vector", [make(chroma_sim=0.8), make(chroma_sim=0.2)])
+    record(session, "Vector", [make(chroma_sim=0.5)])
+    record(
+        session,
+        "Graph",
+        [make(graph_score=2), make(graph_score=7), make(graph_score=float("nan"))],
+    )
+    record(session, "Regex", [])
+    record(session, "BM25", [make()])
+
+    assert session.retriever_best_scores["Vector"].best == pytest.approx(0.2)
+    assert session.retriever_best_scores["Graph"].best == 7
+    assert session.retriever_best_scores["Graph"].missing_scores == 1
+    assert session.retriever_best_scores["Regex"].hits == 0
+    assert session.retriever_best_scores["BM25"].missing_scores == 1
+    session.reset_turn_state()
+    assert session.retriever_best_scores == {}
+    assert session.retriever_language_scores == {}
+    assert session.fusion_summary is None
+    assert session.reranker_summary is None
+    assert session.reranker_requested is None
+
+
+def test_retriever_scores_group_document_languages_across_searches() -> None:
+    session = Session()
+    session.retrieval_language = "en"
+    make = lambda **metadata: SimpleNamespace(metadata=metadata)
+    record = OrchestratorHelper.record_retriever_scores
+    record(session, "Vector", [])
+    assert session.retriever_language_scores["Vector"][""].hits == 0
+    record(
+        session,
+        "Vector",
+        [
+            make(Language="German", chroma_sim=0.8),
+            make(Language="ENGLISH", chroma_sim=0.4),
+            make(Language=None, chroma_sim=0.5),
+            make(Language=123, chroma_sim=float("inf")),
+        ],
+    )
+    record(
+        session,
+        "Vector",
+        [
+            make(Language="de", chroma_sim=0.2),
+            make(Language="en", chroma_sim=True),
+        ],
+    )
+    record(session, "Vector", [])
+    record(
+        session,
+        "BM25",
+        [
+            make(Language="de", bm25_score=4),
+            make(Language="de", bm25_score=9),
+            make(Language="en", bm25_score=3),
+        ],
+    )
+
+    vector = session.retriever_language_scores["Vector"]
+    assert set(vector) == {"de", "en", "unknown"}
+    assert (vector["de"].hits, vector["de"].best) == (2, 0.2)
+    assert (vector["en"].hits, vector["en"].best, vector["en"].missing_scores) == (
+        2,
+        0.4,
+        1,
+    )
+    assert (
+        vector["unknown"].hits,
+        vector["unknown"].best,
+        vector["unknown"].missing_scores,
+    ) == (2, 0.5, 1)
+    assert session.retriever_language_scores["BM25"]["de"].best == 9
+    assert session.retriever_language_scores["BM25"]["en"].best == 3
 
 
 @pytest.mark.parametrize(
@@ -111,9 +226,11 @@ def test_orchestration_progress_and_details_follow_session_debug(
 def test_orchestration_warnings_and_confidence_survive_disabled_debug() -> None:
     _, messages, host = _helpers()
     events: list[dict[str, Any]] = []
-    host.confidence_logger = SimpleNamespace(
-        log_step=lambda _session, **kwargs: events.append(kwargs)
-    )
+
+    def log_step(_session: Any, **kwargs: Any) -> None:
+        events.append(kwargs)
+
+    host.confidence_logger = SimpleNamespace(log_step=log_step)
     session: Any = SimpleNamespace(debug_level=0, debug_mode="le")
 
     messages.emit_flow_knob_stage_status(
@@ -139,7 +256,7 @@ def test_orchestration_warnings_and_confidence_survive_disabled_debug() -> None:
 
 def test_orchestrator_composes_named_helpers() -> None:
     _, _, host = _helpers()
-    orchestrator = Orchestrator(host)
+    orchestrator = _OrchestratorProbe(host)
 
     assert isinstance(orchestrator.orchestratorMessages, OrchestratorMessages)
     assert isinstance(orchestrator.orchestratorOverrides, OrchestratorOverrides)
@@ -148,12 +265,11 @@ def test_orchestrator_composes_named_helpers() -> None:
     assert not hasattr(orchestrator, "_apply_query_rewrite_flow_controls")
 
 
-def test_session_overrides_preserve_baseline_and_gate_fallbacks() -> None:
+def test_session_overrides_preserve_baseline_and_fallback_preferences() -> None:
     overrides, _, _ = _helpers()
     session: Any = SimpleNamespace(
-        enable_rerank=False,
-        force_retrieve_mode="WEB",
-        main_query_source="ORIGINAL_QUERY",
+        rerank=False,
+        main_retrieval_query_source="ORIGINAL_QUERY",
     )
     baseline = overrides.resolve_orchestration_flow_profile(session)
     effective = overrides.resolve_effective_flow_profile_for_session(session, baseline)
@@ -161,10 +277,10 @@ def test_session_overrides_preserve_baseline_and_gate_fallbacks() -> None:
 
     assert baseline.enable_rerank is True
     assert effective.enable_rerank is False
-    assert effective.retrieve_mode_override == "WEB"
-    assert effective.primary_query_source == "ORIGINAL_QUERY"
-    assert session.enable_low_score_fallback is False
-    assert session.enable_low_recall_rescue is False
+    assert effective.main_retrieval_query_source == "ORIGINAL_QUERY"
+    assert session.rerank is False
+    assert session.enable_low_score_fallback is True
+    assert session.enable_low_recall_rescue is True
     assert session.retrieval_language_mode == "ENGLISH"
 
 
@@ -177,19 +293,19 @@ def test_rerank_query_source_final_clears_previous_override() -> None:
         final_query="rewritten question",
         alternate_queries=[],
         retrieve_mode="ALL",
-        bm25_query="retrieval question",
-        orig_translated_query_en="translated question",
+        main_retrieval_query="retrieval question",
+        flow_translation_source_query="translated question",
     )
 
     overrides.apply_rerank_query_source(
         session,
         plan=plan,
-        flow_profile=replace(baseline, rerank_query_source="ORIGINAL_QUERY"),
+        flow_profile=replace(baseline, reranking_query_source="ORIGINAL_QUERY"),
     )
-    assert session.rerank_query == "native question"
+    assert session.reranking_query == "native question"
 
     overrides.apply_rerank_query_source(session, plan=plan, flow_profile=baseline)
-    assert session.rerank_query is None
+    assert session.reranking_query is None
 
 
 @pytest.mark.parametrize(
@@ -238,45 +354,12 @@ def test_always_on_writers_preserve_stage_color_and_previous_state(
 
 
 @pytest.mark.parametrize(
-    "writer", ["write_retrieval_orchestration", "write_multiquery_status"]
-)
-def test_always_on_writers_allow_an_unset_or_read_only_flag(writer: str) -> None:
-    _, messages, host = _helpers()
-    calls: list[tuple[str, str, str, dict[str, Any]]] = []
-
-    class _ReadOnlyPretty:
-        @property
-        def always_on(self) -> bool:
-            return False
-
-        def write(self, severity: str, stage: str, message: str, **kwargs: Any) -> None:
-            calls.append((severity, stage, message, kwargs))
-
-    host.pretty = _ReadOnlyPretty()
-    kwargs = (
-        {"mySession": _debug_session()}
-        if writer == "write_retrieval_orchestration"
-        else {}
-    )
-    getattr(messages, writer)(severity="I", message="read-only", color=None, **kwargs)
-    assert calls[0][2:] == ("read-only", {"color": None})
-
-    host.pretty = SimpleNamespace(
-        write=lambda severity, stage, message, **kwargs: calls.append(
-            (severity, stage, message, kwargs)
-        )
-    )
-    getattr(messages, writer)(severity="I", message="unset", color=None, **kwargs)
-    assert calls[1][2:] == ("unset", {"color": None})
-
-
-@pytest.mark.parametrize(
     ("flow_rerank", "session_rerank", "disabled_action", "cli_knob"),
     [
         (True, None, None, None),
         (True, 0, "Deactivated in session CLI", "rerank=0"),
         (False, None, "Deactivated because rerank stage is off", None),
-        (False, 1, "Deactivated in session CLI", "rerank=1"),
+        (False, 1, None, "rerank=1"),
     ],
 )
 @pytest.mark.parametrize("fallback", [False, True])
@@ -308,7 +391,9 @@ def test_rerank_fallback_statuses_preserve_flow_and_session_details(
         ("Low-recall rescue action", rescue),
     ):
         line = next(call[2] for call in host.pretty.calls if stage_name in call[2])
-        effective = configured and flow_rerank and session_rerank != 0
+        effective = configured and (
+            flow_rerank if session_rerank is None else bool(session_rerank)
+        )
         action = (
             disabled_action
             if configured and not effective
@@ -379,10 +464,10 @@ def test_stage_gates_preserve_all_web_modes(
     web_enabled: bool,
 ) -> None:
     _, _, host = _helpers()
-    orchestrator = Orchestrator(host)
+    orchestrator = _OrchestratorProbe(host)
     session: Any = SimpleNamespace(web_search=web_search)
 
-    gates = orchestrator._resolve_stage_execution_gates(
+    gates = orchestrator.resolve_stage_execution_gates(
         session, retrieve_mode=retrieve_mode
     )
 
@@ -505,13 +590,13 @@ def test_variant_merge_keeps_first_object_on_ties_and_replaces_on_improvement() 
 def _post_gate_inputs() -> PostGatePipelineInputs:
     return PostGatePipelineInputs(
         flow_name="test",
-        primary_query_source="REWRITTEN_QUERY",
-        guardrail_query_source="TRANSLATED_QUERY",
+        main_retrieval_query_source="REWRITTEN_QUERY",
+        secondary_guardrail_query_source="TRANSLATED_QUERY",
         enable_guardrail_leg=False,
         retrieve_mode="ALL",
-        bm25_query="question",
+        main_retrieval_query="question",
         alternate_queries=[],
-        orig_translated_query_en="seed",
+        flow_translation_source_query="seed",
         user_query_original="question",
         resolved_guardrail=GuardrailInputs("question", "", False),
         enable_indexed_query_shaping=True,
@@ -529,30 +614,91 @@ def test_local_pipeline_stage_restores_legacy_mode_flag_after_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, _, host = _helpers()
-    orchestrator = Orchestrator(host)
+    orchestrator = _OrchestratorProbe(host)
     session: Any = SimpleNamespace(web_search=False)
 
     def fail_local(session: Any, **kwargs: Any) -> LocalDocs:
-        assert orchestrator._respect_legacy_retrieve_mode is False
+        assert orchestrator.localRetrievalPipeline.respect_legacy_retrieve_mode is False
         raise RuntimeError("local retrieval failed")
 
-    host._normalize_language_bucket = (
-        lambda language: str(language or "").strip().lower() or None
+    host.normalize_language_bucket = _normalize_language
+    monkeypatch.setattr(
+        orchestrator.localRetrievalPipeline, "run_local_docs_stage", fail_local
     )
-    monkeypatch.setattr(orchestrator, "_run_local_docs_stage", fail_local)
     with pytest.raises(RuntimeError, match="local retrieval failed"):
-        orchestrator._run_post_gate_pipeline(
+        orchestrator.run_post_gate_pipeline(
             session, pipeline_inputs=_post_gate_inputs()
         )
 
-    assert orchestrator._respect_legacy_retrieve_mode is True
+    assert orchestrator.localRetrievalPipeline.respect_legacy_retrieve_mode is True
+
+
+def test_indexed_dispatch_failure_restores_stage_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, host = _helpers()
+    host.normalize_language_bucket = _normalize_language
+    orchestrator = _OrchestratorProbe(host)
+    planned = [IndexedStageIteration("de", {"Language": "de"}, "query", "")]
+    orchestrator.indexedStageState.prepared_iterations = planned
+    orchestrator.indexedStageState.suppress_dispatch_trace = False
+    orchestrator.indexedStageState.shape_queries = False
+
+    def announce_dispatch(*args: Any, **kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        orchestrator.indexedRetrievalExecutor,
+        "_announce_indexed_stage_dispatch",
+        announce_dispatch,
+    )
+
+    def fail_dispatch(*args: Any, **kwargs: Any) -> Any:
+        assert orchestrator.indexedStageState.prepared_iterations is planned
+        assert orchestrator.indexedStageState.suppress_dispatch_trace is True
+        assert orchestrator.indexedStageState.shape_queries is True
+        raise RuntimeError("indexed retrieval failed")
+
+    monkeypatch.setattr(orchestrator.indexedStageDispatcher, "run_specs", fail_dispatch)
+    with pytest.raises(RuntimeError, match="indexed retrieval failed"):
+        orchestrator.indexedRetrievalExecutor.run_with_shape_mode(
+            _debug_session(),
+            indexed_specs=[("BM25", True, 1.0, None, 1000, None)],
+            main_retrieval_query="query",
+            secondary_guardrail_query="",
+            use_guardrail=False,
+            file_filter=None,
+            shape_queries=True,
+        )
+
+    assert orchestrator.indexedStageState.prepared_iterations is planned
+    assert orchestrator.indexedStageState.suppress_dispatch_trace is False
+    assert orchestrator.indexedStageState.shape_queries is False
+
+
+def test_indexed_stage_state_is_isolated_between_orchestrators() -> None:
+    _, _, first_host = _helpers()
+    _, _, second_host = _helpers()
+    first = Orchestrator(first_host)
+    second = Orchestrator(second_host)
+    first.indexedStageState.prepared_iterations = [
+        IndexedStageIteration("de", None, "first", "")
+    ]
+    first.indexedStageState.shape_queries = False
+    first.indexedStageState.alternate_queries.append("first alternative")
+    first.indexedStageState.enable_translation = False
+
+    assert second.indexedStageState.prepared_iterations is None
+    assert second.indexedStageState.shape_queries is True
+    assert second.indexedStageState.alternate_queries == []
+    assert second.indexedStageState.enable_translation is True
 
 
 def test_post_gate_pipeline_configures_then_runs_local_web_and_merge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, _, host = _helpers()
-    orchestrator = Orchestrator(host)
+    orchestrator = _OrchestratorProbe(host)
     session: Any = SimpleNamespace(web_search=True)
     inputs = _post_gate_inputs()
     local_docs = LocalDocs([], [], [], [])
@@ -560,7 +706,7 @@ def test_post_gate_pipeline_configures_then_runs_local_web_and_merge(
     calls: list[str] = []
 
     def run_local(session: Any, **kwargs: Any) -> LocalDocs:
-        assert orchestrator._indexed_flow_name == inputs.flow_name
+        assert orchestrator.indexedStageState.flow_name == inputs.flow_name
         assert kwargs["stage_gates"].local_stage_enabled is True
         calls.append("local")
         return local_docs
@@ -576,11 +722,13 @@ def test_post_gate_pipeline_configures_then_runs_local_web_and_merge(
         calls.append("merge")
         return "context", 1
 
-    monkeypatch.setattr(orchestrator, "_run_local_pipeline_stage", run_local)
+    monkeypatch.setattr(
+        orchestrator.localRetrievalPipeline, "run_local_pipeline_stage", run_local
+    )
     monkeypatch.setattr(orchestrator, "_run_web_pipeline_stage", run_web)
     monkeypatch.setattr(orchestrator, "_run_merge_and_context_stage", merge)
 
-    assert orchestrator._run_post_gate_pipeline(session, pipeline_inputs=inputs) == (
+    assert orchestrator.run_post_gate_pipeline(session, pipeline_inputs=inputs) == (
         "context",
         1,
     )
@@ -598,7 +746,7 @@ def test_original_indexed_leg_preserves_gate_filter_and_unshaped_query(
     should_run: bool,
 ) -> None:
     _, _, host = _helpers()
-    orchestrator = Orchestrator(host)
+    orchestrator = _OrchestratorProbe(host)
     session: Any = _debug_session()
     calls: list[dict[str, Any]] = []
     expected_result = IndexedStageResult([], [], [], 0, 0)
@@ -608,12 +756,15 @@ def test_original_indexed_leg_preserves_gate_filter_and_unshaped_query(
         return expected_result
 
     monkeypatch.setattr(
-        orchestrator, "_run_indexed_retrieval_with_shape_mode", run_indexed
+        orchestrator.indexedRetrievalExecutor, "run_with_shape_mode", run_indexed
     )
 
-    result = orchestrator._run_original_query_indexed_leg(
+    result = _LocalPipelineProbe.run_original_query_indexed_leg(
+        orchestrator.localRetrievalPipeline,
         session,
-        original_query_leg=OriginalQueryLeg(leg_enabled, "raw query", "de", "test"),
+        original_language_retrieval_leg=OriginalQueryLeg(
+            leg_enabled, "raw query", "de", "test"
+        ),
         indexed_specs=[("BM25", True, weight, None, 1000, None)],
         file_filter={"FileName": "A.txt", "Language": "en"},
     )
@@ -621,8 +772,8 @@ def test_original_indexed_leg_preserves_gate_filter_and_unshaped_query(
     assert len(calls) == int(should_run)
     if should_run:
         assert result is expected_result
-        assert calls[0]["primary_query"] == "raw query"
-        assert calls[0]["guardrail_query"] == ""
+        assert calls[0]["main_retrieval_query"] == "raw query"
+        assert calls[0]["secondary_guardrail_query"] == ""
         assert calls[0]["use_guardrail"] is False
         assert calls[0]["shape_queries"] is False
         assert calls[0]["file_filter"] == {"FileName": "A.txt", "Language": "de"}
@@ -716,10 +867,10 @@ def test_web_search_gate_preserves_mode_warnings(
     warning: str | None,
 ) -> None:
     _, _, host = _helpers()
-    orchestrator = Orchestrator(host)
+    orchestrator = _OrchestratorProbe(host)
     monkeypatch.setenv("WEB_SEARCH_MODE", web_mode)
 
-    assert orchestrator._is_web_search_allowed(retrieve_mode) is allowed
+    assert orchestrator.is_web_search_allowed(retrieve_mode) is allowed
     if warning is None:
         assert host.pretty.calls == []
     else:
@@ -734,7 +885,11 @@ def test_web_prefilters_run_bm25_then_cosine_and_report_dropped_docs() -> None:
         "_WEB_SEARCH.cosine_pre_filter": 0.5,
     }
     host.cfg = SimpleNamespace(get_float=thresholds.get)
-    host.embedder = SimpleNamespace(embed_query=lambda query: [1.0])
+
+    def embed_query(query: str) -> list[float]:
+        return [1.0]
+
+    host.embedder = SimpleNamespace(embed_query=embed_query)
     filter_calls: list[tuple[str, list[str]]] = []
 
     def bm25_prefilter(docs: list[str], query: str) -> list[str]:
@@ -752,15 +907,17 @@ def test_web_prefilters_run_bm25_then_cosine_and_report_dropped_docs() -> None:
         cosine_prefilter=cosine_prefilter,
     )
     debug_calls: list[tuple[list[str], list[str], str, float]] = []
-    host._print_web_prefilter_debug = (
-        lambda kept, dropped, label, threshold: debug_calls.append(
-            (kept, dropped, label, threshold)
-        )
-    )
-    orchestrator = Orchestrator(host)
+
+    def print_web_prefilter_debug(
+        kept: list[str], dropped: list[str], label: str, threshold: float
+    ) -> None:
+        debug_calls.append((kept, dropped, label, threshold))
+
+    host._print_web_prefilter_debug = print_web_prefilter_debug
+    orchestrator = _OrchestratorProbe(host)
     session: Any = SimpleNamespace(query="bees", debug_level=3000, debug_mode="ge")
 
-    result = orchestrator._apply_web_prefilters(session, ["a", "b", "c"])
+    result = orchestrator.apply_web_prefilters(session, ["a", "b", "c"])
 
     assert result == ["a"]
     assert filter_calls == [("bm25", ["a", "b", "c"]), ("cosine", ["a", "b"])]
@@ -779,16 +936,18 @@ def _doc(chunk_id: str) -> Any:
 
 def test_native_indexed_leg_merge_returns_docs_and_stats_per_retriever() -> None:
     _, _, host = _helpers()
-    orchestrator = Orchestrator(host)
+    orchestrator = _OrchestratorProbe(host)
     base = IndexedStageResult(
         bm25_docs=[_doc("b1")],
         graph_docs=[],
         regex_docs=[_doc("r1")],
-        top_k_orig_query_en=0,
-        top_k_post_rewrite_query_en=0,
+        guardrail_retrieval_hit_count=0,
+        main_retrieval_hit_count=0,
     )
 
-    merged, stats = orchestrator._merge_native_indexed_leg(_debug_session(), base, None)
+    merged, stats = orchestrator.originalQueryLegHelper.merge_native_indexed_leg(
+        _debug_session(), base, None
+    )
     assert merged == {"bm25": base.bm25_docs, "graph": [], "regex": base.regex_docs}
     assert set(stats.values()) == {0} and len(stats) == 9
     assert host.pretty.calls == []
@@ -797,10 +956,10 @@ def test_native_indexed_leg_merge_returns_docs_and_stats_per_retriever() -> None
         bm25_docs=[_doc("b1"), _doc("b2")],
         graph_docs=[_doc("g1")],
         regex_docs=[],
-        top_k_orig_query_en=0,
-        top_k_post_rewrite_query_en=0,
+        guardrail_retrieval_hit_count=0,
+        main_retrieval_hit_count=0,
     )
-    merged, stats = orchestrator._merge_native_indexed_leg(
+    merged, stats = orchestrator.originalQueryLegHelper.merge_native_indexed_leg(
         _debug_session(), base, native
     )
     assert [doc.metadata["chunk_id"] for doc in merged["bm25"]] == ["b1", "b2"]
@@ -817,16 +976,62 @@ def test_native_indexed_leg_merge_returns_docs_and_stats_per_retriever() -> None
     )
 
 
+def test_original_leg_helpers_use_their_own_orchestrator_dependencies() -> None:
+    _, _, first_host = _helpers()
+    _, _, second_host = _helpers()
+    first = Orchestrator(first_host)
+    second = Orchestrator(second_host)
+    leg = OriginalQueryLeg(True, "native query", "de", "test")
+
+    merged, stats = first.originalQueryLegHelper.merge_native_vector_leg(
+        _debug_session(),
+        vector_docs=[_doc("shared")],
+        native_vector_docs=[_doc("shared"), _doc("new")],
+        original_language_retrieval_leg=leg,
+    )
+
+    assert first.originalQueryLegHelper is not second.originalQueryLegHelper
+    assert [doc.metadata["chunk_id"] for doc in merged] == ["shared", "new"]
+    assert stats == {"vector_hits": 2, "vector_added": 1, "vector_overlap": 1}
+    assert len(first_host.pretty.calls) == 1
+    assert second_host.pretty.calls == []
+
+
+def test_original_leg_merge_propagates_helper_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, host = _helpers()
+    orchestrator = _OrchestratorProbe(host)
+
+    def fail_merge(**kwargs: Any) -> Any:
+        raise RuntimeError("native merge failed")
+
+    monkeypatch.setattr(
+        orchestrator.orchestratorHelper, "merge_docs_with_native_leg", fail_merge
+    )
+    with pytest.raises(RuntimeError, match="native merge failed"):
+        orchestrator.originalQueryLegHelper.merge_native_vector_leg(
+            _debug_session(),
+            vector_docs=[],
+            native_vector_docs=[_doc("new")],
+            original_language_retrieval_leg=OriginalQueryLeg(
+                True, "query", "de", "test"
+            ),
+        )
+    assert host.pretty.calls == []
+
+
 def test_expand_stage_iterations_dedupes_alternates_case_insensitively() -> None:
-    iterations = Orchestrator._expand_stage_iterations(
+    iterations = _PlannerProbe.expand_stage_iterations(
         language_bucket="de",
         file_filter={"Language": "de"},
-        primary_query="Bienen",
-        guardrail_query="g",
+        main_retrieval_query="Bienen",
+        secondary_guardrail_query="g",
         stage_alternatives=[("x", "bienen"), ("y", "Wespen"), ("z", "WESPEN")],
     )
     assert [
-        (it.primary_query, it.guardrail_query, it.is_alternate) for it in iterations
+        (it.main_retrieval_query, it.secondary_guardrail_query, it.is_alternate)
+        for it in iterations
     ] == [
         ("Bienen", "g", False),
         ("Wespen", "", True),
@@ -846,11 +1051,13 @@ def test_indexed_guardrail_disabled_reason(
     enabled: bool, primary: str, guardrail: str, reason: str | None
 ) -> None:
     _, _, host = _helpers()
-    orchestrator = Orchestrator(host)
-    orchestrator._indexed_guardrail_enabled = enabled
+    orchestrator = _OrchestratorProbe(host)
+    orchestrator.indexedStageState.guardrail_enabled = enabled
     assert (
-        orchestrator._indexed_guardrail_disabled_reason(
-            primary_query=primary, guardrail_query=guardrail
+        _PlannerProbe.indexed_guardrail_disabled_reason(
+            orchestrator.indexedRetrievalPlanner,
+            main_retrieval_query=primary,
+            secondary_guardrail_query=guardrail,
         )
         == reason
     )
@@ -873,24 +1080,33 @@ def test_shape_stage_iteration_queries_guardrail_branches(
     optional_calls: int,
 ) -> None:
     _, _, host = _helpers()
-    orchestrator = Orchestrator(host)
+    orchestrator = _OrchestratorProbe(host)
     calls: list[str] = []
+
+    def shape_primary(session: Session, **kwargs: Any) -> str:
+        return f"DE:{kwargs['query']}"
+
     monkeypatch.setattr(
-        orchestrator,
+        orchestrator.indexedRetrievalPlanner,
         "_shape_primary_indexed_query",
-        lambda s, **kw: f"DE:{kw['query']}",
+        shape_primary,
     )
 
     def shape_optional(session: Any, **kwargs: Any) -> str:
         calls.append(kwargs["category"])
         return f"DE:{kwargs['query']}"
 
-    monkeypatch.setattr(orchestrator, "_shape_optional_indexed_query", shape_optional)
-    shaped = orchestrator._shape_stage_iteration_queries(
-        SimpleNamespace(),
+    monkeypatch.setattr(
+        orchestrator.indexedRetrievalPlanner,
+        "_shape_optional_indexed_query",
+        shape_optional,
+    )
+    shaped = _PlannerProbe.shape_stage_iteration_queries(
+        orchestrator.indexedRetrievalPlanner,
+        Session(),
         language_bucket="de",
-        primary_query=primary,
-        guardrail_query=guardrail,
+        main_retrieval_query=primary,
+        secondary_guardrail_query=guardrail,
         alternatives=[],
         failure_policy="skip_language",
     )

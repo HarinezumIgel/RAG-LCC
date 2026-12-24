@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+from copy import copy
 from datetime import datetime
 from html import escape
 from typing import TYPE_CHECKING, Any, Callable, Dict
@@ -32,10 +33,12 @@ from Config.Config import Config
 from Globals.Globals import Globals
 from Globals.Session import Session
 from Grounding.Grounder import Grounder, LanguageDetector
-from Gui.Colors import BRIGHT_CYAN, CYAN, GREEN, ORANGE, RED, RESET, YELLOW
+from Gui.Colors import BRIGHT_CYAN, CYAN, ORANGE, RED, RESET, YELLOW
 from Gui.GroundedAnswerHtmlRenderer import GroundedAnswerHtmlRenderer
 from Gui.PrettyWriter import PrettyWriter
-from Gui.RichAnswerRenderer import ANSWER_META_SEPARATOR, RichAnswerRenderer
+from Gui.RichAnswerRenderer import (ANSWER_META_SEPARATOR, RichAnswerRenderer,
+                                    format_compliance_checks)
+from Gui.ScoreDigest import ScoreDigest
 from Gui.Symbols import Symbols
 from Helpers.ConfidenceLogger import ConfidenceLogger
 from Helpers.CSVWriter import CSVWriter
@@ -44,6 +47,7 @@ from Helpers.FileUtils import FileUtils
 from Helpers.Helpers import Helpers
 from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
 from Helpers.SourcePathLinkifier import SourcePathLinkifier
+from Orchestrator.FlowVisionalizer import FlowVisionalizer
 
 if TYPE_CHECKING:
     from Chat.LocalDocsServer import LocalDocsServer
@@ -329,6 +333,52 @@ class Chatter:
         is_streaming: bool | None = None,
         original_query: str | None = None,
     ) -> tuple[bool, str | None]:
+        command, argument = self.rag.parse_chat_command(session.query or "")
+        if command == "flow":
+            as_text = apiChunkHandler is not None or session.is_service
+            if argument:
+                message = "flow: does not accept arguments."
+                if not as_text:
+                    self.pretty.write("W", "Flow", message)
+            else:
+                message = self.show_flow(session, as_text=as_text)
+            if apiChunkHandler is not None and message:
+                apiChunkHandler(message)
+            return True, message or None
+        with FlowVisionalizer.scope(session, self.pretty, include_answer=True):
+            return Chatter._run_flow(
+                self,
+                session,
+                apiChunkHandler=apiChunkHandler,
+                is_streaming=is_streaming,
+                original_query=original_query,
+            )
+
+    def show_flow(self, session: Session, *, as_text: bool = False) -> str:
+        """Show the current effective flow without executing a retrieval turn."""
+        preview_session = copy(session)
+        overrides = self.rag.orchestrator.orchestratorOverrides
+        profile = overrides.resolve_orchestration_flow_profile(preview_session)
+        profile = overrides.resolve_effective_flow_profile_for_session(
+            preview_session, profile
+        )
+        lines: list[str] = []
+        visualizer = FlowVisionalizer(
+            self.pretty,
+            include_answer=True,
+            line_sink=lines.append if as_text else None,
+        )
+        visualizer.chart(profile, preview_session)
+        return "```text\n" + "\n".join(lines) + "\n```" if as_text else ""
+
+    def _run_flow(
+        self,
+        session: Session,
+        *,
+        apiChunkHandler: Callable[[str], None] | None = None,
+        is_streaming: bool | None = None,
+        original_query: str | None = None,
+    ) -> tuple[bool, str | None]:
         """Run the RAG pipeline for *session* and return ``(success, answer)``.
 
         Parameters
@@ -352,11 +402,16 @@ class Chatter:
         if apiChunkHandler is not None or getattr(session, "is_service", False):
             display_query = None
 
+        cli_web_notice = (
+            Helpers.web_search_notice(session)
+            if self.cfg.get_str("_FRIENDLY_NAME") == "RAGChat"
+            else ""
+        )
         command, argument = self.rag.parse_chat_command(session.query or "")
         session.summarize = command == "summarize"
         if command == "summarize":
             return self._run_document_summary(
-                session, argument, apiChunkHandler, display_query
+                session, argument, apiChunkHandler, display_query, cli_web_notice
             )
 
         missing = [
@@ -380,12 +435,12 @@ class Chatter:
         top_p: float = session.top_p  # type: ignore[reportAssignmentType]
         query: str = argument if command == "new" else session.query  # type: ignore[reportAssignmentType]
 
-        self.pretty.write("I", "", f"Chatter RAG Query LMM: {self.llm_model}")
-
         prompt = PromptTemplate.from_template(self.prompt)
         try:
             context, length = self.rag.retrieve(session)
         except CollectionNotFoundError as exc:
+            FlowVisionalizer.finish_session(session)
+            self.pretty.write("I", "", f"Chatter RAG Query LMM: {self.llm_model}")
             detail = str(exc)
             self.pretty.write("W", "Collection", detail, color=RED)
             message = (
@@ -403,6 +458,8 @@ class Chatter:
             )
             return False, message
         except QueryTranslationError as exc:
+            FlowVisionalizer.finish_session(session)
+            self.pretty.write("I", "", f"Chatter RAG Query LMM: {self.llm_model}")
             message = f"Retrieval stopped: {exc}"
             session.indexed_query_error = message
             self.pretty.write("E", "QueryPlan", message)
@@ -419,6 +476,8 @@ class Chatter:
             display_query = None
 
         if length == 0:
+            FlowVisionalizer.finish_session(session)
+            self.pretty.write("I", "", f"Chatter RAG Query LMM: {self.llm_model}")
             if (
                 getattr(session, "rewrite_was_underspecified", False)
                 and not getattr(session, "final_query_compliance_blocked", False)
@@ -438,7 +497,12 @@ class Chatter:
                         source="referent_resolution",
                     )
             success, response_text = self._handle_no_results(
-                session, query, query_notice, apiChunkHandler, display_query
+                session,
+                query,
+                query_notice,
+                apiChunkHandler,
+                display_query,
+                cli_web_notice,
             )
             self.confidence_logger.flush_turn_csv(
                 session,
@@ -479,7 +543,11 @@ class Chatter:
                     None,
                     (
                         query,
-                        getattr(session, "orig_translated_query_en", None),
+                        (
+                            getattr(session, "final_retrieval_query", None)
+                            if split is not None
+                            else getattr(session, "history_rewrite_input_query", None)
+                        ),
                         split.action_part if split is not None else None,
                     ),
                 )
@@ -583,6 +651,7 @@ class Chatter:
             llm_plan_detail,
         )
 
+        FlowVisionalizer.print_label(session, "F50", "started")
         llm_result = self.llmCaller.call_llm(
             self.llm_model,
             formatted,
@@ -599,6 +668,10 @@ class Chatter:
             apiChunkHandler(answer_box.finish())
 
         if isinstance(llm_result, dict) and "error" in llm_result:  # type: ignore[reportUnnecessaryIsInstance]
+            FlowVisionalizer.print_label(
+                session, "F50", "failed: model returned an error"
+            )
+            FlowVisionalizer.finish_session(session)
             msg = f"LLM error: {llm_result['error']}"
             self.pretty.write("E", "LLM", msg, color=RED)
             raise LLMResultError(msg)
@@ -611,18 +684,26 @@ class Chatter:
         )
         content: str = answer.content or ""
 
-        if self._check_answer_compliance(session, answer, content):
+        FlowVisionalizer.print_label(session, "F51", "started")
+        answer_blocked = self._check_answer_compliance(session, answer, content)
+        if answer_blocked:
+            FlowVisionalizer.abort(session, "answer blocked by compliance filter")
+            FlowVisionalizer.finish_session(session)
+            self.pretty.write("I", "", f"Chatter RAG Query LMM: {self.llm_model}")
             if apiChunkHandler is None:
                 if query_notice:
-                    self.print_llm_answer(query_notice, self.terminal_line_size)
+                    self.print_llm_answer(
+                        query_notice.replace("\n\n---\n\n", "\n\n").removesuffix(
+                            "\n---\n\n"
+                        ),
+                        self.terminal_line_size,
+                    )
                 query_check = getattr(session, "final_prompt_check_md", "")
                 answer_check = getattr(session, "final_answer_check_md", "")
                 if query_check or answer_check:
                     self.print_llm_answer(
                         "\n\n---\n### Filter chain algo results\n\n"
-                        + query_check
-                        + "\n\n"
-                        + answer_check,
+                        + format_compliance_checks(query_check, answer_check),
                         self.terminal_line_size,
                         section_separator=bool(query_notice),
                     )
@@ -653,6 +734,7 @@ class Chatter:
             chunk_texts_for_grounding: list[str] = list(
                 getattr(session, "chunk_texts_for_grounding", []) or []
             )
+            grounded = True
             if self.grounder.is_answer_too_short(content):
                 self.pretty.write(
                     "I",
@@ -665,13 +747,16 @@ class Chatter:
                 skip_grounding_for_short_answer = True
                 # Ensure no stale highlighted docs are shown from a previous query.
                 session.marked_documents = []
-            elif not self.grounder.has_grounded_evidence(
-                session,
-                content,
-                chunk_texts_for_grounding,
-                response_language,
-                self._grounding_language_detector(session),
-            ):
+            else:
+                FlowVisionalizer.print_label(session, "F52", "started")
+                grounded = self.grounder.has_grounded_evidence(
+                    session,
+                    content,
+                    chunk_texts_for_grounding,
+                    response_language,
+                    self._grounding_language_detector(session),
+                )
+            if not skip_grounding_for_short_answer and not grounded:
                 web_leg_enabled = bool(getattr(session, "web_search", False)) or (
                     str(getattr(session, "retrieve_mode", "") or "").upper() == "WEB"
                 )
@@ -720,7 +805,7 @@ class Chatter:
                     + disposition,
                     source="grounding",
                 )
-            else:
+            elif not skip_grounding_for_short_answer:
                 session.answer_grounding_verified = True
 
         _store_chat_turn(self, session, query, content)
@@ -761,6 +846,7 @@ class Chatter:
             web_chunk_texts = self.grounder.collect_web_texts(session)
             evidence_texts: list[str] = local_chunk_texts + web_chunk_texts
             if evidence_texts:
+                FlowVisionalizer.print_label(session, "F54", "started")
                 grounded_cli = self.grounder.mark_answer_cli(
                     session,
                     content,
@@ -796,10 +882,7 @@ class Chatter:
                     color=CYAN,
                 )
 
-        confidence_notice = self._build_answer_confidence_notice(
-            confidence,
-            monospace=apiChunkHandler is not None,
-        )
+        confidence_notice = self._build_answer_confidence_notice(confidence)
         if confidence_notice:
             cli_confidence_notice = self._build_answer_confidence_notice_cli(confidence)
             answer.content = answer.content + confidence_notice
@@ -836,10 +919,14 @@ class Chatter:
             chosen = getattr(session, "last_chosen_chunks", [])
             if chosen and self.grounder.has_local_spans(session):
                 try:
-                    self.rag._mark_sources(
+                    FlowVisionalizer.print_label(session, "F56", "started")
+                    self.rag._mark_sources(  # pyright: ignore[reportPrivateUsage]
                         session, chosen
-                    )  # pyright: ignore[reportPrivateUsage]
+                    )
                 except Exception as exc:
+                    FlowVisionalizer.print_label(
+                        session, "F56", "failed: source marking"
+                    )
                     self.pretty.write(
                         "W", "VisualMarker", f"Visual marking failed: {exc}"
                     )
@@ -852,12 +939,19 @@ class Chatter:
                 ),
                 1,
             )
+        if cli_web_notice:
+            answer.content = cli_web_notice + answer.content
         cli_body, _, cli_meta = cli_answer.partition(ANSWER_META_SEPARATOR)
+        FlowVisionalizer.finish_session(session)
+        self.pretty.write("I", "", f"Chatter RAG Query LMM: {self.llm_model}")
         if query_notice and cli_body.startswith(query_notice):
-            self.print_llm_answer(query_notice, self.terminal_line_size)
+            self.print_llm_answer(
+                query_notice.replace("\n\n---\n\n", "\n\n").removesuffix("\n---\n\n"),
+                self.terminal_line_size,
+            )
             cli_body = cli_body[len(query_notice) :]
         self.print_llm_answer(
-            "**Answer:**\n\n" + cli_body,
+            "**Answer:**\n\n" + cli_web_notice + cli_body,
             self.terminal_line_size,
             color=BRIGHT_CYAN,
             original_query=display_query,
@@ -874,30 +968,42 @@ class Chatter:
             )
             if grounded_page is not None:
                 self._open_grounded_answer_page(grounded_page)
-            marked = list(getattr(session, "marked_documents", []) or [])
-            if marked:
-                self._open_marked_documents(marked)
             chosen = getattr(session, "last_chosen_chunks", [])
-            meta_md = self.helpers.build_document_metadata_md(chosen)
+            meta_md = self.helpers.build_document_metadata_md(chosen, session=session)
+            marked = list(getattr(session, "marked_documents", []) or [])
+            marked_urls: dict[str, str] = {}
+            if marked:
+                if meta_md:
+                    marked_urls = self._open_marked_documents(marked, table_mode=True)
+                    if marked_urls:
+                        meta_md = self.helpers.build_document_metadata_md(
+                            chosen, session=session, marked_docs_url_map=marked_urls
+                        )
+                else:
+                    self._open_marked_documents(marked)
             if meta_md:
-                print(meta_md)
-            if grounding_enabled:
+                self.print_llm_answer(
+                    meta_md, self.terminal_line_size, section_separator=True
+                )
+                if marked_urls:
+                    from Chat.MarkedDocsViewer import \
+                        open_prepared_marked_documents
+
+                    open_prepared_marked_documents(marked_urls, self.pretty)
+            elif grounding_enabled:
                 marked = list(getattr(session, "marked_documents", []) or [])
                 if not marked and chosen:
                     self._show_original_sources(chosen)
                 elif chosen:
                     self._show_web_sources(chosen)
-            else:
-                if chosen:
-                    self._show_original_sources(chosen)
+            elif chosen:
+                self._show_original_sources(chosen)
             query_check = getattr(session, "final_prompt_check_md", "")
             answer_check = getattr(session, "final_answer_check_md", "")
             if query_check or answer_check:
                 self.print_llm_answer(
                     "\n\n---\n### Filter chain algo results\n\n"
-                    + query_check
-                    + "\n\n"
-                    + answer_check,
+                    + format_compliance_checks(query_check, answer_check),
                     self.terminal_line_size,
                     section_separator=True,
                 )
@@ -924,6 +1030,7 @@ class Chatter:
         target: str,
         api_chunk_handler: Callable[[str], None] | None,
         display_query: str | None,
+        cli_web_notice: str = "",
     ) -> tuple[bool, str]:
         session.reset_turn_state()
         session.summarize = True
@@ -948,6 +1055,7 @@ class Chatter:
             )
             summary = summarizer.summarize_documents(documents, session=session)
         except (ValueError, CollectionNotFoundError) as exc:
+            FlowVisionalizer.finish_session(session)
             message = str(exc)
             session.indexed_query_error = message
             for line in message.splitlines():
@@ -956,6 +1064,7 @@ class Chatter:
                 api_chunk_handler(message)
             return False, message
         except LLMResultError as exc:
+            FlowVisionalizer.finish_session(session)
             message = f"Summarize: {exc}"
             session.indexed_query_error = message
             self.pretty.write("E", "Summarize", message, color=RED)
@@ -1044,19 +1153,18 @@ class Chatter:
                 sentence_translations=session.grounding_proxy_sentences,
                 text_transform=self.masker.mask,
             )
-        answer += self._build_answer_confidence_notice(
-            confidence, monospace=api_chunk_handler is not None
-        )
+        answer += self._build_answer_confidence_notice(confidence)
         cli_confidence_notice = self._build_answer_confidence_notice_cli(confidence)
         if cli_confidence_notice:
             cli_answer += ANSWER_META_SEPARATOR + cli_confidence_notice
         answer = confirmation + answer
         cli_answer = confirmation + cli_answer
         browser_answer = answer
+        if cli_web_notice:
+            answer = cli_web_notice + answer
+            cli_answer = cli_web_notice + cli_answer
         if api_chunk_handler is not None:
-            confidence_notice = self._build_answer_confidence_notice(
-                confidence, monospace=True
-            )
+            confidence_notice = self._build_answer_confidence_notice(confidence)
             answer_body = (
                 answer.removesuffix(confidence_notice) if confidence_notice else answer
             )
@@ -1079,6 +1187,7 @@ class Chatter:
                 )  # pyright: ignore[reportPrivateUsage]
             except Exception as exc:
                 self.pretty.write("W", "VisualMarker", f"Visual marking failed: {exc}")
+        FlowVisionalizer.finish_session(session)
         self.print_llm_answer(
             "**Answer:**\n\n" + cli_answer.partition(ANSWER_META_SEPARATOR)[0],
             self.terminal_line_size,
@@ -1094,11 +1203,28 @@ class Chatter:
                 )
                 if grounded_page is not None:
                     self._open_grounded_answer_page(grounded_page)
+            metadata = self.helpers.build_document_metadata_md(
+                documents, session=session
+            )
+            marked_urls: dict[str, str] = {}
             if marked:
-                self._open_marked_documents(marked)
-            metadata = self.helpers.build_document_metadata_md(documents)
+                if metadata:
+                    marked_urls = self._open_marked_documents(marked, table_mode=True)
+                    if marked_urls:
+                        metadata = self.helpers.build_document_metadata_md(
+                            documents, session=session, marked_docs_url_map=marked_urls
+                        )
+                else:
+                    self._open_marked_documents(marked)
             if metadata:
-                print(metadata)
+                self.print_llm_answer(
+                    metadata, self.terminal_line_size, section_separator=True
+                )
+                if marked_urls:
+                    from Chat.MarkedDocsViewer import \
+                        open_prepared_marked_documents
+
+                    open_prepared_marked_documents(marked_urls, self.pretty)
             answer_check = getattr(session, "final_answer_check_md", "")
             if answer_check:
                 self.print_llm_answer(
@@ -1115,7 +1241,7 @@ class Chatter:
                     section_separator=True,
                 )
         if api_chunk_handler is not None:
-            notice = self._build_answer_confidence_notice(confidence, monospace=True)
+            notice = self._build_answer_confidence_notice(confidence)
             api_chunk_handler(answer.removesuffix(notice) if notice else answer)
         self.confidence_logger.flush_turn_csv(
             session, outcome="summary", answer_text=answer
@@ -1202,7 +1328,7 @@ class Chatter:
                 starts_new_topic = True
         effective_q: str | None = getattr(session, "effective_query", None)
         rewritten_query = (
-            getattr(session, "rewritten_query", None)
+            getattr(session, "history_rewrite_output_query", None)
             or effective_q
             or (split.subject_query if split is not None else "")
             or query
@@ -1212,7 +1338,7 @@ class Chatter:
             or effective_q
             or rewritten_query
         )
-        translated_query = getattr(session, "orig_translated_query_en", None) or ""
+        translated_query = getattr(session, "history_rewrite_input_query", None) or ""
         known_queries = {
             text.strip()
             for text in (query, rewritten_query, retrieval_query, translated_query)
@@ -1253,7 +1379,7 @@ class Chatter:
         if (
             rendered_query is not None
             or split is not None
-            or getattr(session, "rewritten_query", None)
+            or getattr(session, "history_rewrite_output_query", None)
             or expanded_queries
         ):
             label = "Rewritten query"
@@ -1297,56 +1423,21 @@ class Chatter:
         confidence: AnswerConfidenceResult | None,
     ) -> tuple[str, str]:
         """Return (level, payload) for answer confidence notices."""
-        if confidence is None:
-            return "", ""
-        summary = confidence.summary.strip()
-        level = confidence.level.strip().upper()
-        score_obj = confidence.score
-
-        if summary:
-            return level, summary
-        elif level:
-            return (
-                level,
-                f"{Symbols.sym_icon(level)}{level}\n"
-                f"- C_final={float(score_obj):.2f}: final confidence in [0,1].",
-            )
-        else:
-            return "", ""
+        return ScoreDigest.resolve_confidence_payload(confidence)
 
     @staticmethod
     def _build_answer_confidence_notice(
         confidence: AnswerConfidenceResult | None,
-        *,
-        monospace: bool = False,
     ) -> str:
         """Return a Markdown block with the final answer confidence level."""
-        _, payload = Chatter._resolve_answer_confidence_payload(confidence)
-        if not payload:
-            return ""
-
-        if monospace:
-            return f"\n\n---\n\n**Answer confidence:**\n```text\n{payload}\n```"
-
-        return f"\n\n---\n\n**Answer confidence:**\n{payload}"
+        return ScoreDigest.build_confidence_notice(confidence)
 
     @staticmethod
     def _build_answer_confidence_notice_cli(
         confidence: AnswerConfidenceResult | None,
     ) -> str:
         """Return a colorized confidence notice for terminal output only."""
-        level, payload = Chatter._resolve_answer_confidence_payload(confidence)
-        if not payload:
-            return ""
-
-        color = ORANGE
-        if level == "HIGH":
-            color = GREEN
-        elif level == "MEDIUM":
-            color = YELLOW
-
-        status, newline, details = payload.partition("\n")
-        return f"\n\n---\n\n**Answer confidence:**\n{color}{status}{RESET}{newline}{details}"
+        return ScoreDigest.build_confidence_notice_cli(confidence)
 
     def _handle_no_results(
         self,
@@ -1355,8 +1446,10 @@ class Chatter:
         query_notice: str,
         apiChunkHandler: Callable[[str], None] | None,
         display_query: str | None,
+        cli_web_notice: str = "",
     ) -> tuple[bool, str | None]:
         """Handle the case where retrieval returned no chunks."""
+        FlowVisionalizer.finish_session(session)
         if session.clarification_response:
             clarification = "\u2754  " + session.clarification_response
             session.clarification_response = None
@@ -1364,12 +1457,35 @@ class Chatter:
                 apiChunkHandler(query_notice)
             if apiChunkHandler is not None:
                 apiChunkHandler(clarification)
-            msg = (query_notice + clarification) if query_notice else clarification
+            msg = cli_web_notice + query_notice + clarification
+            if query_notice:
+                self.print_llm_answer(
+                    query_notice.replace("\n\n---\n\n", "\n\n").removesuffix(
+                        "\n---\n\n"
+                    ),
+                    self.terminal_line_size,
+                    original_query=display_query,
+                )
             self.print_llm_answer(
-                msg, self.terminal_line_size, color=CYAN, original_query=display_query
+                (
+                    ("**Answer:**\n\n" + cli_web_notice + clarification)
+                    if cli_web_notice or query_notice
+                    else clarification
+                ),
+                self.terminal_line_size,
+                color=CYAN,
+                original_query=None if query_notice else display_query,
+                section_separator=bool(query_notice),
             )
             query_check = getattr(session, "final_prompt_check_md", "")
-            if apiChunkHandler is None and query_check:
+            is_reference_clarification = getattr(
+                session, "rewrite_was_underspecified", False
+            ) and not getattr(session, "final_query_compliance_blocked", False)
+            if (
+                apiChunkHandler is None
+                and query_check
+                and not is_reference_clarification
+            ):
                 self.print_llm_answer(
                     "\n\n---\n### Filter chain algo results\n\n" + query_check,
                     self.terminal_line_size,
@@ -1425,11 +1541,18 @@ class Chatter:
             apiChunkHandler(query_notice)
         if apiChunkHandler is not None:
             apiChunkHandler(no_results_msg)
-        full_no_results = (
-            (query_notice + no_results_msg) if query_notice else no_results_msg
-        )
+        full_no_results = cli_web_notice + query_notice + no_results_msg
+        if query_notice:
+            self.print_llm_answer(
+                query_notice.replace("\n\n---\n\n", "\n\n").removesuffix("\n---\n\n"),
+                self.terminal_line_size,
+                original_query=display_query,
+            )
         self.print_llm_answer(
-            full_no_results, self.terminal_line_size, original_query=display_query
+            "**Answer:**\n\n" + cli_web_notice + no_results_msg,
+            self.terminal_line_size,
+            original_query=None if query_notice else display_query,
+            section_separator=bool(query_notice),
         )
         return True, full_no_results
 
@@ -1548,22 +1671,22 @@ class Chatter:
             return int(d.get(key, d.get("debug", 160)))
         return int(str(raw)) if raw is not None else 160
 
-    @staticmethod
-    def _supports_osc8() -> bool:
-        from Chat.MarkedDocsViewer import supports_osc8
-
-        return supports_osc8()
-
-    def _open_marked_documents(self, marked: list[tuple[str, bytes]]) -> None:
+    def _open_marked_documents(
+        self,
+        marked: list[tuple[str, bytes]],
+        *,
+        table_mode: bool = False,
+    ) -> dict[str, str]:
         from Chat.MarkedDocsViewer import open_marked_documents
 
-        open_marked_documents(
+        return open_marked_documents(
             marked,
             self.pretty,
             cyan=CYAN,
             project_root=self.cfg.get_str("_ABSOLUTE_PATH") or None,
             _file_utils=self.fileUtils,
             local_server=getattr(self, "local_docs_server", None),
+            table_mode=table_mode,
         )
 
     def _grounded_answer_browser_document(
@@ -1692,6 +1815,30 @@ class Chatter:
 
         if prefix is None:
             prefix = "" if section_separator else f"{Symbols.sym_icon('CHAT')}>  "
+
+        for heading in (
+            "### Grounded docs, sources and metadata",
+            "### Sources and metadata",
+            "### Filter chain algo results",
+            "**Answer confidence:**",
+        ):
+            for rule in ("\n\n---\n\n", "\n\n---\n"):
+                if answer.startswith(rule + heading):
+                    answer = answer[len(rule) :]
+                    break
+        for notice in (
+            "\U0001f4da **Local-only search**",
+            "\U0001f6ab **Web search unavailable**",
+        ):
+            if answer.startswith("**Answer:**\n\n" + notice):
+                notice_line, separator, body = answer.partition("\n\n---\n\n")
+                if separator:
+                    answer = (
+                        notice_line.replace("**Answer:**\n\n", "**Answer:** ", 1)
+                        + "\n\n"
+                        + body
+                    )
+                break
 
         background = ""
         foreground = ""

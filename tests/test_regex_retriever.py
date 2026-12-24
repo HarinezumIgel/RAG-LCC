@@ -314,10 +314,9 @@ class TestSingletonAndDirs:
         assert r.is_loaded_for("test_coll") is True
         assert r.is_loaded_for("other_coll") is False
 
-    def test_get_index_dir_alias(self):
+    def test_get_regex_dir(self):
         r = _make_retriever(regex_index_dir="/tmp/regex_root")
         assert r.get_regex_dir("abc") == os.path.join("/tmp/regex_root", "abc")
-        assert r.get_index_dir("abc") == r.get_regex_dir("abc")
 
 
 # ===========================================================================
@@ -742,7 +741,7 @@ class TestPersistenceAndLifecycle:
         assert len(r._data.chunk_texts) == 2
         assert r._data.collection_name == "coll_x"
 
-    def test_build_and_persist_full_rebuild(self, tmp_path):
+    def test_load_or_rebuild_persists_full_rebuild(self, tmp_path):
         r = _make_retriever(nlp=StubNLP(TOKEN_MAP))
         coll = MagicMock()
         coll.count.return_value = 2
@@ -757,7 +756,7 @@ class TestPersistenceAndLifecycle:
                 {"FilePath": "colonies.txt", "FileName": "colonies.txt"},
             ],
         }
-        r.build_and_persist(str(tmp_path), "full_coll", coll)
+        r.load_or_rebuild(str(tmp_path), "full_coll", coll)
 
         index_path = os.path.join(str(tmp_path), RegexRetriever.INDEX_FILENAME)
         assert os.path.isfile(index_path)

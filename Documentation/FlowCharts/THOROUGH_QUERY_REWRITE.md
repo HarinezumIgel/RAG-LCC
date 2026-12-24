@@ -12,7 +12,7 @@ and split stages are detailed in
 %%{init: {'theme':'base','themeVariables':{'background':'#f5efe3','mainBkg':'#f5efe3','primaryColor':'#ffffff','secondaryColor':'#ffffff','tertiaryColor':'#ffffff','primaryTextColor':'#111111','lineColor':'#333333'}}}%%
 flowchart TD
     A["Orchestrator.run"] --> B["Resolve flow profile"]
-    B --> Cfg["ENGLISH_ALL_MULTILEG profile<br/>force_retrieve_mode=none<br/>use_secondary_query=on<br/>use_original_language_vector=on<br/>shape_indexed_queries=on<br/>translate_indexed_queries=on<br/>use_vector_alternates=on<br/>use_query_rewrite=on<br/>use_pronoun_substitution=on<br/>run_vector=on<br/>run_bm25=on<br/>run_graph=on<br/>run_regex=on<br/>run_rerank=on<br/>run_low_score_fallback=on<br/>run_low_recall_rescue=on<br/>run_grounding=on"]
+    B --> Cfg["ENGLISH_ALL_MULTILEG profile<br/>use_secondary_query=on<br/>use_original_language_vector=on<br/>shape_indexed_queries=on<br/>translate_indexed_queries=on<br/>use_vector_alternates=on<br/>use_query_rewrite=on<br/>use_pronoun_substitution=on<br/>run_vector=on<br/>run_bm25=on<br/>run_graph=on<br/>run_regex=on<br/>run_rerank=on<br/>run_low_score_fallback=on<br/>run_low_recall_rescue=on<br/>run_grounding=on"]
 
     Cfg --> C["Apply flow controls to session flags<br/>keyword/action splitting defaults on"]
     C --> D["Prepare session context"]
@@ -63,8 +63,9 @@ flowchart TD
     M8 -- yes --> M9["Run native-language BM25 Graph Regex<br/>and merge"]
     M8 -- no --> M10["Use primary indexed results"]
 
-    M9 --> LocalOut["Local docs ready"]
-    M10 --> LocalOut
+    M9 --> Keywords["Split requests: add combined-keyword BM25 leg<br/>when keywords exist and BM25 is enabled with nonzero weight;<br/>fuse with per-question results"]
+    M10 --> Keywords
+    Keywords --> LocalOut["Local docs ready"]
     M -- no --> LocalSkip["Local stage skipped"]
     LocalSkip --> LocalOut
 
@@ -77,24 +78,25 @@ flowchart TD
     N -- no --> WebSkip["Web stage skipped"]
     WebSkip --> WebOut
 
-    LocalOut --> Pool["Merge candidate pools"]
+    LocalOut --> Pool["Merge candidate pools<br/>language-scoped local fusion/cap when reranking"]
     WebOut --> Pool
 
     Pool --> N1["Chunk near-duplicate removal"]
-    N1 --> N2{"Rerank enabled?"}
-    N2 -- yes --> N3["Cross-encoder rerank"]
+    N1 --> N2{"Resolved rerank enabled?<br/>session override, otherwise run_rerank default"}
+    N2 -- yes --> N3["Cross-encoder rerank<br/>local language queries or split needs;<br/>configured source for web/unmatched local chunks"]
     N2 -- no --> N4["Skip rerank"]
 
-    N3 --> N5["ChunkSelectionService thresholding"]
+    N3 --> Language["When candidates match prepared language queries,<br/>keep winning local language by highest raw score<br/>plus web candidates"]
+    Language --> N5["ChunkSelectionService thresholding"]
     N4 --> N5
 
-    N5 --> N6{"Low-score fallback triggered?"}
-    N6 -- yes --> N7["Fallback action<br/>use retrieval-order ranking<br/>short-circuit rescue"]
+    N5 --> N6{"Fallback enabled and best local sigmoid<br/>below local threshold?"}
+    N6 -- yes --> N7["Fallback action<br/>bypass pool thresholding; use retrieval-score ranking<br/>apply strategy caps; short-circuit rescue"]
     N6 -- no --> N8["Keep strict rerank thresholding"]
 
     N7 --> O["Build context from selected chunks"]
     N8 --> N9{"Low-recall rescue enabled<br/>and triggered?"}
-    N9 -- yes --> N10["Rescue action<br/>add eligible local misses<br/>and reserve a table when needed"]
+    N9 -- yes --> N10["Rescue action<br/>add bounded already-retrieved local misses;<br/>scope to represented files when paths exist;<br/>overlap required except reserved table;<br/>normal strategy ranking and caps still apply"]
     N9 -- no --> O
     N10 --> O
 
@@ -112,3 +114,5 @@ The shared plan can return clarification before splitting when salient reference
 resolution fails. Self-contained split questions do not consult conversation
 history. The rolling-history rewrite and strict native-language retry are not
 reachable in the current orchestrated flow; their implementation remains deferred.
+For split requests, the main local searches repeat per normalized need;
+eligible secondary and original-language legs run only once per turn.

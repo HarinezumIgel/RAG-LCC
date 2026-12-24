@@ -3,7 +3,7 @@
 import os
 import sys
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -83,6 +83,20 @@ class TestShippedCatalog:
     def test_default_flow_is_native_all(self):
         assert FlowConfig.default_flow_name(_shipped_cfg()) == "NATIVE_ALL"
 
+    def test_hyde_is_opt_in_for_shipped_and_older_custom_flows(self):
+        assert all(
+            profile["run_hyde"] is False
+            for profile in Config_Orchestrator._ORCHESTRATION_FLOWS.values()
+        )
+        cfg = _shipped_cfg(
+            _ORCHESTRATION_FLOWS={"CUSTOM": {"run_vector": True}},
+            _DEFAULT_ORCHESTRATION_FLOW="CUSTOM",
+        )
+        profile = OrchestratorOverrides(
+            SimpleNamespace(cfg=cfg)
+        ).resolve_orchestration_flow_profile(_session(orchestrator_flow="CUSTOM"))
+        assert profile.enable_hyde_retriever is False
+
     @pytest.mark.parametrize(
         "legacy, current",
         [
@@ -114,9 +128,7 @@ class TestValidation:
         assert raw["expand_indexed_queries_with_synonyms"] is enabled
         profile = OrchestratorOverrides(
             SimpleNamespace(cfg=cfg)
-        ).resolve_orchestration_flow_profile(
-            cast(Session, _session(orchestrator_flow="CUSTOM"))
-        )
+        ).resolve_orchestration_flow_profile(_session(orchestrator_flow="CUSTOM"))
         assert profile.enable_indexed_query_wordnet_expansion is enabled
 
     def test_synonym_switch_rejects_non_boolean(self):
@@ -141,6 +153,14 @@ class TestValidation:
         ):
             FlowConfig.load_flow_map(cfg)
 
+    @pytest.mark.parametrize(
+        "old_key",
+        ["main_query_source", "secondary_query_source", "rerank_query_source"],
+    )
+    def test_old_query_source_keys_are_rejected(self, old_key):
+        with pytest.raises(ConfigurationError, match=f"{old_key}.*unknown key"):
+            FlowConfig.validate_flow_profiles({"CUSTOM": {old_key: "ORIGINAL_QUERY"}})
+
     @pytest.mark.parametrize("value", ["", "   ", None, True, 12])
     def test_invalid_explanation_rejected(self, value):
         with pytest.raises(ConfigurationError, match="explanation.*nonempty string"):
@@ -154,7 +174,7 @@ class TestValidation:
             "X": {
                 "run_vectr": True,
                 "run_bm25": "yes",
-                "main_query_source": "FOO",
+                "main_retrieval_query_source": "FOO",
                 "retrieval_language": "german",
                 "force_retrieve_mode": "NOPE",
             }
@@ -162,14 +182,13 @@ class TestValidation:
         with pytest.raises(ConfigurationError) as exc_info:
             FlowConfig.validate_flow_profiles(
                 flows,
-                allowed_retrieve_modes={"ALL"},
                 allowed_query_sources=list(FlowConfig.QUERY_SOURCES),
             )
         message = str(exc_info.value)
         for fragment in (
             "run_vectr",
             "run_bm25",
-            "main_query_source",
+            "main_retrieval_query_source",
             "retrieval_language",
             "force_retrieve_mode",
         ):
@@ -233,19 +252,58 @@ def _overrides() -> OrchestratorOverrides:
     return OrchestratorOverrides(SimpleNamespace(cfg=_shipped_cfg()))
 
 
-def _session(**attrs: Any) -> SimpleNamespace:
-    base: dict[str, Any] = {"orchestrator_flow": "ENGLISH_ALL"}
-    base.update(attrs)
-    return SimpleNamespace(**base)
+def _session(**attrs: Any) -> Session:
+    session = Session()
+    session.orchestrator_flow = "ENGLISH_ALL"
+    for name, value in attrs.items():
+        setattr(session, name, value)
+    return session
 
 
 class TestOverrides:
+    @pytest.mark.parametrize("flow", ["ENGLISH_ALL", "ENGLISH_ALL_NO_RERANK"])
+    @pytest.mark.parametrize("override", [None, False, True])
+    def test_rerank_override_replaces_flow_default(
+        self,
+        flow: str,
+        override: bool | None,
+    ) -> None:
+        overrides = _overrides()
+        session = _session(orchestrator_flow=flow, rerank=override)
+        baseline = overrides.resolve_orchestration_flow_profile(session)
+        effective = overrides.resolve_effective_flow_profile_for_session(
+            session, baseline
+        )
+        expected = baseline.enable_rerank if override is None else override
+        overrides.apply_query_rewrite_flow_controls(session, flow_profile=effective)
+
+        assert effective.enable_rerank is expected
+        assert session.rerank is expected
+        assert not hasattr(session, "enable_rerank")
+
+    def test_rerank_toggle_preserves_independent_fallback_preferences(self) -> None:
+        overrides = _overrides()
+        session = _session(rerank=False, enable_low_recall_rescue=False)
+        baseline = overrides.resolve_orchestration_flow_profile(session)
+        disabled = overrides.resolve_effective_flow_profile_for_session(
+            session, baseline
+        )
+        overrides.apply_query_rewrite_flow_controls(session, flow_profile=disabled)
+        session.rerank = True
+        enabled = overrides.resolve_effective_flow_profile_for_session(
+            session, baseline
+        )
+        overrides.apply_query_rewrite_flow_controls(session, flow_profile=enabled)
+
+        assert session.rerank is True
+        assert session.enable_low_score_fallback is True
+        assert session.enable_low_recall_rescue is False
+
     def test_flow_baseline(self):
         profile = _overrides().resolve_orchestration_flow_profile(_session())
         assert profile.name == "ENGLISH_ALL"
         assert profile.retrieval_language_mode == "ENGLISH"
-        assert profile.rerank_query_source == "REWRITTEN_QUERY"
-        assert profile.retrieve_mode_override == ""
+        assert profile.reranking_query_source == "REWRITTEN_QUERY"
 
     def test_missing_keyword_action_splitter_switch_defaults_to_enabled(self):
         flows = {
@@ -261,7 +319,7 @@ class TestOverrides:
         cfg = _shipped_cfg(_ORCHESTRATION_FLOWS=flows)
         profile = OrchestratorOverrides(
             SimpleNamespace(cfg=cfg)
-        ).resolve_orchestration_flow_profile(cast(Session, _session()))
+        ).resolve_orchestration_flow_profile(_session())
         assert profile.enable_keyword_action_splitter is True
 
     def test_legacy_flow_name_is_persisted_as_new_name(self):
@@ -273,69 +331,24 @@ class TestOverrides:
     def test_session_rerank_source_and_language_override_flow(self):
         overrides = _overrides()
         session = _session(
-            rerank_query_source="original_query", retrieval_language_override="native"
+            reranking_query_source="original_query",
+            retrieval_language_override="native",
         )
         profile = overrides.resolve_orchestration_flow_profile(session)
         effective = overrides.resolve_effective_flow_profile_for_session(
             session, profile
         )
-        assert effective.rerank_query_source == "ORIGINAL_QUERY"
+        assert effective.reranking_query_source == "ORIGINAL_QUERY"
         assert effective.retrieval_language_mode == "NATIVE"
 
     def test_invalid_session_values_are_ignored(self):
         overrides = _overrides()
         session = _session(
-            rerank_query_source="BOGUS", retrieval_language_override="german"
+            reranking_query_source="BOGUS", retrieval_language_override="german"
         )
         profile = overrides.resolve_orchestration_flow_profile(session)
         effective = overrides.resolve_effective_flow_profile_for_session(
             session, profile
         )
-        assert effective.rerank_query_source == profile.rerank_query_source
+        assert effective.reranking_query_source == profile.reranking_query_source
         assert effective.retrieval_language_mode == profile.retrieval_language_mode
-
-
-class TestNarrowRetrievers:
-    def _profile(self, forced: str):
-        overrides = _overrides()
-        session = _session(force_retrieve_mode=forced)
-        profile = overrides.resolve_orchestration_flow_profile(session)
-        return overrides.resolve_effective_flow_profile_for_session(session, profile)
-
-    def test_forced_bm25_disables_other_local_retrievers(self):
-        profile = self._profile("BM25")
-        narrowed = OrchestratorOverrides.narrow_retrievers_for_mode(profile, "BM25")
-        assert (
-            narrowed.enable_vector_retriever,
-            narrowed.enable_bm25_retriever,
-            narrowed.enable_graph_retriever,
-            narrowed.enable_regex_retriever,
-        ) == (False, True, False, False)
-
-    def test_narrowing_never_reenables_a_disabled_retriever(self):
-        overrides = _overrides()
-        session = _session(
-            orchestrator_flow="ENGLISH_BM25", force_retrieve_mode="VECTOR_BM25"
-        )
-        profile = overrides.resolve_effective_flow_profile_for_session(
-            session, overrides.resolve_orchestration_flow_profile(session)
-        )
-        narrowed = OrchestratorOverrides.narrow_retrievers_for_mode(
-            profile, "VECTOR_BM25"
-        )
-        assert narrowed.enable_vector_retriever is False
-        assert narrowed.enable_bm25_retriever is True
-
-    @pytest.mark.parametrize("forced", ["ALL", "WEB"])
-    def test_all_and_web_do_not_narrow(self, forced):
-        profile = self._profile(forced)
-        assert (
-            OrchestratorOverrides.narrow_retrievers_for_mode(profile, forced) == profile
-        )
-
-    def test_without_forced_mode_nothing_narrows(self):
-        profile = self._profile("")
-        assert (
-            OrchestratorOverrides.narrow_retrievers_for_mode(profile, "VECTOR")
-            == profile
-        )

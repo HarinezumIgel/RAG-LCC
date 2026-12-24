@@ -13,17 +13,16 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Protocol
+from typing import TYPE_CHECKING, Mapping
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from Commons.DriveRootGuard import resolve_guard_path
 
 if TYPE_CHECKING:
     from Chat.LocalDocsServer import LocalDocsServer
+    from Gui.PrettyWriter import PrettyWriter
     from Helpers.FileUtils import FileUtils
-
-
-class _Pretty(Protocol):
-    def write(self, *args: Any, **kwargs: Any) -> Any: ...
 
 
 def _store_dir(project_root: str, file_utils: FileUtils) -> Path:
@@ -36,7 +35,7 @@ def _store_dir(project_root: str, file_utils: FileUtils) -> Path:
 
 
 def sweep_marked_documents(
-    project_root: str, file_utils: FileUtils, pretty: _Pretty
+    project_root: str, file_utils: FileUtils, pretty: PrettyWriter
 ) -> None:
     """Remove marked-document directories left in the RAGChat temp store."""
     store = _store_dir(project_root, file_utils)
@@ -92,17 +91,18 @@ def print_browser_link(url: str) -> None:
 
 def open_marked_documents(
     marked: list[tuple[str, bytes]],
-    pretty: _Pretty,
+    pretty: PrettyWriter,
     cyan: str = "",
     *,
     project_root: "str | None" = None,
     _register_cleanup: bool = True,
     _file_utils: "FileUtils | None" = None,
     local_server: LocalDocsServer | None = None,
-) -> None:
+    table_mode: bool = False,
+) -> dict[str, str]:
     """Write each ``(source_path, doc_bytes)`` pair to a temp file, then either
-    emit OSC 8 clickable hyperlinks (when the terminal supports them) or present
-    a numbered picker and open the chosen file with the OS default viewer.
+    emit clickable hyperlinks or present a numbered picker. In table mode,
+    return links without printing a separate source list.
 
     HTML is offered only through ``local_server``, without writing files or
     opening viewers. Other formats retain their file links or picker.
@@ -115,7 +115,7 @@ def open_marked_documents(
     marked:
         List of ``(original_source_path, output_bytes)`` tuples.
     pretty:
-        PrettyWriter (or compatible stub) for structured log lines.
+        PrettyWriter for structured log lines.
     cyan:
         ANSI colour code to pass to ``pretty.write`` — kept as a parameter
         so the function stays free of Gui imports.
@@ -129,8 +129,9 @@ def open_marked_documents(
         Internal flag; set to False in tests to suppress ``atexit`` side-effects.
     """
     if not marked:
-        return
+        return {}
 
+    urls: dict[str, str] = {}
     html_marked: list[tuple[str, bytes]] = []
     file_marked: list[tuple[str, bytes]] = []
     for document in marked:
@@ -147,13 +148,14 @@ def open_marked_documents(
             "Config_Internet_Env.py. Enable it and restart RAGChat.",
         )
     elif html_marked and local_server is not None:
-        pretty.write(
-            "I",
-            "Marked sources",
-            f"{len(html_marked)} highlighted HTML document(s) "
-            f"(links expire after {local_server.store.ttl_seconds} s or at shutdown):",
-            color=cyan,
-        )
+        if not table_mode:
+            pretty.write(
+                "I",
+                "Marked sources",
+                f"{len(html_marked)} highlighted HTML document(s) "
+                f"(links expire after {local_server.store.ttl_seconds} s or at shutdown):",
+                color=cyan,
+            )
         for src_path, doc_bytes in html_marked:
             source = Path(src_path)
             try:
@@ -165,11 +167,13 @@ def open_marked_documents(
                     "W", "Marked sources", f"Could not serve {source.name}: {exc}"
                 )
                 continue
-            print(f"{cyan}   {source.name} (highlighted): {url}\033[0m")
+            urls[src_path] = url
+            if not table_mode:
+                print(f"{cyan}   {source.name} (highlighted): {url}\033[0m")
 
     marked = file_marked
     if not marked:
-        return
+        return urls
 
     _tmp_base: "Path | None" = (
         Path(project_root) / "tmp" / "ragchat" if project_root else None
@@ -206,6 +210,8 @@ def open_marked_documents(
         s = Path(src_path).suffix or ".pdf"
         return ".txt.md" if s == ".txt" else s
 
+    used_names: dict[str, str] = {}
+
     def _write_one(src_path: str, doc_bytes: bytes) -> "Path | None":
         source = Path(src_path)
         if source.suffix.lower() in {
@@ -222,9 +228,19 @@ def open_marked_documents(
             name = marked_image_filename(source)
         else:
             name = f"{source.stem}_marked{_out_suffix(src_path)}"
-        out = _get_tmp_dir() / name
+        original_name = name
+        counter = 2
+        while (
+            os.path.normcase(name) in used_names
+            and used_names[os.path.normcase(name)] != src_path
+        ):
+            original = Path(original_name)
+            name = f"{original.stem}_{counter}{original.suffix}"
+            counter += 1
         try:
+            out = _get_tmp_dir() / name
             out.write_bytes(doc_bytes)
+            used_names[os.path.normcase(name)] = src_path
             return out
         except Exception as exc:
             pretty.write(
@@ -234,15 +250,18 @@ def open_marked_documents(
             )
             return None
 
-    # ── OSC 8 path — write eagerly (all links must exist before user clicks) ──
-    if supports_osc8():
+    # ── Link path — write eagerly (all links must exist before user clicks) ──
+    if table_mode or supports_osc8():
         items: list[tuple[str, Path]] = []
         for src_path, doc_bytes in marked:
             out = _write_one(src_path, doc_bytes)
             if out:
                 items.append((src_path, out))
+                urls[src_path] = out.resolve().as_uri()
         if not items:
-            return
+            return urls
+        if table_mode:
+            return urls
         link_green: str = cyan
         reset: str = "\033[0m"
         pretty.write(
@@ -255,7 +274,7 @@ def open_marked_documents(
         for src_path, out_path in items:
             label = f"{Path(src_path).name} (highlighted)"
             print(f"{link_green}   📎 {label}: {out_path.resolve().as_uri()}{reset}")
-        return
+        return urls
 
     # ── Picker path — write lazily (only the file the user selects) ───────────
     pretty.write(
@@ -305,12 +324,64 @@ def open_marked_documents(
             pretty.write(
                 "W", "Marked sources", f"Could not open {out_path.name}: {exc}"
             )
+    return urls
+
+
+def open_prepared_marked_documents(
+    urls: Mapping[str, str],
+    pretty: PrettyWriter,
+) -> None:
+    """Offer the existing file picker when terminal hyperlinks are unavailable."""
+    if supports_osc8():
+        return
+    files = [
+        (
+            source,
+            Path(
+                url2pathname(
+                    f"//{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path
+                )
+            ),
+        )
+        for source, url in urls.items()
+        if (parsed := urlsplit(url)).scheme.lower() == "file"
+    ]
+    if not files:
+        return
+    choices = "; ".join(
+        f"{index}: {Path(source).name}"
+        for index, (source, _) in enumerate(files, start=1)
+    )
+    while True:
+        try:
+            raw = input(
+                f"   Open grounded document [{choices}, or Enter to skip]: "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if not raw:
+            return
+        try:
+            choice = int(raw)
+        except ValueError:
+            choice = 0
+        if not 1 <= choice <= len(files):
+            print(
+                f"   Please enter a number between 1 and {len(files)}, or press Enter to skip."
+            )
+            continue
+        path = files[choice - 1][1]
+        try:
+            _open_with_os(path)
+        except OSError as exc:
+            pretty.write("W", "Marked sources", f"Could not open {path.name}: {exc}")
 
 
 def open_grounded_answer_html(
     filename: str,
     data: bytes,
-    pretty: _Pretty,
+    pretty: PrettyWriter,
     cyan: str = "",
     *,
     local_server: LocalDocsServer | None = None,

@@ -28,19 +28,20 @@ Configuration files live under [`src/Configuration/`](src/Configuration/). Use [
 | **Component** | **Options/Values** | **Purpose** |
 |---------------|-------------------|-------------|
 | **Retrieval Strategies** | `NARROW`, `BALANCED_FILE_CAP`, `DEFAULT`, `WIDE`, `ULTRA_WIDE` | Pre-configured retrieval profiles balancing precision/recall. Control final_chunks_to_llm (20-1500), retriever_k (60-3000), threshold (0.45-0.60), and per-file limits. |
-| **Retrieval Modes** | `VECTOR`, `BM25`, `GRAPH`, `REGEX`, `VECTOR_BM25`, `VECTOR_GRAPH`, `BM25_GRAPH`, `VECTOR_REGEX`, `BM25_REGEX`, `GRAPH_REGEX`, `ALL`, `WEB` | Select retrieval algorithms. VECTOR uses embeddings; BM25 uses keyword matching; GRAPH uses entity co-occurrence; REGEX uses verb/noun lemma matching; combined modes use RRF fusion. WEB adds internet search results. |
+| **Retriever selection** | Flow `run_vector`, `run_bm25`, `run_graph`, `run_regex`, `run_hyde`; session switches | Select an orchestration flow and adjust its retriever switches. Use `web_search=web_only` for web-only retrieval. |
+| **Optional HyDE** | `run_hyde`, session `hyde`, `_HYDE` settings | Search ChromaDB with a generated hypothetical passage; off in shipped flows, and not a separate retrieval mode or index. [Details](#optional-hyde-retrieval-config_hydepy). |
 | **Orchestration Flows** | `NATIVE_ALL`, `ENGLISH_ALL`, `ENGLISH_ALL_MULTILEG`, `ENGLISH_ALL_WORDNET`, `ENGLISH_ALL_NO_REWRITE`, `ENGLISH_ALL_NO_RERANK`, `ENGLISH_VECTOR`, `ENGLISH_BM25`, `ORIGINAL_VECTOR` | Turn-level flow profiles from `Config_Orchestrator.py` that gate query-source selection, local/web stages, retriever stage switches, reranking, and grounding before final context assembly. |
 | **Final Chunks to LLM** | 20-1500 chunks (strategy-dependent) | How many chunks are sent to the LLM after retrieval and selection. Directly affects context window usage and answer quality. |
 | **Retriever K** | 60-3000 candidates (strategy-dependent) | How many candidates each retriever fetches before fusion/reranking. Higher = better recall but slower. |
 | **File Limit** | `filelim`: 0-20 chunks per file | Maximum chunks allowed from any single file in final selection. Enforces cross-file diversity. 0 = no limit. |
-| **Single-File Boost** | `SINGLE_CHUNK_SCORE_BOOST`: 1.25 | Score multiplier applied when all chunks come from one file. Rewards concentrated evidence. |
+| **Single-Chunk Boost** | `SINGLE_CHUNK_SCORE_BOOST`: 1.25 | Boosts the threshold score of a local file represented by one candidate chunk. |
 | **HNSW Parameters** | `THOROUGH` (512 neighbors), `COMPACT` (64 neighbors) | Control ChromaDB vector index structure. THOROUGH explores more neighbors for better recall at cost of speed/memory; COMPACT favors speed and precision. |
 | **BM25 Parameters** | `k1`: 1.2, `b`: 0.75, `rrf_k`: 60.0 | Okapi BM25 tuning. k1 controls term-frequency saturation; b controls length normalization; rrf_k is the Reciprocal Rank Fusion constant for combining retrievers. |
 | **Graph Index** | Entity types: `PERSON`, `ORG`, `GPE`, `PRODUCT`, `WORK_OF_ART`, `LAW`, `NOUN_CHUNK` | Configures entity extraction for graph-based retrieval. Entities are extracted with spaCy NER during indexing and linked by co-occurrence. NOUN_CHUNK captures domain terminology. |
 | **Graph Traversal** | `max_hops`: 2, `max_candidates`: 50, `min_edge_weight`: 1 | Controls graph query expansion. max_hops limits BFS depth; max_candidates caps results before top-k; min_edge_weight filters weak co-occurrences. |
 | **Reranking** | Flow `run_rerank`, session `rerank`, selected cross-encoder | Enables/disables neural reranking of candidates. The active cross-encoder is selected by `_ACTIVE_CROSS` in `Config_Models.py`. |
-| **Rerank Threshold** | 0.45-0.60 (sigmoid probability) | Cross-encoder confidence floor to keep a chunk. Applied after cross-encoder scoring. Lower = more permissive; higher = stricter filtering. If no chunk clears the floor, reranking is skipped and chunks fall back to retrieval (RRF) order. |
-| **RRF Weights** | `vector_weight`, `bm25_weight`, `graph_weight`, `regex_weight`, `web_weight`: 0.0-1.0+ | Per-retriever weights for Reciprocal Rank Fusion. 1.0 = full weight; 0.0 = disabled. Controls relative influence of each retrieval method. |
+| **Rerank Threshold** | 0.45-0.60 (sigmoid score) | Cross-encoder score floor after reranking. Lower = more permissive. If enabled and the best local raw score mapped through sigmoid is below this floor, fallback bypasses pool thresholding and uses retrieval-score ranking before strategy caps. Web scores do not determine the trigger. |
+| **RRF Weights** | `vector_weight`, `hyde_weight`, `bm25_weight`, `graph_weight`, `regex_weight`, `web_weight` | Nonnegative per-retriever Reciprocal Rank Fusion weights. 1.0 = full weight; 0.0 = disabled. |
 
 ### Optional keyword/action splitting
 
@@ -85,7 +86,8 @@ instructions are kept unchanged. Retrieval, compliance, and intent gates
 check each resolved question before retrieval.
 Enabled Vector, BM25,
 Graph and Regex retrievers search the information needs; BM25 also gets a keyword-only
-leg when enabled with nonzero weight. Existing language shaping and metadata filters still apply. Decomposition
+leg when enabled with nonzero weight. Optional HyDE runs once using the resolved main
+query, and its hits are associated with the split needs. Existing language shaping and metadata filters still apply. Decomposition
 replaces MultiQuery paraphrase generation for that turn rather than multiplying
 its fan-out. Decomposition failure stops retrieval and requests clarification.
 Generic action verbs accidentally returned as keywords are removed with an
@@ -102,8 +104,10 @@ clarification rather than guessing replacement fields.
 On successful splitting, decomposed needs replace the main local query text;
 local reranking uses the corresponding language-shaped needs and keeps the
 maximum raw relevance score per chunk. Keyword-only chunks are scored against
-all needs; per-need scores remain available for diagnostics. Existing query-source selectors still govern
-the guardrail and unchanged web/rerank paths.
+all needs; per-need scores remain available for diagnostics. Existing query-source
+selectors still govern the guardrail and web paths. Without splitting, prepared
+document-language queries also take precedence for matching local rerank
+candidates; web and unmatched local candidates use `reranking_query_source`.
 
 The splitter uses `_ACTIVE_LLM_REWRITE_PROMPT` and its `_LLM_REWRITE_PROMPT`
 provider/model configuration in [Config_Models.py](src/Configuration/Config_Models.py).
@@ -157,7 +161,7 @@ For API answers, the generated answer body is shown under an **Answer** heading
 in a Markdown blockquote; tables and other Markdown are rendered normally, while
 query details, source links, and confidence notices remain outside it. Its visual
 style depends on the client. RAGChat keeps the chat icon on the first terminal
-section and uses pale-brown separator lines for subsequent sections.
+section and separates subsequent sections with a blank line.
 
 Existing fusion, candidate caps, language selection, deduplication, thresholds
 and chunk-selection strategies are preserved; there are no per-query context quotas.
@@ -230,8 +234,31 @@ heuristic-only scores. In `llm` mode, a failed or invalid judge produces no
 quality scores, logs the failure, and sets `quality_mode=llm_failed`; there is no
 heuristic fallback. Resetting turn state clears the
 entire result.
-Retrieval metrics appear under the `Heuristic Confidence:` header.
-The LLM review header identifies the judge model when ratings are available.
+Retrieval metrics appear under `Retrieval and heuristic confidence:` when
+retriever details are available, or `Heuristic Confidence:` otherwise.
+When retrievers run, the same table also shows each retriever's best native
+score from successful searches before fusion or web pre-filtering, including
+query variants. Each row represents a retriever and the retrieved document's
+language (normalized using configured language aliases), not the query language
+or necessarily a language selected for the final answer. The `Lang` column uses
+`?` for missing or unusable language metadata; `n/a` means the retriever returned no
+hits. Vector and HyDE use Chroma distance (lower is better); web uses
+a search-rank proxy; BM25, Graph and Regex use their own higher-is-better
+scores. These scales are not comparable. `no hits` means successful searches
+returned nothing; `unavailable` or `partial` indicates missing or invalid
+scores. Hits are summed across successful searches, including duplicates.
+The side-by-side fusion panel counts local candidates before and after the
+cap, before web results are appended; language-scoped counts sum the language
+groups. Best RRF is measured before the cap and is unavailable when fusion
+does not run. The reranker panel counts candidates with finite raw scores,
+and shows their best and top-three mean before language filtering. Selected
+is the final evidence count. Skipped and unavailable stages are identified.
+These display-only values do not change the heuristic.
+The CLI splits the retrieval panels across two tables when the terminal is
+narrow; service responses retain a single Markdown table for those panels.
+Heuristic explanations appear next to their values. When enabled, static
+diagnostics and answer-text LLM review appear side by side below the retrieval
+panels, or separately on narrow terminals. The judge header identifies the model.
 In the CLI, only the confidence status line is coloured by level; the diagnostic
 details below it use the normal answer foreground.
 
@@ -243,7 +270,7 @@ does not establish. All values are uncalibrated diagnostics, not probabilities.
 | Static diagnostic | Formula / interpretation | Limitation |
 | --- | --- | --- |
 | Evidence relevance | `0.55 * top_score + 0.35 * mean_top3 + 0.10 * (not fallback)` | Retrieval scores, not factual accuracy of the answer. |
-| Retrieval coverage | `0.70 * selected/target` (ratio capped at 1) plus `0.30 * min(selected/6, 1)` | Evidence quantity, not whether the question was fully answered. |
+| Retrieval capacity utilization | `0.70 * selected/target` (ratio capped at 1) plus `0.30 * min(selected/6, 1)` | Evidence quantity, not whether the question was fully answered. |
 | Evidence availability | `0.70 * relevance_support + 0.20 * evidence_presence + 0.10 * evidence_quantity` | Does not verify citations or claim-to-source support. |
 
 `relevance_support` is the mean of the top score and top-three mean;
@@ -282,13 +309,13 @@ failure, without inventing ratings.
 | `_QUALITY_CONFIDENCE.emit_in_answer_block` | `True` | Append explained retrieval diagnostics / answer-text review. |
 | `_QUALITY_CONFIDENCE.judge_temperature` | `0.0` | Sampling temperature for the judge call; `0.0` keeps ratings reproducible. |
 | `_PROMPT_QUALITY_DIMENSION_JUDGE` | JSON-score prompt | Formats the evaluated answer through `{answer}`; literal JSON braces must be doubled. |
-| `_CONFIDENCE_EVALUATOR.weight_top` | `0.50` | `C_final` weight of the best selected chunk score. |
-| `_CONFIDENCE_EVALUATOR.weight_mean_top` | `0.30` | `C_final` weight of the top-3 mean chunk score. |
-| `_CONFIDENCE_EVALUATOR.weight_coverage` | `0.15` | `C_final` weight of selected / `final_chunks_to_llm`. |
-| `_CONFIDENCE_EVALUATOR.weight_local` | `0.05` | `C_final` weight of the local (non-web) chunk share. |
+| `_CONFIDENCE_EVALUATOR.weight_top` | `0.50` | `C_heuristic` weight of the best selected chunk score. |
+| `_CONFIDENCE_EVALUATOR.weight_mean_top` | `0.30` | `C_heuristic` weight of the top-3 mean chunk score. |
+| `_CONFIDENCE_EVALUATOR.weight_coverage` | `0.15` | `C_heuristic` weight of slot utilization (selected / `final_chunks_to_llm`). |
+| `_CONFIDENCE_EVALUATOR.weight_local` | `0.05` | `C_heuristic` weight of the local (non-web) chunk share. |
 | `_CONFIDENCE_EVALUATOR.fallback_penalty` | `0.15` | Subtracted when the low-confidence rerank fallback triggered. |
-| `_CONFIDENCE_EVALUATOR.level_high` | `0.78` | Minimum `C_final` for `HIGH`. |
-| `_CONFIDENCE_EVALUATOR.level_medium` | `0.56` | Minimum `C_final` for `MEDIUM`; below is `LOW`. |
+| `_CONFIDENCE_EVALUATOR.level_high` | `0.78` | Minimum `C_heuristic` for `HIGH`. |
+| `_CONFIDENCE_EVALUATOR.level_medium` | `0.56` | Minimum `C_heuristic` for `MEDIUM`; below is `LOW`. |
 | `_CONFIDENCE_EVALUATOR.unknown_scale_score` | `0.5` | Chunk score when only RRF/BM25/graph/regex scores exist. |
 
 Except for the session parameter `confidence_evaluation`, these internal keys
@@ -301,7 +328,7 @@ Blend weights and the former unused `csv_enabled`, `dimensions`,
 `llm_judge.strict_json`, and `provenance` settings within `_QUALITY_CONFIDENCE`
 are removed. CSV output remains gated by `_CONFIDENCE_LOGGING.csv_enabled`.
 
-Quality scores do not change retrieval `C_final` or the baseline
+Quality scores do not change retrieval `C_heuristic` or the baseline
 `Confidence: HIGH/MEDIUM/LOW` message, which remains visible even in `off` mode.
 Only executed scorers appear in the output and CSV. `quality_mode` is
 `heuristic_only`, `llm_only`, or `both` on success. There are no shared dimensions
@@ -321,17 +348,21 @@ literal tildes as `~0`. Scalar text is not truncated.
 
 The flat export omits duplicate session copies, rendered confidence summaries,
 raw judge JSON (parsed scores are exported), and runtime configuration/writer
-objects. `answer_confidence_score` is the canonical final score; the identical
-`answer_confidence_c_final` column is omitted. Selected chunks, grounding texts,
+objects. `answer_confidence_score` is the canonical heuristic score; identical
+`answer_confidence_c_heuristic` and legacy `answer_confidence_c_final` columns
+are omitted. Renamed component columns are exported alongside legacy aliases:
+`c_top_score`/`c_top`, `c_slot_utilization`/`c_coverage`,
+`c_local_share`/`c_local`, `slot_utilization`/`coverage`, and
+`selected_chunks`/`evidence_chunks`. Selected chunks, grounding texts,
 and marked document payloads are represented by numeric count columns rather
 than embedded content. Existing legacy files are not rewritten: list placeholders
 and truncated JSON in those files cannot recover the original event data.
 
 | Column or column pattern | Contents |
 | --- | --- |
-| `answer_confidence_level`, `answer_confidence_score` | Retrieval band and canonical final score. |
-| `answer_confidence_<component>` | Weighted terms and raw evidence signals; no duplicate `c_final` column. |
-| `quality_evidence_relevance_heuristic`, `quality_retrieval_coverage_heuristic`, `quality_evidence_availability_heuristic` | Static retrieval diagnostics. |
+| `answer_confidence_level`, `answer_confidence_score` | Retrieval band and canonical heuristic score. |
+| `answer_confidence_<component>` | Weighted terms and raw evidence signals; renamed keys and legacy aliases. |
+| `quality_evidence_relevance_heuristic`, `quality_retrieval_coverage_heuristic`, `quality_evidence_availability_heuristic` | Static retrieval diagnostics. The legacy `retrieval_coverage` key denotes retrieval capacity utilization. |
 | `quality_internal_consistency_llm`, `quality_explanation_clarity_llm` | Assessed subjective answer-text ratings only. |
 | `quality_retrieval_<signal>` | Relevance support, evidence presence, and evidence quantity. |
 | `quality_mode`, `quality_error`, `quality_judge_model` | Evaluation mode, failure text, and attempted judge model. |
@@ -372,7 +403,7 @@ where they represent different pipeline stages, even when their text is equal.
 | **Embedder** | `snowflake/snowflake-arctic-embed-l-v2.0` (HuggingFace) | Converts text to dense vectors. Used at indexing time (RAGLoad) and query time (RAGChat). Changing the model requires rebuilding the collection. |
 | **Cross-Encoder (Reranker)** | `bge_reranker` (default), `mmarco` | Rescores query-chunk candidates. Change `_ACTIVE_CROSS` in `Config_Models.py`; disable per flow with `run_rerank` or per session with `rerank=0`. |
 | **Query Translation** | `argos` / `off` | Normalises non-English user queries to English before retrieval using Argos Translate (`argos`) or disables normalization (`off`). HF/M2M runtime translators were removed. |
-| **Inference Backend** | `ollama` (local) / `vllm` (networked, OpenAI-compatible) | LLM inference provider. Ollama for local single-machine use; vLLM for high-throughput or remote setups. Both configured via `BASE_URL` and optional `API_KEY`. |
+| **Inference Backend** | `ollama` (local) / `vllm` (networked, OpenAI-compatible) | LLM inference provider. Ollama for local single-machine use; vLLM for high-throughput or remote setups. Each uses a `CONNECTION` block for HTTP/HTTPS URLs and TLS options; vLLM also supports `API_KEY`. |
 | **RAGChatService** | `HOST`, `PORT`: 11435, `API_KEY` | Exposes a limited OpenAI-compatible REST API for OpenWebUI and other clients that support the implemented subset. |
 | **Token Budgets** | `TOKEN_BUDGET_CONTEXT_CAP`: 32768, `RESERVED_OUTPUT`: 2048, `RESERVED_SYSTEM`: 1024 | Per-model token allocation. The remainder after reserved tokens is available for retrieved chunks. |
 | **CPU vs GPU** | `USE_CPU`: True/False, `EMBEDDER_BITS`: 16/32 | Forces CPU-only mode or enables GPU acceleration. Set EMBEDDER_BITS=32 when USE_CPU=True (FP16 requires GPU with accelerate). |
@@ -433,7 +464,7 @@ where they represent different pipeline stages, even when their text is equal.
 
 | **Component** | **Options/Values** | **Purpose** |
 |---------------|-------------------|-------------|
-| **Debug Levels** | `None`: 0, `Basic`: 1000, `Service`: 2000, `Retrieval Orchestration`: 2800, `Query Rewrite`: 2900, `Standard`: 3000, `Chat History Metadata`: 3010, `Prompt Check Input`: 3100, `Chunk Content`: 3200, `Grounding`: 3300, `Summary Details`: 3400, `Algos`: 4000, `Components`: 5500, `Chat Prompt`: 6000, `Extracted Content`: 7000, `LLM Response`: 8000, `Streaming`: 10000, `Markdown`: 15000 | Debug output is selected by comparison mode. Chat History Metadata (3010) shows scoped history text and metadata; Chunk Content (3200) shows full retrieved text; Chat Prompt (6000) shows LLM inputs; Streaming (10000) shows raw token output. |
+| **Debug Levels** | `None`: 0, `Basic`: 1000, `Service`: 2000, `Retrieval Orchestration`: 2800, `Query Rewrite`: 2900, `Standard`: 3000, `Chat History Metadata`: 3010, `Prompt Check Input`: 3100, `Chunk Content`: 3200, `Grounding`: 3300, `Session`: 3320, `Summary Details`: 3400, `Algos`: 4000, `Components`: 5500, `Chat Prompt`: 6000, `Extracted Content`: 7000, `LLM Response`: 8000, `TLS`: 8100, `Streaming`: 10000, `Markdown`: 15000 | Debug output is selected by comparison mode. Session (3320) includes selected turn state; Chunk Content (3200) shows full retrieved text; Chat Prompt (6000) shows LLM inputs; Streaming (10000) shows raw token output. |
 | **Debug Level Format** | `3000` or `le 3000` (≤3000), `ge 3000` (≥3000), `is 3300` (==3300), `none` (silent) | Select messages above, below, or exactly at a level. |
 | **Performance Logging** | `PERFORMANCE_LOGGING`: True/False | Logs operation timings to `logs/Performance/<AppName>_Performance_<timestamp>.log`. The results summary reports the path if a performance log was written. |
 
@@ -455,7 +486,7 @@ where they represent different pipeline stages, even when their text is equal.
 | **Leet Speak Normalization** | `_LEET_MAP`: character mapping | Decodes leet speak obfuscation (0→o, 1→i, 3→e, etc.) before banned-word detection. Catches attempts to evade filters. |
 | **Unicode Confusables** | `_CONFUSABLES`: character mapping | Normalizes lookalike characters (Cyrillic а→Latin a, İ→i, ß→ss) to catch obfuscation via Unicode substitution. |
 | **Grounding Markers** | Sentence-level overlap highlighting | Marks grounded answer fragments based on overlap with retrieved evidence. Not gated by debug level; debug controls diagnostics only. |
-| **Single-File Boost** | `SINGLE_CHUNK_SCORE_BOOST`: 1.25 | Score multiplier applied when all chunks come from one file. Rewards concentrated evidence. |
+| **Single-Chunk Boost** | `SINGLE_CHUNK_SCORE_BOOST`: 1.25 | Boosts the threshold score of a local file represented by one candidate chunk. |
 | **License Consent** | Files in ModelGovernance/licenses/ | Tracks user consent for model licenses. Enforced before model download or use. |
 | **Internet Access Toggles** | `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`, `HF_DATASETS_OFFLINE` in Config_Internet_Env | Control Hugging Face Hub access. Offline use also requires local endpoints and models and disabling web search. |
 
@@ -497,17 +528,17 @@ The per-module, individual-field inventory is in [ARCHITECTURE.md: Configuration
 | **Default Orchestration Flow** | `Config_Orchestrator.py` | `_DEFAULT_ORCHESTRATION_FLOW` | Default retrieval orchestration profile when session `orchestrator_flow` is unset |
 | **Allowed Orchestration Flows** | `Config_Orchestrator.py` | `_ALLOWED_ORCHESTRATION_FLOWS` | Optional allow-list exposed to `orchestrator_flow` selection |
 | **Orchestration Flow Profiles** | `Config_Orchestrator.py` | `_ORCHESTRATION_FLOWS[flow_name]` | Per-flow query-source and stage-gate profile dict |
+| **HyDE** | `Config_Orchestrator.py`, `Config_HyDE.py` | `_ORCHESTRATION_FLOWS[flow]["run_hyde"]`, `_HYDE`, `_PROMPT_HYDE` | Optional passage-based vector retrieval; session `hyde` overrides the flow switch. |
 | **Query Split Default** | `Config_Orchestrator.py` | `_ORCHESTRATION_FLOWS[flow]["use_keyword_action_splitter"]` | `True` in shipped flows |
 | **Strategy Definitions** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy_name]` | Per-strategy parameters dict |
 | **Final Chunks to LLM** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["final_chunks_to_llm"]` | Per-strategy chunk count |
 | **Retriever K** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["retriever_k"]` | Per-strategy candidate fetch count |
 | **Rerank Threshold** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["threshold"]` | Per-strategy sigmoid probability floor |
 | **Reranking Enabled** | `Config_Orchestrator.py` | `_ORCHESTRATION_FLOWS[flow]["run_rerank"]` | Flow default; session settings can override it. |
-| **Retrieval Mode** | `Config_Orchestrator.py` | `_ORCHESTRATION_FLOWS[flow]["force_retrieve_mode"]` | Internal mode selection; flow switches control local retrievers. |
 | **Allowed Retrieval Modes** | `Config_RAGChat_Strategies.py` | `_ALLOWED_RETRIEVE_MODES` | List of valid retrieval mode strings |
-| **RRF Weights** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["vector_weight"]`, `["bm25_weight"]`, `["graph_weight"]`, `["regex_weight"]`, `["web_weight"]` | Per-retriever RRF fusion weights |
+| **RRF Weights** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["vector_weight"]`, `["hyde_weight"]`, `["bm25_weight"]`, `["graph_weight"]`, `["regex_weight"]`, `["web_weight"]` | Per-retriever RRF fusion weights |
 | **File Limit** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["filelim"]` | Max chunks per file (0=unlimited) |
-| **Single Chunk Boost** | `Config_RAGChat_Display.py` | `SINGLE_CHUNK_SCORE_BOOST` | Score multiplier for single-file results |
+| **Single Chunk Boost** | `Config_RAGChat_Display.py` | `SINGLE_CHUNK_SCORE_BOOST` | Threshold boost for a local file with one candidate chunk |
 
 ### 🌐 Web Search
 
@@ -536,8 +567,8 @@ The per-module, individual-field inventory is in [ARCHITECTURE.md: Configuration
 | **LLM Config** | `Config_Models.py` | `_MODELS[impl]["_LLM"]` | OLLAMA / VLLM provider slots (MODEL), PROMPT_CHAT, TOKEN_BUDGET_* |
 | **Embedder Config** | `Config_Models.py` | `_MODELS[impl]["_EMBED"]` | MODEL, HF_API_KEY, LICENSE, SOURCE |
 | **Cross-Encoder Config** | `Config_Models.py` | `_MODELS[impl]["_CROSS"]` | MODEL, QUERY_INSTRUCTION, LICENSE |
-| **Ollama Endpoint** | `Config_Models.py` | `_MODELS["ollama"]["_OLLAMA"]["BASE_URL"]` | Ollama server address (default: localhost:11434) |
-| **vLLM Endpoint** | `Config_Models.py` | `_MODELS["vllm"]["_VLLM"]["BASE_URL"]`, `["API_KEY"]` | vLLM OpenAI-compatible server and auth key |
+| **Ollama Endpoint** | `Config_Models.py` | `_MODELS["ollama"]["_OLLAMA"]["CONNECTION"]` | HTTP/HTTPS endpoint URLs, TLS selection, and certificate checking |
+| **vLLM Endpoint** | `Config_Models.py` | `_MODELS["vllm"]["_VLLM"]["CONNECTION"]`, `["API_KEY"]` | HTTP/HTTPS endpoint URLs, TLS selection, certificate checking, and auth key |
 | **RAGChatService Host/Port** | `Config_Models.py` | `_MODELS["ragchatservice"]["_RAGCHATSERVICE"]["HOST"]`, `["PORT"]` | Service listener address and port (default 11435) |
 | **RAGChatService API Key** | `Config_Models.py` | `_MODELS["ragchatservice"]["_RAGCHATSERVICE"]["API_KEY"]` | Bearer token for OpenWebUI/client authentication |
 | **HF API Key** | `Config_Models.py` | `_HF_API_KEY` | Global HuggingFace token; per-model `HF_API_KEY` overrides this |
@@ -556,7 +587,7 @@ The per-module, individual-field inventory is in [ARCHITECTURE.md: Configuration
 | **Chat Context** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["use_chat_context"]`, `["turns"]`, `["max_history_turns"]` | Conversation memory settings per strategy |
 | **LLM Parameters** | `Config_RAGChat_Strategies.py` | `_STRATEGIES[strategy]["temperature"]`, `["top_k"]`, `["top_p"]`, `["max_output_tokens"]` | Per-strategy generation sampling params |
 | **Query Rewrite Settings** | `Config_RAGChat_Rewrite.py` | `_QUERY_REWRITE["mode"]`, `["topic_confidence_threshold"]`, `["TRANSLATION_BACKEND"]` | Rewrite mode, confidence gate, and translation engine for query normalisation |
-| **Deterministic Referent Resolution** | `Config_RAGChat_Rewrite.py` | `_REFERENT_RESOLUTION` | Opt-in scored conversation reference resolution before splitting and translation |
+| **Deterministic Referent Resolution** | `Config_RAGChat_Rewrite.py` | `_REFERENT_RESOLUTION` | Scored conversation reference resolution in salient rewrite modes; `salient_fallback` is the default |
 | **Query Rewrite LLM Params** | `Config_RAGChat_Rewrite.py` | `_QUERY_REWRITE["LLM_PARAM"]` | temperature, top_k, top_p, num_predict |
 | **Meta-Descriptor Guard** | `Config_RAGChat_Rewrite.py` | `_QUERY_REWRITE["meta_descriptors"]` | Noun-head list that triggers clarification when no subject is identified; an attached common noun can identify the subject |
 | **Multi-Query Expansion** | `Config_RAGChat_Rewrite.py` | `_MULTI_QUERY["enabled"]`, `["num_variants"]` | Toggle and variant count (default 3) for alternate-phrasings retrieval |
@@ -665,7 +696,7 @@ configs and are part of the effective configuration surface.
 | `Config_Global.py` | `_ABSOLUTE_PATH` | Canonical project-root absolute path used by path-derived defaults and root-path guards. |
 | `Config_Global.py` | `_CACHE_PATH` | Shared project-local cache root for Argos/NLTK/spaCy assets; resolved and validated under project-root guards. |
 | `Config_Confidence.py` | `_CONFIDENCE_LOGGING`, `_QUALITY_CONFIDENCE`, `_PROMPT_QUALITY_DIMENSION_JUDGE` | Confidence logging, quality scoring, and judge prompt. |
-| `Config_ConfidenceEvaluator.py` | `_CONFIDENCE_EVALUATOR` | Retrieval evidence confidence (`C_final`) weights, fallback penalty, and level thresholds. |
+| `Config_ConfidenceEvaluator.py` | `_CONFIDENCE_EVALUATOR` | Retrieval evidence heuristic (`C_heuristic`) weights, fallback penalty, and level thresholds. |
 | `Config_Banned_Content.py` | `HARDBLOCK_PATTERNS` | Always-on hard-block regex patterns for critical unsafe intents (web retrieval guard). |
 | `Config_Banned_Content.py` | `INJECTION_PATTERNS` | Prompt-injection / attack signature regex patterns used by injection gating. |
 | `Config_Banned_HumanReview_CSV.py` | `_LABEL_ALIAS` | Human-review label alias map (for example Regex -> Regex+Levenshtein). |
@@ -712,15 +743,15 @@ _ACTIVE_CROSS = "bge_reranker"  # or "mmarco"
 _ACTIVE_CHUNK_SELECT_STRATEGY = "NARROW"  # NARROW, WIDE, BALANCED_FILE_CAP, DEFAULT, ULTRA_WIDE
 ```
 
-**Switch retrieval mode (in-chat):**
+**Select a flow and adjust retrievers (in-chat):**
 ```text
-mode! ALL          # Vector + BM25 + Graph + Regex
-mode! VECTOR       # Embeddings only
-mode! BM25         # Keywords only
-mode! GRAPH        # Entity graph only
-mode! REGEX        # Verb/noun regex retrieval only
-mode! WEB          # Web search only
+orchestrator_flow!     # Choose a flow
+hyde=true              # Enable optional HyDE after selecting the flow
+bm25=false             # Disable BM25 for the session
+hyde_weight=0.5        # Adjust HyDE fusion contribution
 ```
+
+Use individual retriever switches to control local retrieval.
 
 **Adjust BM25 parameters:**
 ```python
@@ -992,7 +1023,7 @@ The `_METADATA_EXTRACTION` slot in `Config_Load_Chunkers.py` controls extra meta
 | `ENABLED` | `True` | Master switch for extra document metadata. PDF page identity is captured separately. |
 | `DOC_INFO_FIELDS` | Author, DocTitle, Subject, Creator, Producer, DocCreated, DocModified, LastModifiedBy, Keywords | Maps each **canonical** chunk-metadata field to an ordered list of raw source-property **synonyms** searched across formats (case-insensitive; first non-empty wins). Different formats name the same concept differently — e.g. `DocCreated` resolves from PDF `creation_date` **or** Office `created`. Truly ambiguous names are pre-normalised in `DocumentMetadataExtractor` (e.g. openpyxl's `creator`, which means *author*, is emitted as `author`). Remove a key to skip that field. |
 | `GENERIC_FIELDS` | FileSizeBytes→`size`, FileModified→`modified` | Fallback fields for file types **without** a document-info reader. Sourced from the filesystem: `size` (bytes) and `modified` (mtime). Applied to images, plain text, csv, source code, legacy Office, etc. |
-| `SHOW_IN_ANSWER` | `True` | Append a **Document metadata** section (per source file: FilePath, harvested fields, and the page labels referenced) to the end of CLI (RAGChat) and HTTP (RAGChatService) answers. Set `False` to rely only on the LLM-generated Sources section. |
+| `SHOW_IN_ANSWER` | `True` | Append a combined **Grounded docs, sources and metadata** table with clickable web/source links, marked-source links labelled **🟢 Grounded** when available, and metadata including page labels to CLI (RAGChat) and HTTP (RAGChatService) answers. Grounded sources appear first, with the original source on a separate line in the same cell. When the path is unavailable, the filename is shown. Set `False` to omit the combined source and metadata footer. |
 
 PDF page identity is independent of extra metadata extraction. Page-located
 chunks retain the physical 1-based `PageNumber` for grounding and use
@@ -1076,26 +1107,14 @@ _BM25_INDEX = {
 | `b` | `0.75` | Document-length normalisation factor (0 = no normalisation, 1 = full normalisation). |
 | `rrf_k` | `60.0` | Reciprocal Rank Fusion constant. A large value (e.g. 60) favours agreement between lists over individual rank position; a small value (e.g. 1) favours top-ranked items. 60 is the standard value from the original RRF paper. |
 
-The internal retrieval mode is controlled by the orchestration flow. A session
-can restrict it with `force_retrieve_mode=ALL` (or another valid mode); local
-mode restrictions work together with the flow's retriever switches:
+The flow and session switches select local retrievers independently. Use
+`web_search=web_only` to skip local stores; this requires `WEB_SEARCH_MODE = "1"`.
 
-| Mode | Stores | Description |
-| --- | --- | --- |
-| `VECTOR` | ChromaDB | Embedding-based retrieval only. |
-| `BM25` | BM25 | Keyword BM25 Okapi retrieval only. |
-| `GRAPH` | Graph | Entity co-occurrence graph traversal only. |
-| `REGEX` | Regex | Verb/noun lemma matching only. |
-| `VECTOR_BM25` | ChromaDB + BM25 | Both; merged via RRF. |
-| `VECTOR_GRAPH` | ChromaDB + Graph | Both; merged via RRF. |
-| `BM25_GRAPH` | BM25 + Graph | Both; merged via RRF. |
-| `VECTOR_REGEX` | ChromaDB + Regex | Both; merged via RRF. |
-| `BM25_REGEX` | BM25 + Regex | Both; merged via RRF. |
-| `GRAPH_REGEX` | Graph + Regex | Both; merged via RRF. |
-| `ALL` | ChromaDB + BM25 + Graph + Regex | All four local stores merged via RRF (default). |
-| `WEB` | Internet (DuckDuckGo) | Web-only retrieval; local stores are skipped. Requires `WEB_SEARCH_MODE = "1"` (from `Config_Internet_Env.py`). |
+Optional [HyDE](#optional-hyde-retrieval-config_hydepy) searches the existing
+ChromaDB store as an additional retriever, not a mode or a fifth store. The
+flow and session switches control it; web-only retrieval does not run HyDE.
 
-> **When to use GRAPH / graph-combined modes:** The graph retriever seeds traversal from entities and noun phrases extracted from the query. It excels at pulling in thematically connected chunks (e.g. "hedgehog diet" → co-occurring anatomy or habitat chunks). For generic summary queries ("what animals are described?") the vector or BM25 legs carry the load; the graph leg contributes 0 results but does not harm the merge. `ALL` is therefore a safe default.
+> **When to use Graph:** The graph retriever seeds traversal from entities and noun phrases extracted from the query. It excels at pulling in thematically connected chunks (e.g. "hedgehog diet" → co-occurring anatomy or habitat chunks). For generic summary queries, vector or BM25 may carry the load.
 
 You can inspect the persisted indexes with the included utilities:
 
@@ -1167,14 +1186,32 @@ enabled when level 5500 is selected or when `URL_DEBUG` is `True`.
 | 3100 | Prompt Check Input | Text fed to the banned-phrase filter chain + system-message hint (skipped, not checked) |
 | 3200 | Chunk Content | Full text and metadata of every chunk selected for the LLM context window (file, chunk_id, FileHash, all scores, retriever sources, raw `page_content`) |
 | 3300 | Grounding | Answer-grounding / source-reference matching details |
+| 3320 | Session | Selected session state at turn reset, query planning, and local retrieval; may include queries and conversation-derived data |
 | 3400 | Summary Details | Intermediate batch and aggregation summaries |
 | 4000 | Algos | Scorer internals, masker rules, accumulator, keyword extraction |
 | 5500 | Components | Synonym detail, argostranslate, transformers, URL logging |
 | 6000 | Chat Prompt | Full prompt text sent to the LLM |
 | 7000 | Extracted Content | Raw document content from classification |
 | 8000 | LLM Response | Raw LLM request/response details across supported providers |
+| 8100 | TLS | Provider HTTPS verification settings, CA certificates, and connection failures |
 | 10000 | Streaming | Per-chunk raw streaming output |
 | 15000 | Markdown | markdown-it parser debug output |
+
+Use `--debug-level "is 8100"` at startup to isolate provider TLS diagnostics,
+including startup probes. The output shows the endpoint host and port, verification
+setting, local CA certificate fingerprints and validity, OpenSSL version, UTC time,
+which proxy/CA environment variables are set, and nested TLS verification errors.
+It does not print credentials, request bodies, or environment variable values and
+does not initiate a separate TLS connection. An HTTP response confirms that the
+HTTPS request completed, not that authentication or inference succeeded.
+
+In Python, `session.debug(show_all=True)` displays all instance attributes and
+`session.debug(["query", "keyword_action_split.retrieval_queries.0"])`
+displays selected paths. When session debugging is enabled, callers must pass
+either paths or `show_all=True`, but not both. Dotted components access attributes, dictionary
+keys, and nonnegative list indices; missing paths are reported. This output
+can contain user queries, conversation state, and retrieved content and may
+be written to the run log. Enable it only when that disclosure is appropriate.
 
 You can also use the string form when setting the debug level at the interactive prompt
 or via the API `debug_level` field:
@@ -1577,7 +1614,7 @@ Generates responses (RAGChat) or classification labels (DocClassify). Runs local
 
 To switch models, change the `_ACTIVE_LLM` selector variable in `Config_Models.py` (e.g. `_ACTIVE_LLM = "llama"` resolves to `_MODELS["llama"]["_LLM"]` for Llama 3.1 8B). See the [_LLM/_LLM_CHK Model Combinations](#-_llm_llm_chk-model-combinations) table above for all supported values.
 
-**Provider slots.** Model settings that differ between Ollama and vLLM live in the nested `"OLLAMA"` and `"VLLM"` dicts of a role entry. Model-specific values always supersede the global ones: first the model's slot for the active `_ACTIVE_ENDPOINT`, then the model's role-level keys, then the generic endpoint entry (`_OLLAMA`, `_VLLM`) and globals such as `_HF_API_KEY`. For example, `"OLLAMA": {"HF_API_KEY": "hf_..."}` in the `_LLM_REWRITE_PROMPT` entry of `llama` uses that key for this model only while Ollama is active. With `_ACTIVE_ENDPOINT = "vllm"` the entry above resolves to `MODEL = "mistral_7b"`; adding e.g. `"REQUEST_TIMEOUT": 300.0` to its `"VLLM"` slot overrides the endpoint timeout for this model only. Embedder and cross-encoder entries work the same way: the role-level `MODEL` is the Hugging Face id (used for local loading and the tokenizer), `"VLLM": {"MODEL": "snowflake-embedder"}` is the alias served by vLLM/LiteLLM. They share the `_VLLM` entry (API key, timeout); without an own `"BASE_URL"` in their `"VLLM"` slot they call the `_VLLM` server root (its `BASE_URL` without `/chat/completions`). Cross-encoders also set `"API_STYLE"` (`"rerank"` or `"score"`) in that slot.
+**Provider slots.** Model settings that differ between Ollama and vLLM live in the nested `"OLLAMA"` and `"VLLM"` dicts of a role entry. Model-specific values always supersede the global ones: first the model's slot for the active `_ACTIVE_ENDPOINT`, then the model's role-level keys, then the generic endpoint entry (`_OLLAMA`, `_VLLM`) and globals such as `_HF_API_KEY`. For example, `"OLLAMA": {"HF_API_KEY": "hf_..."}` in the `_LLM_REWRITE_PROMPT` entry of `llama` uses that key for this model only while Ollama is active. With `_ACTIVE_ENDPOINT = "vllm"` the entry above resolves to `MODEL = "mistral_7b"`; adding e.g. `"REQUEST_TIMEOUT": 300.0` to its `"VLLM"` slot overrides the endpoint timeout for this model only. Per-model connection overrides use a complete `"CONNECTION"` block in the provider slot, replacing the provider's whole connection block atomically so a model cannot mix its URL with another TLS mode. A partial override such as `"VLLM": {"CONNECTION": {"HTTP": {"BASE_URL": "http://host/..."}}}` does not inherit the provider's `USE_TLS`, HTTPS URL, certificate setting, or CA bundle path; it fails configuration validation. When HTTPS certificate checking is enabled, include an existing `HTTPS.CA_BUNDLE_PATH` PEM bundle in that complete block. Embedder and cross-encoder entries work the same way: the role-level `MODEL` is the Hugging Face id (used for local loading and the tokenizer), `"VLLM": {"MODEL": "snowflake-embedder"}` is the alias served by vLLM/LiteLLM. They share the `_VLLM` connection by default; without an own `"CONNECTION"` block in their `"VLLM"` slot they use the provider's configured server root. Cross-encoders also set `"API_STYLE"` (`"rerank"` or `"score"`) in that slot.
 
 **Embedding compatibility.** Chroma collections store `embed_model` (the effective model name), `embed_alias` (the `_ACTIVE_EMBED` key, e.g. `snowflake`) and `embed_bits` (`EMBEDDER_BITS`). Matching alias and bits allow reuse across hosts and endpoints even when Hugging Face and backend-served model names differ. Keep each alias tied to the same underlying embedder; use a different key for a different model. Nonempty collections missing alias or bits are rejected: there is no legacy-name fallback or automatic migration. Rebuild such collections with RAGLoad / DocClassify. New empty collections are stamped on ingestion. For remote embeddings, `EMBEDDER_BITS` must describe the precision configured on the server; it does not change or verify the server's precision.
 
@@ -1633,9 +1670,9 @@ A separate LLM used to validate prompts and outputs against compliance rules. De
 
 Records runtime provider details. Not a model itself. Active provider is selected by `_ACTIVE_ENDPOINT`.
 
-**⚠️ Specifying the `<host>` for BASE_URL:**
+**⚠️ Specifying the `<host>` for endpoint URLs:**
 
-When configuring `BASE_URL` for Ollama, vLLM Open WebUI replace `<host>` with the actual hostname or IP address where the backend is running.
+When configuring the HTTP/HTTPS URLs for Ollama or vLLM, replace `<host>` with the actual hostname or IP address where the backend or its reverse proxy is reachable. Enable TLS when a TLS-terminating reverse proxy is configured. Check the selected provider's `USE_TLS` and `CERT_CHECK` values: they can differ between providers and deployments.
 
 RAG-LCC automatically tries up to **6 fallback candidates** when the configured endpoint is unavailable (configured host, localhost, 127.0.0.1, host.docker.internal, plus localhost and host.docker.internal with the default port if it differs from the configured port). See [ARCHITECTURE.md § Endpoint Fallback Mechanism](ARCHITECTURE.md#-endpoint-fallback-mechanism) for the complete probe sequence and behavior.
 
@@ -1666,27 +1703,95 @@ curl -v http://host.docker.internal:4000/v1/models
 curl -v http://172.17.0.1:4000/v1/models
 ```
 
-If curl returns JSON, connectivity is working—use that hostname/IP as `<host>` in your BASE_URL.
+If curl returns JSON, connectivity is working—use that hostname/IP in the matching HTTP URL. For HTTPS, ensure the reverse proxy is listening on the configured TLS port and the certificate is valid for the hostname.
+
+#### TLS and server certificates
+
+The Ollama and vLLM provider `CONNECTION` blocks select the endpoint and how
+RAG-LCC verifies its **server** certificate. TLS verification settings and
+level-8100 diagnostics are implemented together
+in `src/Helpers/TLS.py`; provider clients remain responsible for their requests.
+
+To configure verification:
+
+1. Set `USE_TLS` to `True` and `HTTPS.BASE_URL` to the proxy's HTTPS URL.
+   Setup suggests port `4443` for Ollama and vLLM; use the port your proxy
+   actually listens on.
+   The certificate's subject alternative name (SAN) must match the URL's
+   hostname, or contain the IP address as an IP SAN when connecting by IP.
+2. Set `HTTPS.CERT_CHECK` to `True`. Set `HTTPS.CA_BUNDLE_PATH` to an existing
+   PEM-format certificate or bundle of trusted CA certificates, for example
+   the root CA that issued the HTTPS server or reverse proxy certificate.
+   Setup requires this path explicitly; `certs/caddy-root.crt` is only an
+   example. In correction mode, a path entered earlier in the same run can be
+   kept. The chosen file must exist and contain the appropriate trusted certificate.
+   Relative paths are joined to the configured
+   `_ABSOLUTE_PATH` project root. Absolute paths are allowed only if they pass
+   the same project path guard; paths outside the project root are rejected.
+   Home-directory shorthand (`~`) is not expanded.
+3. The server normally sends its leaf certificate and intermediates; the bundle
+   must contain the trusted root needed to verify that chain. For Caddy's local
+   CA, use its root CA certificate, not the server's private key. Alternatively,
+   an independently verified self-signed **server** certificate can be trusted
+   directly. Obtain the certificate through a trusted channel and verify its
+   fingerprint independently before trusting it.
+4. Restart the application after updating the certificate or configuration.
+   Renewing a directly trusted self-signed server certificate requires updating
+   the bundle; a CA-issued server certificate can be renewed without replacing
+   the trusted root, provided the same CA remains trusted.
+
+On Windows, inspect a local certificate with
+`certutil -dump certs\caddy-root.crt` and compare its SHA-256 certificate hash
+with the value obtained through a separate trusted channel. To test a server
+connection with the same bundle, for example:
+
+```powershell
+curl.exe --cacert certs\caddy-root.crt https://<host>:<port>/v1/models
+```
+
+Use the actual hostname and port; choose a route supported by the server.
+Fallback hosts must also match the server certificate. Set `TRY_FALLBACK_URLS`
+to `False` when only the configured endpoint should be used.
+
+`CERT_CHECK = False` keeps HTTPS encryption but disables server certificate
+and hostname verification, allowing impersonation; avoid it even for private or
+self-signed certificates. The configured bundle is used for model requests
+and endpoint probes, including remote vLLM embedding and reranking calls. It
+does not configure mutual TLS: client certificates and private keys are not
+configured by this setting.
+
+The root `certs/` directory is ignored by Git, but not by an SVN ignore rule.
+Git ignore rules do not untrack files already in Git, and SVN requires an
+explicit add before an unversioned certificate is committed. Never store
+private keys in a repository.
 
 #### Ollama (`_MODELS["ollama"]["_OLLAMA"]`)
 
 | Key | Default used in this repository | Purpose |
 | --- | --- | --- |
-| `BASE_URL` | `http://<host>:11434/api/generate` | Ollama endpoint. Replace `<host>` with actual hostname/IP (see above). |
+| `CONNECTION.USE_TLS` | `False` | Select the HTTPS endpoint when `True`; defaults to HTTP. |
+| `CONNECTION.HTTP.BASE_URL` | `http://<host>:11434/api/generate` | Plain HTTP endpoint. |
+| `CONNECTION.HTTPS.BASE_URL` | `https://<host>:11444/api/generate` | TLS reverse-proxy endpoint. |
+| `CONNECTION.HTTPS.CERT_CHECK` | `False` | Verify the HTTPS certificate when `True`. Only used when TLS is enabled; enable it for authenticated connections. |
+| `CONNECTION.HTTPS.CA_BUNDLE_PATH` | `certs/caddy-root.crt` | PEM CA bundle used for HTTPS verification. Required to exist when TLS and certificate checking are enabled; relative paths resolve from the project root, and the resolved path must remain within it. Include the trusted roots needed by that endpoint. |
 | `STREAMING_REQ` | `False` | Enable streamed responses from Ollama. |
-| `TRY_FALLBACK_URLS` | `True` | `True` — try up to 6 fallback candidates on failure. `False` — probe `BASE_URL` once and exit immediately on failure (use for fixed remote IPs). |
+| `TRY_FALLBACK_URLS` | `True` | `True` — try up to 6 fallback candidates on failure. `False` — probe the selected HTTP/HTTPS URL once and exit immediately on failure (use for fixed remote IPs). |
 | `OLLAMA_USES_GPU` | `True` | Central GPU switch for **all Ollama LLM generation calls**. `False` sends `num_gpu=0` (CPU-only) on every Ollama call; `True` omits `num_gpu` and lets the Ollama server decide. vLLM calls ignore this setting. This switch does not control local embedding or reranking devices; use `USE_CPU` and `EMBEDDER_BITS` for those workloads. |
 | `PROVIDER` | `"ollama"` | Provider identifier. |
-| `REQUEST_TIMEOUT` | `120.0` | Seconds per request (per-model `"OLLAMA"` slot may override). |
+| `REQUEST_TIMEOUT` | `600.0` | Seconds per request (per-model `"OLLAMA"` slot may override). |
 | `MODEL_LICENSES_NOTE` | ``"Each model has its own license—see `ollama list`"`` | Informational note shown with provider license. |
 
 #### vLLM (`_MODELS["vllm"]["_VLLM"]`)
 
 | Key | Default used in this repository | Purpose |
 | --- | --- | --- |
-| `BASE_URL` | `http://<host>:4000/v1/chat/completions` | OpenAI-compatible vLLM endpoint. Replace `<host>` with actual hostname/IP (see above). |
+| `CONNECTION.USE_TLS` | `True` | Select the HTTPS endpoint when `True`. |
+| `CONNECTION.HTTP.BASE_URL` | `http://<host>:4000/v1/chat/completions` | Plain HTTP endpoint. |
+| `CONNECTION.HTTPS.BASE_URL` | `https://<host>:4443/v1/chat/completions` | TLS reverse-proxy endpoint. Embeddings and reranking use this server root. |
+| `CONNECTION.HTTPS.CERT_CHECK` | `True` | Verify the HTTPS certificate. Only used when TLS is enabled. |
+| `CONNECTION.HTTPS.CA_BUNDLE_PATH` | `certs/caddy-root.crt` | PEM CA bundle used for HTTPS verification. Required to exist when TLS and certificate checking are enabled; relative paths resolve from the project root, and the resolved path must remain within it. Include the trusted roots needed by that endpoint. |
 | `STREAMING_REQ` | `False` | Enable streamed responses from vLLM. |
-| `TRY_FALLBACK_URLS` | `True` | `True` — try up to 6 fallback candidates on failure. `False` — probe `BASE_URL` once and exit immediately on failure (use for fixed remote IPs). |
+| `TRY_FALLBACK_URLS` | `True` | `True` — try up to 6 fallback candidates on failure. `False` — probe the selected HTTP/HTTPS URL once and exit immediately on failure (use for fixed remote IPs). |
 | `PROVIDER` | `"vllm"` | Provider identifier. |
 | `API_KEY` | `""` (set your LiteLLM/vLLM key) | Bearer key for the server; shared by LLM, embedder and cross-encoder calls. |
 | `REQUEST_TIMEOUT` | `600.0` | Seconds per request (per-model `"VLLM"` slot may override). |
@@ -1719,6 +1824,13 @@ Records the RAGChatService listener configuration (host, port, API key). Fixed s
 
 > **Note:** RAGChatService configuration is centralized in `Config_Models.py` under the `ragchatservice` section. Both HOST and PORT are configurable during `Setup.py` to accommodate different deployment scenarios and port conflicts. See [Config_RAGChatService.py — HTTP Service Configuration](#-4-config_ragchatservicepy--http-service-configuration) for additional service settings.
 >
+> **Inbound SSL/TLS:** RAGChatService uses a plain-HTTP Uvicorn listener; there
+> are no built-in `ssl_certfile` or `ssl_keyfile` settings. For HTTPS exposure,
+> terminate TLS in Caddy, nginx, Traefik, or another trusted reverse proxy, then
+> route `/v1/` and `/marked/` to the private HTTP listener. The proxy certificate
+> must cover the public hostname, and `_SERVE_DOCS.public_base_url` should use
+> that public `https://` origin. See [SSL/TLS for remote RAGChatService access](INSTALL.md#ssltls-for-remote-ragchatservice-access).
+>
 > **URL configuration:** These settings are independent:
 >
 > - **RAGChatService → OpenWebUI connectivity:** `_MODELS.openwebui._OPENWEBUI.BASE_URL` (Informer checks if OpenWebUI is reachable)
@@ -1746,7 +1858,7 @@ Controls the optional internet retrieval leg added to the RRF pipeline at query 
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `backend` | `"duckduckgo"` | Web search backend. Only `"duckduckgo"` is implemented. `"brave"`, `"tavily"`, `"bing"` are recognised but raise `NotImplementedError`. |
+| `backend` | `"duckduckgo"` | Web search backend. The `ddgs` client may automatically use multiple search engines. Only `"duckduckgo"` is implemented; `"brave"`, `"tavily"`, and `"bing"` raise `NotImplementedError`. Results without valid absolute HTTP(S) URLs are skipped with a warning. |
 | `api_key` | `""` | Reserved for future brave/tavily/bing backends. Leave empty for duckduckgo. |
 | `max_results` | `10` | Maximum web results fetched per query when `web_fetch_k` is not set. |
 | `max_query_length` | `500` | Queries longer than this are truncated before sending. |
@@ -1835,7 +1947,7 @@ but broad chunk selection is still the main source of final-prompt growth.
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `SINGLE_CHUNK_SCORE_BOOST` | `1.25` | Multiplier applied to the reranker score of any chunk whose source file is the only file contributing to the result set. Boosts single-document answers to avoid them being unfairly penalised relative to multi-document pools where the same score distributes across more chunks. |
+| `SINGLE_CHUNK_SCORE_BOOST` | `1.25` | During strict threshold filtering, add `ln(boost)` to the raw reranker logit of a non-web chunk when its file has exactly one candidate in the pool. Values at or below 1 add no boost. The low-score fallback decision uses unboosted local scores. |
 
 Strategy parameters explained:
 
@@ -1843,13 +1955,14 @@ Strategy parameters explained:
 | --- | --- |
 | `final_chunks_to_llm` | Maximum number of chunks passed to the LLM after reranking and threshold filtering. |
 | `retriever_k` | Number of candidate chunks each retriever fetches before filtering and reranking. |
-| `threshold` | Minimum `sigmoid(raw_rerank_score)` probability to keep a chunk. Values are in `[0, 1]` — `0.50` means the neutral logit (sigmoid(0)). The comparison is `sigmoid(raw_logit) ≥ threshold`; the raw logit is query-independent while the normalized `rerank_score` is used only for intra-query ordering. Below `0.50` is permissive, above is increasingly strict. **Rerank-skip fallback:** when the pool's best sigmoid score is still below the threshold (common with mmarco-style models on technical/tabular content, where the correct chunk can be demoted to last), reranking is skipped entirely — every chunk is kept and the selector orders them by retrieval (RRF) score instead of the cross-encoder logit. An orange `Rerank skipped` message is emitted when this fires. |
+| `threshold` | Local `sigmoid(raw_rerank_score)` floor; single-chunk boosts can affect strict filtering. Values are in `[0, 1]`, not calibrated correctness probabilities; `0.50` is sigmoid(0). Normalized `rerank_score` is for intra-query ordering. **Low-score fallback:** when enabled and the best unboosted local raw score mapped through sigmoid is below the local threshold, bypass threshold filtering of the current pool and use retrieval-score ranking before strategy caps. Web scores do not determine the trigger. An orange `Rerank skipped` message is emitted; scoring already happened, and rescue is skipped. |
 | `max_output_tokens` | Output token ceiling for this strategy (may be further reduced by the token budget). |
 | `temperature` | LLM sampling temperature. Lower = more deterministic. |
 | `top_k` | Limit sampling to the top-k most likely next tokens. |
 | `top_p` | Nucleus sampling probability threshold. |
 | `filelim` | Max chunks per contributing file. `0` = unlimited. Exposed as `per_file_limit` in the API / OpenWebUI Controls. |
 | `vector_weight` | RRF weight for the vector (Chroma) retriever. `0` disables vector retrieval entirely. |
+| `hyde_weight` | HyDE RRF weight; `0` skips generation and search. Defaults to `1.0` in each strategy. |
 | `bm25_weight` | RRF weight for the BM25 retriever. `0` disables BM25 retrieval entirely. |
 | `graph_weight` | RRF weight for the entity-graph retriever. `0` disables graph retrieval entirely. NARROW defaults to `0` because `SingleDocumentSelector` discards cross-file graph results anyway. |
 | `regex_weight` | RRF weight for the regex verb/noun retriever. `0` disables regex retrieval entirely. |
@@ -1861,6 +1974,11 @@ Strategy parameters explained:
 
 ### 🧭 Orchestration Flows (`Config_Orchestrator.py`)
 
+**Migration:** Remove `force_retrieve_mode` from custom flows and requests;
+use the individual retriever switches or `web_search=web_only`. Old flow keys
+are rejected, and API requests with the removed parameter return HTTP 400.
+Move any custom `_HYDE.weight` value to `hyde_weight` in each strategy.
+
 Flow profiles are loaded from `Config_Orchestrator.py` and selected by session knob `orchestrator_flow`.
 The top of `Config_Orchestrator.py` contains a beginner glossary (query versions,
 retrieval language, retrievers, *legs*, rerank/fallback/rescue, grounding,
@@ -1870,13 +1988,64 @@ session overrides and runtime gates may change what
 actually runs. For a narrative walkthrough of the same material (with
 experiment recipes), see [ORCHESTRATION_FLOWS.md](ORCHESTRATION_FLOWS.md).
 
+#### Optional HyDE retrieval (`Config_HyDE.py`)
+
+HyDE uses `_ACTIVE_LLM_REWRITE_PROMPT` to generate one hypothetical passage
+from the resolved main query, embeds it with the active embedder, and searches
+the existing Chroma collection. Only corpus results enter fusion, reranking,
+and evidence. A zero `hyde_weight` skips HyDE; web-only mode skips local
+retrieval entirely. Set the weight per strategy or override it in the session
+with `hyde_weight=0.5` or the API field `hyde_weight`. API values are clamped
+to `[0, 1]`; negative and non-finite HyDE values are rejected.
+Retriever result tables use a colored initial for each source and show a
+legend; `-` means absent and `+` indicates another source. Log files retain
+the same spaced initials without terminal color codes. Reranking and score
+selection show up to 60 characters of each chunk or scored snippet.
+HyDE displays the Chroma score table for each successful search leg at debug
+level 1000, with its language and leg type identified.
+At standard debug level 3000, the pre-fusion V / HyDE analysis reports unique
+V-only, H-only and shared chunks and their 1-based positions in each combined
+candidate list. These positions are before fusion and may combine language legs.
+The summary lists query languages for completed Vector and HyDE searches, even
+when a search returns no hits. Vector and primary HyDE languages are detected
+and may be `unknown`; translated HyDE legs use their target language. These
+are query languages, not a breakdown of the languages of returned documents.
+Skipped translations and failed searches are not included; `none` means no
+search completed. Vector searches may be unrestricted by document language.
+An empty list can also indicate a disabled, skipped or failed retriever.
+When HyDE is enabled, the pre-rerank `counts[V/H/B/G/R]` line reports H as
+unique HyDE chunks retrieved across its search legs, before fusion and deduplication.
+V/B/G/R remain the separate original-query-leg additions; H is not an
+original-query-leg count. A zero H count can also mean HyDE was skipped or failed.
+
+| `_HYDE` key | Default | Meaning |
+| --- | --- | --- |
+| `max_output_tokens` | `128` | Maximum generation output tokens. |
+| `max_input_chars` | `12000` | Maximum input-query characters; longer queries are skipped. |
+| `max_passage_chars` | `4000` | Maximum generated passage characters; longer outputs are rejected. |
+| `timeout_seconds` | `60.0` | Generation request timeout. |
+| `temperature` | `0.0` | Generation sampling temperature. |
+
+When indexed shaping and translation are enabled, additional searches use
+active, present document-language buckets and installed Argos pairs. The
+primary search covers the detected source language; missing pairs and uncertain
+or mixed passage language are reported and skipped. The best rank per chunk
+across HyDE legs is used so repetition does not inflate its contribution.
+Expect additional model latency, tokens and embedding/search calls. HyDE
+generation and searches report failures without preventing other retrievers;
+invalid settings fail explicitly. Debug level 3000 displays the hypothetical
+passage and successful translations, labeled as search aids rather than
+evidence. These messages can be written to application logs. The passage is
+not cached by the query-translation cache; external model and embedding services
+may have their own retention or logging.
+
 Selector slots:
 
 | Slot | Default used in this repository | Purpose |
 | --- | --- | --- |
 | `_DEFAULT_ORCHESTRATION_FLOW` | `"NATIVE_ALL"` | Default flow profile when session does not request a specific flow. Used by both RAGChat and RAGChatService; `Config_RAGChatService.py` may override it for the service only (commented out by default). |
 | `_ALLOWED_ORCHESTRATION_FLOWS` | `[]` (empty) | Optional allow-list; when empty, all keys from `_ORCHESTRATION_FLOWS` are exposed. |
-| `_ALLOWED_ORCHESTRATION_QUERY_SOURCES` | `REWRITTEN_QUERY`, `TRANSLATED_QUERY`, `ORIGINAL_QUERY` | Valid values for `main_query_source` / `secondary_query_source` / `rerank_query_source`. |
+| `_ALLOWED_ORCHESTRATION_QUERY_SOURCES` | `REWRITTEN_QUERY`, `TRANSLATED_QUERY`, `ORIGINAL_QUERY` | Valid values for `main_retrieval_query_source` / `secondary_guardrail_query_source` / `reranking_query_source`. |
 | `_ORCHESTRATION_FLOW_ALIASES` | `BGE_ENC_XENC`→`NATIVE_ALL`, `THOROUGH_QUERY_REWRITE`→`ENGLISH_ALL_MULTILEG`, `ORIGINAL_LANGUAGE_VECTOR_ONLY`→`ORIGINAL_VECTOR` | Legacy flow names accepted everywhere (CLI, API, default/allow-list slots) and mapped to the current name. |
 | `_ORCHESTRATION_FLOWS` | 9 profiles | Profile dictionary that controls stage gates and query-source selection. |
 
@@ -1884,12 +2053,12 @@ Flow catalog (profiles can change several related controls):
 
 | Flow | Retrieval language | Retrievers | Differs from `ENGLISH_ALL` by |
 | --- | --- | --- | --- |
-| `NATIVE_ALL` (default) | native | all four | stays in the user's language end-to-end |
+| `NATIVE_ALL` (default) | native | all four | native query normalization; indexed queries can still be translated per document language |
 | `ENGLISH_ALL` (baseline) | english | all four | — |
-| `ENGLISH_ALL_MULTILEG` | english | all four | adds the secondary leg and the original-language vector leg |
+| `ENGLISH_ALL_MULTILEG` | english | all four | adds secondary and original-language legs for enabled retrievers |
 | `ENGLISH_ALL_WORDNET` | english | all four | WordNet synonym expansion of indexed queries |
 | `ENGLISH_ALL_NO_REWRITE` | english | all four | no LLM query rewrite / pronoun substitution |
-| `ENGLISH_ALL_NO_RERANK` | english | all four | no cross-encoder rerank (and therefore no fallback/rescue) |
+| `ENGLISH_ALL_NO_RERANK` | english | all four | no cross-encoder, language-scoped candidate fusion, best-language selection or fallback/rescue |
 | `ENGLISH_VECTOR` | english | vector only | BM25/Graph/Regex off |
 | `ENGLISH_BM25` | english | BM25 only | Vector/Graph/Regex off |
 | `ORIGINAL_VECTOR` | english | vector only | selects `ORIGINAL_QUERY`; split local retrieval uses normalized information questions instead |
@@ -1904,24 +2073,23 @@ multilingual embedder and reranker (`_ACTIVE_EMBED` = `bge_m3` / `snowflake`,
 "MAKING A FLOW MULTILINGUAL" section of `Config_Orchestrator.py`.
 
 Validation: flow configuration is checked at startup. Unknown or misspelled
-keys, invalid explanations, non-boolean on/off switches, invalid `force_retrieve_mode`, query
+keys, invalid explanations, non-boolean on/off switches, query
 sources, `retrieval_language`, `confidence_evaluation`, alias targets and an
 unknown default flow raise `ConfigurationError`. A *missing* on/off key is
-treated as enabled (`True`).
+treated as enabled (`True`), except `run_hyde`, which defaults to `False`.
 
 Side-by-side flow slot check (configuration slot vs runtime field):
 
 | Flow profile slot (`_ORCHESTRATION_FLOWS.<flow>.<slot>`) | Runtime field (`_OrchestrationFlowProfile`) | Effect |
 | --- | --- | --- |
 | `explanation` | `explanation` | Optional nonempty baseline description shown when retrieval starts regardless of debug level; it does not control execution. |
-| `force_retrieve_mode` | `retrieve_mode_override` | Optional per-flow override of strategy/session `retrieve_mode`. A local mode (`VECTOR`, `BM25`, `VECTOR_BM25`, ...) also switches off the local retrievers it does not name for that turn (never switches one on); `ALL`/`WEB`/empty do not narrow. |
-| `main_query_source` | `primary_query_source` | Selects primary query leg (`REWRITTEN_QUERY` / `TRANSLATED_QUERY` / `ORIGINAL_QUERY`). |
-| `secondary_query_source` | `guardrail_query_source` | Selects secondary query leg when enabled. |
-| `rerank_query_source` | `rerank_query_source` | Query the cross-encoder scores chunks against. Session/CLI/API override: `rerank_query_source`. |
+| `main_retrieval_query_source` | `main_retrieval_query_source` | Selects primary query leg (`REWRITTEN_QUERY` / `TRANSLATED_QUERY` / `ORIGINAL_QUERY`). |
+| `secondary_guardrail_query_source` | `secondary_guardrail_query_source` | Selects secondary query leg when enabled. |
+| `reranking_query_source` | `reranking_query_source` | Web/unmatched-local scoring query; prepared language queries or split needs take precedence for matching local chunks. Session/CLI/API override: `reranking_query_source`. |
 | `retrieval_language` | `retrieval_language_mode` | `english` (translate to English) or `native` (stay in the user's language). Session/CLI/API override: `retrieval_language`. |
 | `confidence_evaluation` | `confidence_evaluation` | `off` / `heuristic` / `llm` / `both`. Session/CLI/API override: `confidence_evaluation`. |
 | `use_secondary_query` | `enable_guardrail_leg` | Enables dual-query guardrail retrieval leg. |
-| `use_original_language_vector` | `enable_original_language_vector_leg` | Enables original-language vector retrieval leg. |
+| `use_original_language_vector` | `enable_original_language_vector_leg` | Enables the original-language leg for active vector and indexed retrievers. |
 | `shape_indexed_queries` | `enable_indexed_query_shaping` | Enables language-aware indexed query shaping for BM25/Graph/Regex. |
 | `translate_indexed_queries` | `enable_indexed_query_translation` | Enables indexed-stage query translation (for example EN→DE) during shaping. |
 | `expand_indexed_queries_with_synonyms` | `enable_indexed_query_wordnet_expansion` | Appends English WordNet synonyms to indexed-stage queries before optional translation. |
@@ -1930,31 +2098,46 @@ Side-by-side flow slot check (configuration slot vs runtime field):
 | `use_keyword_action_splitter` | `enable_keyword_action_splitter` | Decomposition before retrieval gates; session `keyword_action_splitter` / API `enable_keyword_action_splitter` overrides it. Successful splitting uses the resolved subject for local retrieval and suppresses MultiQuery. |
 | `use_pronoun_substitution` | `enable_pronoun_substitution` | Enables pronoun/coreference substitution in rewrite stage. |
 | `run_vector` | `enable_vector_retriever` | Gates vector retriever stage. |
+| `run_hyde` | `enable_hyde_retriever` | Optional hypothetical-document vector search; defaults to `False` in every shipped flow and when omitted. Session: `hyde!`, `hyde=true`, or `hyde=false`. |
 | `run_bm25` | `enable_bm25_retriever` | Gates BM25 retriever stage. |
 | `run_graph` | `enable_graph_retriever` | Gates graph retriever stage. |
 | `run_regex` | `enable_regex_retriever` | Gates regex retriever stage. |
-| `run_rerank` | `enable_rerank` | Gates cross-encoder rerank stage. |
-| `run_low_score_fallback` | `enable_low_score_fallback` | Gates the low-score fallback action (skip strict rerank filtering and rank by retrieval order). |
-| `run_low_recall_rescue` | `enable_low_recall_rescue` | Gates query-overlap rescue for sparse local hits after strict thresholding. |
+| `run_rerank` | `enable_rerank` | Flow default resolved with the single session/API override `rerank`; the resolved value governs execution. |
+| `run_low_score_fallback` | `enable_low_score_fallback` | If the best local raw rerank score mapped through sigmoid is below the local threshold, skip pool thresholding and rank by retrieval score. |
+| `run_low_recall_rescue` | `enable_low_recall_rescue` | Bounded rescue of already-retrieved local misses for sparse surviving hits; ordinary candidates need query overlap, with a reserved-table exception. |
 | `run_grounding` | `enable_grounding` | Gates grounding/marking stage. |
 
 Side-by-side contradiction checks (flow intent vs CLI/session knobs):
 
 | Flow-controlled stage | Session/CLI knob that can override effective behavior | Runtime contradiction attribution |
 | --- | --- | --- |
-| `run_vector`, `run_bm25`, `run_graph`, `run_regex` | `retrieve_mode` excluding that retriever | `cli_knob=retrieve_mode=<MODE>` |
-| `run_vector`, `run_bm25`, `run_graph`, `run_regex` | `force_retrieve_mode=<local mode>` excluding that retriever | `cli_knob=force_retrieve_mode=<MODE>` |
-| `run_rerank` | `rerank=0` / `rerank=1` | `cli_knob=rerank=0` or `cli_knob=rerank=1` |
-| `run_low_score_fallback`, `run_low_recall_rescue` | dependent on effective rerank state (`run_rerank` + `rerank`) | `cli_knob=rerank=0` when rerank is disabled in session CLI |
+| `run_rerank` | `rerank=0` disables; `rerank=1` enables, overriding the flow default | `cli_knob=rerank=0` or `cli_knob=rerank=1` |
+| `run_low_score_fallback`, `run_low_recall_rescue` | dependent on the resolved `rerank` state and their own switches | `cli_knob=rerank=0` when rerank is disabled in session CLI |
 | `run_grounding` | `mark_text=false` | `cli_knob=mark_text=false` |
 
 Local/web stage execution is not flow-profile controlled. It is derived from
 `web_search` (`local_only` / `local_and_web` / `web_only`) plus any
 `retrieve_mode=WEB` override.
 
-`run_rerank` and the session `rerank` switch are both required for reranking to execute. If either is off, reranking is skipped.
+`rerank` is the only session/API rerank control (`true`/`false` or `1`/`0`).
+Unset inherits `run_rerank`; a supplied override replaces the flow default,
+including enabling a flow whose default is off. CLI `rerank-` restores inheritance.
+The former `rerank_stage` / `enable_rerank` names are no longer supported;
+API requests containing either name return HTTP 400. Flow selection resets
+the rerank control to that flow's default.
 
 `run_low_score_fallback` and `run_low_recall_rescue` are evaluated only when rerank is effective for the turn. Inside chunk selection, low-score fallback runs first; if it fires, low-recall rescue is not executed for that turn.
+Disabling rerank suppresses both actions without erasing their independent
+preferences; enabling it again restores eligibility only where their own
+switches allow it.
+Web scores do not determine the fallback trigger. Rescue is scoped to files
+represented by surviving local hits when paths exist, performs no new search,
+and still passes through normal strategy ranking and caps.
+
+Flow selection reapplies defaults but preserves an explicit `query_rewrite`
+mode (`salient`, `salient_fallback`, `last_answer`, `off`), including its rewrite
+enable/disable state. Clear it with `query_rewrite-` before selecting the flow
+to restore the flow's rewrite baseline.
 
 > See [Chat Context](ARCHITECTURE.md#-chat-context) in the architecture guide
 > for details on how multi-turn memory, retrieval, and incremental pruning work.
@@ -1968,15 +2151,18 @@ BM25/Graph/Regex query plan:
 | --- | --- | --- |
 | `language_detection_limit` | `0` | Read metadata for the whole scoped collection. A positive integer caps the read and may miss languages beyond that sample. Other file/metadata filters remain in effect. |
 | `translation_failure_policy` | `"skip_language"` | Skip an affected language's indexed searches and warn about incomplete coverage. `"stop"` aborts before local retrieval if the primary query cannot be translated. |
-| `use_alternates` | `True` | Run generated alternatives separately through all enabled indexed retrievers when indexed query shaping is enabled and the primary source is `REWRITTEN_QUERY`. Independent of `use_vector_alternates`. |
+| `use_alternates` | `True` | Run generated alternatives separately through all enabled indexed retrievers when indexed query shaping is enabled and the primary source is `REWRITTEN_QUERY`. Independent of `use_vector_alternates`; overridable with the session command `indexed_queries_alternatives`. |
 
-Order: resolve/rewrite the question, apply retrieval gates, then either split
-information needs or use ordinary MultiQuery expansion (up to three alternatives)
-when splitting is disabled or fails. Discover scoped document languages and
-prepare the translated query forms before local searches. With splitting, this
-planning is reused for each need and the optional BM25 keyword leg; there is no
-additional MultiQuery fan-out. For ordinary queries, prepare one shared query
-matrix before local searches. Native retrieval flows (for example `NATIVE_ALL`)
+Order: salient modes resolve references before splitting; each split need is
+then normalized and checked by retrieval gates before searching. Invalid
+decomposition requests clarification, except for the splitter's guarded,
+validated original-question fallback; it does not fall through to MultiQuery.
+With splitting disabled, ordinary MultiQuery expansion remains subject to its
+rewrite/reference gates. Discover scoped document languages and prepare query
+forms before local searches. Split retrieval reuses this planning per need,
+plus one combined-keyword BM25 leg when keywords exist and BM25 is enabled with
+nonzero weight; there is no additional MultiQuery fan-out. For ordinary queries,
+prepare one shared query matrix before local searches. Native retrieval flows (for example `NATIVE_ALL`)
 keep rewriting and alternatives in the user's language. Existing English-mode
 flows retain their English normalization behavior. Same-language forms are reused
 without translation. Indexed translation uses the configured local Argos backend;
@@ -2166,6 +2352,11 @@ The per-session knobs (`web_search`, `web_weight`, `web_fetch_k`, `fetch_page_co
 | `web_fetch_k` | `None` (use `_WEB_SEARCH.max_results`) / integer `>= 1` | Override web documents fetched for this session/request. When unset, runtime uses `_WEB_SEARCH.max_results` (default `10`). |
 | `fetch_page_content` | `'snippets only'` / `'fetch pages'` | `'snippets only'` uses only the DuckDuckGo snippet. `'fetch pages'` fetches the full page body via `httpx` — richer context at higher latency. In both modes the original snippet is kept in `metadata["snippet"]` for cross-encoder scoring; the full page (when fetched) goes only to the LLM prompt. Session-persistent. |
 
+RAGChat and RAGChatService show a local-only notice in answers when web search
+is off. If the administrator's master switch disables web search, the
+administrator-disabled notice is shown instead. Web-enabled answers retain the
+service's internet-access warning.
+
 The status line `▶ Web:` in the chat console shows the current state:
 
 ```text
@@ -2193,12 +2384,13 @@ See [ARCHITECTURE.md § Query Rewrite](ARCHITECTURE.md#query-rewrite-coreference
 
 ### �️ Visual Markers (`mark_text`)
 
-When `mark_text` is enabled in a chat session, RAG-LCC produces in-memory highlighted copies of every local source document that contributed chunks to the answer, and offers them to the user at the CLI prompt or (in service mode) as clickable links in the OpenWebUI reply.
-
-Highlighted documents appear under **Marked sources** with `(highlighted)` links.
-When no highlighted documents were produced, the service instead offers original
-documents under **Sources** with `(source)` links and the same expiry notice.
-These original source links do not indicate verified answer support.
+When `mark_text` is enabled, RAG-LCC can prepare highlighted copies of local
+source documents in memory. When available, grounded links appear before the
+original source in the **Grounded docs, sources and metadata** table; web
+results appear in the same table, with a compact host label linking to the full
+URL. Original source links do not indicate verified
+answer support. CLI delivery of non-HTML marked documents may use temporary
+files; see [Visual Markers](ARCHITECTURE.md#-visual-markers).
 
 #### Per-session toggle
 
@@ -2691,7 +2883,7 @@ For a hands-on example, see [Change classification prompts in HANDS_ON_TOUR.md](
 | `_QUERY_LOG` | `<project>/logs/RAGChatService/queries.log` | Audit log path for web-search attempts (separate from RAGChat logs) |
 | `_INTENT_FILTER_LOG` | `<project>/logs/RAGChatService/intent_filter.log` | Intent classifier decision log |
 | `OPENWEBUI_THREAD_POOL_WORKERS` | `2` | Maximum workers in the ThreadPoolExecutor |
-| `SHOW_CLI_LIKE_ALGO_RESULTS` | `True` for service; `False` for RAGChat | Include filter-chain summaries in service responses. RAGChat displays available query and answer summaries after sources; confidence follows last. Service answers appear as text in a code box; source metadata and links follow outside it. |
+| `SHOW_CLI_LIKE_ALGO_RESULTS` | `True` for service; `False` for RAGChat | Include filter-chain summaries in service responses. RAGChat displays available query and answer summaries after sources; confidence follows last. Passing query and answer summaries appear side by side; failed checks remain stacked. Service answers use a Markdown blockquote; source metadata and links follow outside it. |
 | `_SERVE_DOCS.cors_origins` | `[]` | Allowed browser origins for the `/marked` endpoint |
 | `_SERVE_DOCS.ttl_seconds` | `1800` | TTL for highlighted documents in cache (30 min) |
 | `_SERVE_DOCS.max_total_mb` | `200` | Maximum total size of cached documents in MB |

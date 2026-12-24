@@ -117,6 +117,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, TextIO, TypedDict, cast
+from urllib.parse import urlsplit, urlunsplit
 
 
 def _enable_windows_ansi() -> None:
@@ -202,9 +203,6 @@ _SECRET_FIELD_RE = re.compile(
     r"(secret|token|password|passwd|api[_-]?key|bearer|auth)",
     re.IGNORECASE,
 )
-# Sentinel returned by _prompt_secret_masked when the user explicitly types
-# the word 'clear' to erase a previously stored credential.
-_CLEAR_SENTINEL = "\x01"
 
 
 class _AptPackageInfo(TypedDict):
@@ -1108,11 +1106,16 @@ def _prompt_choice(
 
 
 def _print_setting_context(
-    config_name: str, config_rel_path: str, description: str
+    config_name: str,
+    config_rel_path: str,
+    description: str,
+    *,
+    description_color: str = _DIM,
 ) -> None:
     """Print a short description and exact config target for a prompt."""
     print()
-    print(f"{_DIM}    >> What: {description}{_RESET}")
+    indented_description = description.replace("\n", "\n             ")
+    print(f"{description_color}    >> What: {indented_description}{_RESET}")
     print(f"{_DIM}    Config: {config_name} ({config_rel_path}){_RESET}")
 
 
@@ -1204,7 +1207,7 @@ def _prompt_text(
             if no_yn and answer.lower() in ("y", "yes", "n", "no"):
                 print(
                     f"  {_RED}✖  This field requires a specific value — "
-                    f"'y' and 'n' are not valid here. Please enter a URL, address, or key.{_RESET}"
+                    f"'y' and 'n' are not valid here. Please enter a URL, address, path, or key.{_RESET}"
                 )
                 continue
             return answer
@@ -1224,14 +1227,15 @@ def _prompt_secret_masked(
     prompt: str, default: str, *, in_correction_mode: bool = False
 ) -> str:
     """Read secret input and print '*' for each entered character."""
+    hint = (
+        "press Enter to keep the answer from this run"
+        if default or in_correction_mode
+        else "press Enter without a value to use no key"
+    )
     if os.name == "nt":
         import msvcrt
 
-        sys.stdout.write(
-            f"  {prompt} (leave empty to keep, type 'clear' to erase): "
-            if (default or in_correction_mode)
-            else f"  {prompt} (leave empty if you don't use a key): "
-        )
+        sys.stdout.write(f"{_ORANGE}  {prompt} ({hint}): {_RESET}")
         sys.stdout.flush()
         chars: list[str] = []
         while True:
@@ -1255,9 +1259,6 @@ def _prompt_secret_masked(
             sys.stdout.write("*")
             sys.stdout.flush()
         answer = "".join(chars).strip()
-        if answer.lower() == "clear":
-            print(f"  {_YELLOW}  (credential cleared){_RESET}")
-            return _CLEAR_SENTINEL
         return answer if answer else default
 
     # POSIX fallback
@@ -1266,11 +1267,7 @@ def _prompt_secret_masked(
 
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
-    sys.stdout.write(
-        f"  {prompt} (leave empty to keep, type 'clear' to erase): "
-        if (default or in_correction_mode)
-        else f"  {prompt} (leave empty for default): "
-    )
+    sys.stdout.write(f"{_ORANGE}  {prompt} ({hint}): {_RESET}")
     sys.stdout.flush()
     chars: list[str] = []
     try:
@@ -1309,14 +1306,32 @@ def _prompt_secret_masked(
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
     answer = "".join(chars).strip()
-    if answer.lower() == "clear":
-        print(f"  {_YELLOW}  (credential cleared){_RESET}")
-        return _CLEAR_SENTINEL
     return answer if answer else default
 
 
 def _as_py_string(value: str) -> str:
     return json.dumps(value)
+
+
+def _https_url_for_port(http_url: str, port: str) -> str:
+    parsed = urlsplit(http_url)
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        raise ValueError("Enter a full HTTP URL, including its hostname.")
+    try:
+        port_number = int(port)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("The HTTP URL or TLS port is invalid.") from exc
+    if not 1 <= port_number <= 65535:
+        raise ValueError("TLS port must be between 1 and 65535.")
+    hostname = parsed.hostname
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    userinfo = parsed.netloc.rpartition("@")[0]
+    netloc = f"{userinfo}@{hostname}" if userinfo else hostname
+    return urlunsplit(
+        ("https", f"{netloc}:{port_number}", parsed.path, parsed.query, "")
+    )
 
 
 def _apply_config_updates(updates: list[dict[str, str]]) -> None:
@@ -1450,6 +1465,12 @@ def _run_setup_questions() -> None:
     # Initialize all variables for correction mode
     endpoint = "ollama"
     endpoint_url = ""
+    use_tls = True
+    tls_port = ""
+    cert_check = True
+    ca_bundle_path = "certs/caddy-root.crt"
+    ca_bundle_path_entered = False
+    https_endpoint_url = ""
     endpoint_api_key = ""
     rag_chat_service_listener = ""
     rag_chat_service_listener_port = ""
@@ -1495,6 +1516,7 @@ def _run_setup_questions() -> None:
             "ollama",
             correction_value=endpoint if correction_mode else None,
         )
+        default_tls_port = "4443"
 
         _print_vllm_orchestration_hint(endpoint)
         _print_endpoint_connectivity_examples(endpoint, runtime_context)
@@ -1537,11 +1559,82 @@ def _run_setup_questions() -> None:
                 confirm_default=False,
                 correction_value=endpoint_url if correction_mode else None,
             ).strip()
-            if endpoint_url:
+            try:
+                _https_url_for_port(endpoint_url, default_tls_port)
                 break
+            except ValueError:
+                print(
+                    f"{_RED}  ✖  Enter a full HTTP URL for {endpoint.upper()} "
+                    "(for example http://localhost:4000/v1/chat/completions)."
+                    f"{_RESET}"
+                )
+
+        print(
+            f"{_PALE_WHITE}  TLS is recommended when the selected endpoint is behind a TLS-terminating reverse proxy.{_RESET}"
+        )
+        print(
+            f"{_PALE_WHITE}  You can disable TLS for plain HTTP endpoints. Certificate checking can be disabled only when TLS is enabled.{_RESET}"
+        )
+        use_tls = _prompt_bool(
+            f"Use TLS for {endpoint.upper()} model calls?",
+            default=True,
+            correction_value=use_tls if correction_mode else None,
+        )
+        if use_tls:
+            while True:
+                tls_port = _prompt_text(
+                    f"Set {endpoint.upper()} TLS port (suggested: {default_tls_port})",
+                    default_tls_port,
+                    no_yn=True,
+                    correction_value=tls_port if correction_mode and tls_port else None,
+                ).strip()
+                try:
+                    port_value = int(tls_port)
+                    if 1 <= port_value <= 65535:
+                        tls_port = str(port_value)
+                        break
+                except ValueError:
+                    pass
+                print(f"{_RED}  Enter a port number between 1 and 65535.{_RESET}")
+            https_endpoint_url = _https_url_for_port(endpoint_url, tls_port)
             print(
-                f"{_RED}  ✖  This value is required. Enter a full URL for {endpoint.upper()} (for example localhost or a reachable host/IP).{_RESET}"
+                f"{_PALE_WHITE}  HTTPS model URL: {mask_sensitive_data(https_endpoint_url)}{_RESET}"
             )
+            print(
+                f"{_PALE_WHITE}  Certificate verification is recommended; disabling it permits impersonation.{_RESET}"
+            )
+            cert_check = _prompt_bool(
+                "Verify the server's TLS certificate?",
+                default=True,
+                correction_value=cert_check if correction_mode else None,
+            )
+            if cert_check:
+                _print_setting_context(
+                    "Config_Models.py",
+                    "src/Configuration/Config_Models.py",
+                    "Path to a trusted PEM root CA certificate or CA bundle that verifies\n"
+                    "the HTTPS server or reverse proxy certificate. Obtain and verify it through\n"
+                    "a trusted channel. The resolved path must stay within the project root.\n"
+                    "Example: certs/caddy-root.crt.",
+                    description_color=_PALE_WHITE,
+                )
+                while True:
+                    ca_bundle_path = _prompt_text(
+                        f"Set {endpoint.upper()} HTTPS CA_BUNDLE_PATH",
+                        no_yn=True,
+                        confirm_default=False,
+                        correction_value=(
+                            ca_bundle_path
+                            if correction_mode and ca_bundle_path_entered
+                            else None
+                        ),
+                    ).strip()
+                    if ca_bundle_path:
+                        ca_bundle_path_entered = True
+                        break
+                    print(f"{_RED}  Enter the CA certificate or bundle path.{_RESET}")
+        else:
+            cert_check = True
         _print_setting_context(
             "Config_Models.py",
             "src/Configuration/Config_Models.py",
@@ -1742,10 +1835,10 @@ def _run_setup_questions() -> None:
         _print_setting_context(
             "Config_Internet_Env.py",
             "src/Configuration/Config_Internet_Env.py",
-            "RAGChat CLI: serve expiring HTML links on 127.0.0.1 using a "
-            "configurable port (default 11436). Clicking opens the browser; "
-            "nothing opens automatically. "
-            "Other document formats keep file links. Independent of the OpenWebUI service.",
+            "RAGChat CLI: serve expiring HTML links on 127.0.0.1 using a configurable\n"
+            "port (default 11436). Clicking opens the browser; nothing opens\n"
+            "automatically. Other document formats keep file links. Independent of the\n"
+            "OpenWebUI service.",
         )
         serve_ragchat_docs = _prompt_bool(
             "Enable SERVE_RAGCHAT_GROUNDED_DOCS",
@@ -1803,7 +1896,17 @@ def _run_setup_questions() -> None:
         print(f"{_CYAN}{'-' * w}{_RESET}")
         print(f"{_WHITE}  _ACTIVE_ENDPOINT:{_RESET} {endpoint}")
         print(
-            f"{_WHITE}  {endpoint.upper()} BASE_URL:{_RESET} {mask_sensitive_data(endpoint_url)}"
+            f"{_WHITE}  {endpoint.upper()} HTTP BASE_URL:{_RESET} {mask_sensitive_data(endpoint_url)}"
+        )
+        print(
+            f"{_WHITE}  {endpoint.upper()} TLS:{_RESET} {'enabled' if use_tls else 'disabled'}"
+        )
+        if use_tls:
+            print(
+                f"{_WHITE}  {endpoint.upper()} HTTPS BASE_URL:{_RESET} {mask_sensitive_data(https_endpoint_url)}"
+            )
+        print(
+            f"{_WHITE}  {endpoint.upper()} certificate check:{_RESET} {'enabled' if cert_check else 'disabled'}"
         )
         print(
             f"{_WHITE}  {endpoint.upper()} API key:{_RESET} {'<set>' if endpoint_api_key else '<empty>'}"
@@ -1855,10 +1958,12 @@ def _run_setup_questions() -> None:
                 f"{_YELLOW}  Re-running — your previously entered values are shown for each setting.{_RESET}"
             )
         else:
+            ca_bundle_path_entered = False
             print(
                 f"{_YELLOW}  Re-running runtime configuration questions from scratch...{_RESET}"
             )
 
+    connection_path = f"_MODELS.{endpoint}._{endpoint.upper()}.CONNECTION"
     updates = [
         {
             "conf": "Config_Models.py",
@@ -1867,8 +1972,23 @@ def _run_setup_questions() -> None:
         },
         {
             "conf": "Config_Models.py",
-            "slot_name": f"_MODELS.{endpoint}.{('_OLLAMA' if endpoint == 'ollama' else '_VLLM')}.BASE_URL",
+            "slot_name": f"{connection_path}.USE_TLS",
+            "value": str(use_tls),
+        },
+        {
+            "conf": "Config_Models.py",
+            "slot_name": f"{connection_path}.HTTP.BASE_URL",
             "value": _as_py_string(endpoint_url),
+        },
+        {
+            "conf": "Config_Models.py",
+            "slot_name": f"{connection_path}.HTTPS.CERT_CHECK",
+            "value": str(cert_check),
+        },
+        {
+            "conf": "Config_Models.py",
+            "slot_name": f"{connection_path}.HTTPS.CA_BUNDLE_PATH",
+            "value": _as_py_string(ca_bundle_path),
         },
         {
             "conf": "Config_Models.py",
@@ -1946,6 +2066,15 @@ def _run_setup_questions() -> None:
             "value": _as_py_string(openwebui_api_key),
         },
     ]
+    if use_tls:
+        updates.insert(
+            3,
+            {
+                "conf": "Config_Models.py",
+                "slot_name": f"{connection_path}.HTTPS.BASE_URL",
+                "value": _as_py_string(https_endpoint_url),
+            },
+        )
 
     _apply_config_updates(updates)
 

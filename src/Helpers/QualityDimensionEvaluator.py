@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Dict, List
 
 from Config.Config import Config
 from Orchestrator import FlowConfig
+from Orchestrator.FlowVisionalizer import FlowVisionalizer
 
 if TYPE_CHECKING:
     from AI.LLMCaller import LLMCaller
@@ -22,29 +23,25 @@ class QualityDimensionEvaluator:
     HEURISTIC_METRICS = {
         "evidence_relevance": (
             "Evidence relevance",
-            "Top retrieval scores and fallback status; does not verify answer accuracy.",
+            "Top retrieval scores and fallback status.",
         ),
         "retrieval_coverage": (
-            "Retrieval coverage",
-            "Selected chunk count relative to the target, plus evidence quantity; "
-            "does not measure answer completeness.",
+            "Retrieval capacity utilization",
+            "Selected chunks versus target and evidence quantity.",
         ),
         "evidence_availability": (
             "Evidence availability",
-            "Retrieval relevance and chunk availability; does not verify citations "
-            "or claim-to-source support.",
+            "Retrieval relevance and availability, not citation support.",
         ),
     }
     JUDGE_METRICS = {
         "internal_consistency": (
             "Internal consistency",
-            "Judge rating of contradictions within the answer; "
-            "does not verify factual correctness.",
+            "Contradictions within the answer.",
         ),
         "explanation_clarity": (
             "Explanation clarity",
-            "Judge rating of how understandable the explanation is; "
-            "does not verify reasoning validity.",
+            "Understandability of the explanation.",
         ),
     }
 
@@ -101,6 +98,7 @@ class QualityDimensionEvaluator:
             confidence.judge_model = model
             try:
                 prompt_template = self.cfg.get("_PROMPT_QUALITY_DIMENSION_JUDGE")
+                FlowVisionalizer.print_label(session, "F55", "started")
                 response = llm_caller.call_llm(
                     model=model,
                     prompt=prompt_template.format(answer=answer_text),
@@ -125,6 +123,9 @@ class QualityDimensionEvaluator:
                     raise ValueError("LLM judge returned an empty response")
                 confidence.judge_response = content
             except Exception as exc:
+                FlowVisionalizer.print_label(
+                    session, "F55", "failed: answer-text review"
+                )
                 judge_error = f"LLM judge failed: {exc}"
                 confidence_evaluator.pretty.write("W", "Judge", judge_error)
 
@@ -181,11 +182,16 @@ class QualityDimensionEvaluator:
         # Extract signals from answer confidence components
         top_score = answer_confidence_components.get("top_score", 0.0) or 0.0
         mean_top3 = answer_confidence_components.get("mean_top3", 0.0) or 0.0
-        coverage = answer_confidence_components.get("coverage", 0.0) or 0.0
+        coverage = (
+            answer_confidence_components.get(
+                "slot_utilization", answer_confidence_components.get("coverage", 0.0)
+            )
+            or 0.0
+        )
 
         # Extract signals from chosen chunks
         evidence_chunks = answer_confidence_components.get(
-            "evidence_chunks", 0.0
+            "selected_chunks", answer_confidence_components.get("evidence_chunks", 0.0)
         ) or len(chosen_chunks)
 
         # Check if fallback was triggered
@@ -204,6 +210,8 @@ class QualityDimensionEvaluator:
             "mean_top3": mean_top3,
             "coverage": coverage,
             "evidence_chunks": evidence_chunks,
+            "slot_utilization": coverage,
+            "selected_chunks": evidence_chunks,
             "fallback_triggered": fallback_triggered,
             "evidence_presence": evidence_presence,
             "evidence_quantity": evidence_quantity,
@@ -303,6 +311,7 @@ class QualityDimensionEvaluator:
             return result
 
         if mode in ("heuristic", "both"):
+            FlowVisionalizer.print_label(session_data, "F53", "started")
             signals = self._extract_base_signals(
                 confidence.components, chosen_chunks, session_data
             )

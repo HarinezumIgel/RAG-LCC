@@ -23,19 +23,24 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from Orchestrator.Orchestrator import Orchestrator
 from Orchestrator.OrchestratorTypes import (
     GuardrailInputs,
+    IndexedStageIteration,
     RetrievalPlan,
     VectorStageResult,
 )
 from Orchestrator.OrchestratorMessages import OrchestratorMessages
+from Chat.RAGChatImpl import RAGChatImpl
 from Chat.Query.QueryNormalizer import QueryNormalizer
 from Commons.Exceptions import ConfigurationError, QueryTranslationError
 from Configuration import Config_Orchestrator
+from Config.Config import Config
+from Globals.Session import Session
 from Gui.Colors import BROWN, BRIGHT_GREEN, CYAN, PASTEL_GREEN_WHITE, YELLOW
 
 
 class StubPretty:
     def __init__(self) -> None:
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        self.always_on = False
 
     def write(self, *a: Any, **k: Any) -> None:
         self.calls.append((a, k))
@@ -47,6 +52,30 @@ class StubPerfLogger:
 
     def log(self, *a: Any, **k: Any) -> None:
         self.calls.append((a, k))
+
+
+def test_flow_visualizer_reports_store_failure_without_completed(monkeypatch):
+    host = HostStub(set_vector_ok=False)
+    session = StubSession()
+    session.flow_visualizer = True
+    session.mark_text = True
+    orchestrator = Orchestrator(host)
+    post_gate = MagicMock()
+    monkeypatch.setattr(orchestrator, "_run_post_gate_pipeline", post_gate)
+
+    assert orchestrator.run(session) == ("", 0)
+    messages = [
+        args[2] for args, _ in host.pretty.calls if len(args) >= 3 and args[1] == "Flow"
+    ]
+    store = [line for line in messages if "[F14]" in line]
+    assert any("started" in line for line in store)
+    assert any("failed: vector store setup" in line for line in store)
+    assert not any("completed" in line for line in store)
+    assert not any(
+        "not reached: vector store setup failed" in line for line in messages
+    )
+    assert session._flow_visualizer is None
+    post_gate.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -77,9 +106,9 @@ def test_run_displays_selected_flow_baseline_before_aborting(
         "_DEFAULT_ORCHESTRATION_FLOW": "NATIVE_ALL",
     }
     host.cfg = SimpleNamespace(
-        get_dict=lambda key, default=None: cfg_values.get(key, default),
-        get_list=lambda key, default=None: cfg_values.get(key, default),
-        get_str=lambda key, default=None: cfg_values.get(key, default),
+        get_dict=cfg_values.get,
+        get_list=cfg_values.get,
+        get_str=cfg_values.get,
     )
     session = StubSession()
     session.orchestrator_flow = flow
@@ -132,7 +161,7 @@ def test_real_pretty_writer_prints_flow_with_debug_off_and_respects_suppression(
     session.debug_level = 0
     session.debug_mode = "is"
     orchestrator = Orchestrator(host)
-    monkeypatch.setattr(DebugHelper, "level", staticmethod(lambda _cfg: 0))
+    monkeypatch.setattr(DebugHelper, "level", staticmethod(MagicMock(return_value=0)))
     monkeypatch.setattr(
         orchestrator,
         "_run_pre_gate_pipeline",
@@ -158,6 +187,7 @@ def test_blocked_final_query_stops_before_retrieval(
     host = HostStub()
     session = StubSession()
     session.is_service = False
+    session.flow_visualizer = False
     session.final_prompt_check_md = ""
     host.aiHelpers = SimpleNamespace(
         accumulator=SimpleNamespace(format_results_as_md=MagicMock(return_value="")),
@@ -183,7 +213,11 @@ def test_blocked_final_query_stops_before_retrieval(
     monkeypatch.setattr(
         orchestrator.orchestratorOverrides,
         "resolve_orchestration_flow_profile",
-        MagicMock(return_value=SimpleNamespace(name="test", explanation="")),
+        MagicMock(
+            return_value=SimpleNamespace(
+                name="test", explanation="", enable_rerank=True
+            )
+        ),
     )
     monkeypatch.setattr(
         orchestrator, "_prepare_session_flow_profile", MagicMock(return_value=None)
@@ -215,7 +249,10 @@ def test_vector_execution_feedback_excludes_failed_queries_but_keeps_zero_hits()
     from Chat.Chatter import Chatter
     from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
 
-    doc = SimpleNamespace(page_content="evidence", metadata={"id": "result"})
+    doc = SimpleNamespace(
+        page_content="evidence",
+        metadata={"id": "result", "chroma_sim": 0.37, "Language": "German"},
+    )
     queries: list[str] = []
     pretty = MagicMock()
 
@@ -237,23 +274,27 @@ def test_vector_execution_feedback_excludes_failed_queries_but_keeps_zero_hits()
             raise RuntimeError("retriever unavailable")
         return [doc] if query == "successful alternate" else []
 
+    def annotate_chunks(hits: list[Any]) -> list[Any]:
+        return hits
+
     host = SimpleNamespace(
         vector_store=SimpleNamespace(similarity_search_with_score=search),
         persist_directory="test",
         pretty=pretty,
         perf_logger=MagicMock(),
-        _query_language_label=lambda _session: "english",
-        _vector_kwargs=lambda _session: {},
-        chatContext=SimpleNamespace(annotate_chunks=lambda hits: hits),
+        _query_language_label=MagicMock(return_value="english"),
+        _vector_kwargs=MagicMock(return_value={}),
+        chatContext=SimpleNamespace(annotate_chunks=annotate_chunks),
         _print_chroma_debug=MagicMock(),
     )
     session = LocalSessionStub()
+    session.vector_hyde_search_queries = set()
 
-    result = LocalRetrieverExecutor._run_vector_retriever_with_guardrail(
+    result = LocalRetrieverExecutor.run_vector_retriever_with_guardrail(
         host,
         mySession=session,
-        primary_query="primary",
-        guardrail_query="failed seed",
+        main_retrieval_query="primary",
+        secondary_guardrail_query="failed seed",
         use_guardrail=True,
         alternate_queries=[
             "empty alternate",
@@ -270,11 +311,19 @@ def test_vector_execution_feedback_excludes_failed_queries_but_keeps_zero_hits()
         "successful alternate",
     ]
     assert result.alternate_queries == ["empty alternate", "successful alternate"]
+    assert session.retriever_best_scores["Vector"].best == pytest.approx(0.37)
+    assert set(session.retriever_language_scores["Vector"]) == {"de"}
+    assert session.retriever_language_scores["Vector"]["de"].hits == 1
     assert session.retrieval_queries_used == [
         "primary",
         "empty alternate",
         "successful alternate",
     ]
+    assert session.vector_hyde_search_queries == {
+        "primary",
+        "empty alternate",
+        "successful alternate",
+    }
     notice = Chatter._build_query_notice(SimpleNamespace(), session, "primary")
     assert "queries (executed)" in notice
     assert "empty alternate" in notice and "successful alternate" in notice
@@ -298,15 +347,15 @@ def test_vector_primary_query_is_shown_before_failure():
         persist_directory="test",
         pretty=pretty,
         perf_logger=MagicMock(),
-        _query_language_label=lambda _session: "de",
-        _vector_kwargs=lambda _session: {},
+        _query_language_label=MagicMock(return_value="de"),
+        _vector_kwargs=MagicMock(return_value={}),
     )
     with pytest.raises(RuntimeError, match="vector search failed"):
-        LocalRetrieverExecutor._run_vector_retriever_with_guardrail(
+        LocalRetrieverExecutor.run_vector_retriever_with_guardrail(
             host,
             mySession=LocalSessionStub(),
-            primary_query="primary",
-            guardrail_query="",
+            main_retrieval_query="primary",
+            secondary_guardrail_query="",
             use_guardrail=False,
             alternate_queries=[],
         )
@@ -328,15 +377,16 @@ def test_indexed_execution_feedback_is_recorded_only_after_completion(failed_que
         collection_name="test",
         pretty=MagicMock(),
         perf_logger=MagicMock(),
-        _query_language_label=lambda _session, **_kwargs: "english",
+        _query_language_label=MagicMock(return_value="english"),
     )
     arguments = dict(
         mySession=session,
         retriever=MagicMock(query=MagicMock(side_effect=search)),
+        directory_for_collection=MagicMock(return_value="index"),
         label="BM25",
         file_filter=None,
-        primary_query="primary",
-        guardrail_query="guardrail",
+        main_retrieval_query="primary",
+        secondary_guardrail_query="guardrail",
         use_guardrail=True,
     )
 
@@ -358,6 +408,135 @@ def test_indexed_execution_feedback_is_recorded_only_after_completion(failed_que
     assert session.retrieval_queries_used == expected
 
 
+def test_indexed_best_score_is_recorded_before_guardrail_fusion():
+    from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
+
+    main = SimpleNamespace(id="same", page_content="same", metadata={"bm25_score": 2.0})
+    guardrail = SimpleNamespace(
+        id="same", page_content="same", metadata={"bm25_score": 9.0}
+    )
+    retriever = MagicMock()
+    retriever.query.side_effect = [[main], [guardrail]]
+    host = SimpleNamespace(
+        collection=object(),
+        collection_name="test",
+        pretty=MagicMock(),
+        perf_logger=MagicMock(),
+        bm25_retriever=SimpleNamespace(rrf_k=60),
+        _query_language_label=MagicMock(return_value="english"),
+    )
+    session = LocalSessionStub()
+
+    docs, _, _ = LocalRetrieverExecutor._run_indexed_retriever_with_guardrail(
+        host,
+        mySession=session,
+        retriever=retriever,
+        directory_for_collection=MagicMock(return_value="index"),
+        label="BM25",
+        file_filter=None,
+        main_retrieval_query="main",
+        secondary_guardrail_query="guardrail",
+        use_guardrail=True,
+    )
+
+    assert docs == [main]
+    assert docs[0].metadata["bm25_score"] == 2.0
+    assert session.retriever_best_scores["BM25"].best == 9.0
+
+
+@pytest.mark.parametrize(
+    ("label", "method_name"),
+    [("BM25", "get_bm25_dir"), ("Graph", "get_graph_dir"), ("Regex", "get_regex_dir")],
+)
+def test_indexed_retrieval_uses_retriever_directory_method(
+    monkeypatch, label, method_name
+):
+    from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
+    from Helpers.DebugHelper import DebugHelper
+    from Retrievers.BM25Retriever import BM25Retriever
+    from Retrievers.GraphRetriever import GraphRetriever
+    from Retrievers.RegexRetriever import RegexRetriever
+
+    kind = {"BM25": BM25Retriever, "Graph": GraphRetriever, "Regex": RegexRetriever}[
+        label
+    ]
+    retriever = MagicMock(spec=kind)
+    directory = getattr(retriever, method_name)
+    directory.return_value = f"{label}-index"
+    retriever.query.return_value = []
+    host = SimpleNamespace(
+        collection=object(),
+        collection_name="collection",
+        persist_directory="store",
+        pretty=MagicMock(),
+        perf_logger=MagicMock(),
+        _query_language_label=MagicMock(return_value="english"),
+    )
+    host._run_indexed_retriever_with_guardrail = lambda **kwargs: (
+        LocalRetrieverExecutor._run_indexed_retriever_with_guardrail(host, **kwargs)
+    )
+    monkeypatch.setattr(DebugHelper, "check_session", lambda *_args: False)
+
+    result = LocalRetrieverExecutor.run_indexed_local_retrievers(
+        host,
+        LocalSessionStub(),
+        indexed_specs=[(label, True, 1.0, retriever, 1000, MagicMock())],
+        main_retrieval_query="primary",
+        secondary_guardrail_query="",
+        use_guardrail=False,
+        file_filter=None,
+    )
+
+    directory.assert_called_once_with("collection")
+    retriever.load_or_rebuild.assert_called_once_with(
+        f"{label}-index", "collection", host.collection
+    )
+    assert result == ({"BM25": [], "Graph": [], "Regex": []}, 0, 0)
+
+
+def test_indexed_retrieval_propagates_directory_errors():
+    from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
+
+    retriever = MagicMock()
+    directory = MagicMock(side_effect=RuntimeError("index directory unavailable"))
+    host = SimpleNamespace(
+        collection=object(),
+        collection_name="collection",
+        pretty=MagicMock(),
+        perf_logger=MagicMock(),
+        _query_language_label=MagicMock(return_value="english"),
+    )
+    with pytest.raises(RuntimeError, match="index directory unavailable"):
+        LocalRetrieverExecutor._run_indexed_retriever_with_guardrail(
+            host,
+            mySession=LocalSessionStub(),
+            retriever=retriever,
+            directory_for_collection=directory,
+            label="Graph",
+            main_retrieval_query="primary",
+            secondary_guardrail_query="",
+            use_guardrail=False,
+            file_filter=None,
+        )
+    retriever.load_or_rebuild.assert_not_called()
+    retriever.query.assert_not_called()
+
+
+def test_indexed_retrieval_rejects_unknown_label():
+    from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
+
+    with pytest.raises(ValueError, match="Unknown indexed retriever: 'Other'"):
+        LocalRetrieverExecutor.run_indexed_local_retrievers(
+            SimpleNamespace(),
+            LocalSessionStub(),
+            indexed_specs=[("Other", True, 1.0, MagicMock(), 1000, MagicMock())],
+            main_retrieval_query="primary",
+            secondary_guardrail_query="",
+            use_guardrail=False,
+            file_filter=None,
+        )
+
+
 @pytest.mark.parametrize("label", ["BM25", "Graph", "Regex"])
 @pytest.mark.parametrize(
     ("use_guardrail", "failed_query"),
@@ -372,9 +551,11 @@ def test_indexed_query_is_printed_before_each_search(
 
     events: list[tuple[Any, ...]] = []
     pretty = MagicMock()
-    pretty.write.side_effect = lambda *args, **kwargs: events.append(
-        ("write", *args, kwargs.get("color"))
-    )
+
+    def record_write(*args: Any, **kwargs: Any) -> None:
+        events.append(("write", *args, kwargs.get("color")))
+
+    pretty.write.side_effect = record_write
 
     def search(query: str, **_kwargs: Any) -> list[Any]:
         events.append(("search", query))
@@ -387,15 +568,16 @@ def test_indexed_query_is_printed_before_each_search(
         collection_name="test",
         pretty=pretty,
         perf_logger=MagicMock(),
-        _query_language_label=lambda _session, **_kwargs: "de",
+        _query_language_label=MagicMock(return_value="de"),
     )
     arguments = dict(
         mySession=LocalSessionStub(),
         retriever=MagicMock(query=MagicMock(side_effect=search)),
+        directory_for_collection=MagicMock(return_value="index"),
         label=label,
         file_filter={"Language": "de"},
-        primary_query="primary",
-        guardrail_query="guardrail",
+        main_retrieval_query="primary",
+        secondary_guardrail_query="guardrail",
         use_guardrail=use_guardrail,
     )
     should_fail = failed_query == "primary" or (
@@ -436,12 +618,13 @@ def test_indexed_query_is_printed_before_each_search(
 
 class StubSession:
     def __init__(self) -> None:
+        self.debug = MagicMock()
         self.retrieve_mode: str = "ALL"
         self.web_search: bool = False
         self.query: str = "Q2"
-        self.orig_translated_query_en: str | None = "Q1"
-        self.seed_retrieval_query: str | None = None
-        self.t1_query: str | None = None
+        self.history_rewrite_input_query: str | None = "Q1"
+        self.history_rewrite_output_query: str | None = None
+        self.history_rewrite_query_pairs: list[tuple[str | None, str | None]] = []
         self.enable_keyword_action_splitter: bool | None = False
         self.debug_level: int = 3000
         self.debug_mode: str = "le"
@@ -455,7 +638,11 @@ class StubSession:
 
 class LocalSessionStub:
     def __init__(self) -> None:
+        self.cfg = Config()
+        self.debug = MagicMock()
         self.retrieval_queries_used: list[str] = []
+        self.retriever_best_scores = {}
+        self.retriever_language_scores = {}
         self.vector_weight: float | None = None
         self.bm25_weight: float | None = None
         self.graph_weight: float | None = None
@@ -469,34 +656,32 @@ class LocalSessionStub:
         self.debug_level: int = 3000
         self.debug_mode: str = "le"
 
-        self.retrieval_top_k_orig_query_en: int | None = None
-        self.retrieval_top_k_post_rewrite_query_en: int | None = None
-        self.retrieval_top_k_seed_query: int | None = None
-        self.retrieval_top_k_final_query: int | None = None
-        self.retrieval_top_k_before_t2: int | None = None
-        self.retrieval_top_k_after_t2: int | None = None
-
-        self.original_query_leg_enabled: bool = False
-        self.original_query_leg_query: str | None = None
-        self.original_query_leg_language: str | None = None
-        self.original_query_leg_reason: str | None = None
-        self.original_query_leg_vector_hits: int | None = None
-        self.original_query_leg_vector_added: int | None = None
-        self.original_query_leg_vector_overlap: int | None = None
-        self.original_query_leg_bm25_hits: int | None = None
-        self.original_query_leg_bm25_added: int | None = None
-        self.original_query_leg_bm25_overlap: int | None = None
-        self.original_query_leg_graph_hits: int | None = None
-        self.original_query_leg_graph_added: int | None = None
-        self.original_query_leg_graph_overlap: int | None = None
-        self.original_query_leg_regex_hits: int | None = None
-        self.original_query_leg_regex_added: int | None = None
-        self.original_query_leg_regex_overlap: int | None = None
+        self.guardrail_retrieval_hit_count: int | None = None
+        self.main_retrieval_hit_count: int | None = None
+        self.original_language_retrieval_leg_enabled: bool = False
+        self.original_language_retrieval_leg_query: str | None = None
+        self.original_language_retrieval_leg_language: str | None = None
+        self.original_language_retrieval_leg_reason: str | None = None
+        self.original_language_retrieval_leg_vector_hits: int | None = None
+        self.original_language_retrieval_leg_vector_added: int | None = None
+        self.original_language_retrieval_leg_vector_overlap: int | None = None
+        self.original_language_retrieval_leg_bm25_hits: int | None = None
+        self.original_language_retrieval_leg_bm25_added: int | None = None
+        self.original_language_retrieval_leg_bm25_overlap: int | None = None
+        self.original_language_retrieval_leg_graph_hits: int | None = None
+        self.original_language_retrieval_leg_graph_added: int | None = None
+        self.original_language_retrieval_leg_graph_overlap: int | None = None
+        self.original_language_retrieval_leg_regex_hits: int | None = None
+        self.original_language_retrieval_leg_regex_added: int | None = None
+        self.original_language_retrieval_leg_regex_overlap: int | None = None
 
 
 class WebSessionStub:
     def __init__(self, *, web_search: bool, query: str = "QWEB") -> None:
+        self.cfg = Config()
         self.web_search = web_search
+        self.retriever_best_scores = {}
+        self.retriever_language_scores = {}
         self.query = query
         self.fetch_page_content = False
         self.collection_name = "Test"
@@ -620,11 +805,11 @@ class HostStub:
         self.calls: list[str] = []
         self.merge_args: tuple[Any, ...] | None = None
 
-    def _normalize_language_bucket(self, language: Any) -> str | None:
+    def normalize_language_bucket(self, language: Any) -> str | None:
         return str(language or "").strip().lower() or None
 
     @staticmethod
-    def _mode_flags_for_local_retrievers(
+    def mode_flags_for_local_retrievers(
         retrieve_mode: str,
     ) -> tuple[bool, bool, bool, bool]:
         mode = str(retrieve_mode or "").strip().upper()
@@ -652,10 +837,16 @@ class HostStub:
             return (False, False, False, False)
         return (True, True, True, True)
 
+    def set_vector_store_for_retrieval(self, session: StubSession) -> bool:
+        return self._set_vector_store(session)
+
     def _set_vector_store(self, session: StubSession) -> bool:
         _ = session
         self.calls.append("_set_vector_store")
         return self.set_vector_ok
+
+    def prepare_session(self, session: StubSession) -> str:
+        return self._prepare_session(session)
 
     def _prepare_session(self, session: StubSession) -> str:
         _ = session
@@ -668,6 +859,11 @@ class HostStub:
     def _resolve_referents(self, session: StubSession, query: str) -> str:
         return query
 
+    def normalize_query(
+        self, session: StubSession, user_query_original: str
+    ) -> tuple[str, list[str]]:
+        return self._normalize_query(session, user_query_original)
+
     def _normalize_query(
         self, session: StubSession, user_query_original: str
     ) -> tuple[str, list[str]]:
@@ -675,6 +871,9 @@ class HostStub:
         self.calls.append("_normalize_query")
         session.query = "Q2"
         return "Q2", ["ALT1", "ALT2"]
+
+    def check_gates(self, session: StubSession, final_query: str) -> bool:
+        return self._check_gates(session, final_query)
 
     def _check_gates(self, session: StubSession, final_query: str) -> bool:
         _ = session
@@ -685,16 +884,18 @@ class HostStub:
     def _resolve_guardrail_queries(
         self,
         *,
-        bm25_query: str,
-        orig_translated_query_en: str,
+        main_retrieval_query: str,
+        flow_translation_source_query: str,
     ) -> tuple[str, str, bool]:
         self.calls.append("_resolve_guardrail_queries")
-        primary_query = bm25_query or ""
-        guardrail_query = (orig_translated_query_en or "").strip()
+        main_retrieval_query = main_retrieval_query or ""
+        secondary_guardrail_query = (flow_translation_source_query or "").strip()
         use_guardrail = bool(
-            guardrail_query and guardrail_query.lower() != primary_query.strip().lower()
+            secondary_guardrail_query
+            and secondary_guardrail_query.lower()
+            != main_retrieval_query.strip().lower()
         )
-        return primary_query, guardrail_query, use_guardrail
+        return main_retrieval_query, secondary_guardrail_query, use_guardrail
 
     def _merge_and_select(
         self,
@@ -715,6 +916,9 @@ class HostStub:
             list(web_docs),
         )
         return ["chosen1", "chosen2"]
+
+    def build_context(self, session: StubSession, chosen: list[Any]) -> tuple[str, int]:
+        return self._build_context(session, chosen)
 
     def _build_context(
         self, session: StubSession, chosen: list[Any]
@@ -806,23 +1010,27 @@ class LocalHostStub:
         self.pretty = StubPretty()
         self.collection_name = "TestCollection"
 
-    def _mode_flags_for_local_retrievers(
+    def mode_flags_for_local_retrievers(
         self, retrieve_mode: str
     ) -> tuple[bool, bool, bool, bool]:
-        self.calls.append("_mode_flags_for_local_retrievers")
+        self.calls.append("mode_flags_for_local_retrievers")
         _ = retrieve_mode
         return self.mode_flags
 
     def _resolve_guardrail_queries(
         self,
         *,
-        bm25_query: str,
-        orig_translated_query_en: str,
+        main_retrieval_query: str,
+        flow_translation_source_query: str,
     ) -> tuple[str, str, bool]:
         self.calls.append("_resolve_guardrail_queries")
-        return bm25_query, orig_translated_query_en.strip(), self.use_guardrail
+        return (
+            main_retrieval_query,
+            flow_translation_source_query.strip(),
+            self.use_guardrail,
+        )
 
-    def _normalize_language_bucket(self, language: Any) -> str | None:
+    def normalize_language_bucket(self, language: Any) -> str | None:
         text = str(language or "").strip().lower()
         if not text:
             return None
@@ -837,33 +1045,33 @@ class LocalHostStub:
 
         return text
 
-    def _shape_graph_regex_stage_queries(
+    def shape_indexed_stage_queries(
         self,
         mySession: LocalSessionStub,
         *,
         language_bucket: str | None,
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         enable_translation: bool = True,
         enable_synonym_expansion: bool = False,
     ) -> tuple[str, str]:
         _ = mySession
-        target_language = self._normalize_language_bucket(language_bucket)
+        target_language = self.normalize_language_bucket(language_bucket)
         if not target_language or not enable_translation:
-            return primary_query, guardrail_query
+            return main_retrieval_query, secondary_guardrail_query
 
         if not target_language:
-            return primary_query, guardrail_query
+            return main_retrieval_query, secondary_guardrail_query
         if target_language == "en" or target_language.startswith("en-"):
-            return primary_query, guardrail_query
+            return main_retrieval_query, secondary_guardrail_query
 
         backend = str(getattr(self, "_translation_backend", "off") or "off")
         if backend.strip().lower() != "argos":
-            return primary_query, guardrail_query
+            return main_retrieval_query, secondary_guardrail_query
 
         translate_text = getattr(self._shared, "translate_text", None)
         if not callable(translate_text):
-            return primary_query, guardrail_query
+            return main_retrieval_query, secondary_guardrail_query
 
         def _translate_query(query: str) -> str:
             if not query:
@@ -875,44 +1083,46 @@ class LocalHostStub:
             translated = str(translated_obj or "").strip()
             return translated or query
 
-        return _translate_query(primary_query), _translate_query(guardrail_query)
+        return _translate_query(main_retrieval_query), _translate_query(
+            secondary_guardrail_query
+        )
 
-    def _resolve_file_filter(self, session: LocalSessionStub) -> dict[str, Any] | None:
-        self.calls.append("_resolve_file_filter")
+    def resolve_file_filter(self, session: LocalSessionStub) -> dict[str, Any] | None:
+        self.calls.append("resolve_file_filter")
         _ = session
         return {"FileName": "A.txt"}
 
-    def _run_vector_retriever_with_guardrail(
+    def run_vector_retriever_with_guardrail(
         self,
         *,
         mySession: LocalSessionStub,
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         use_guardrail: bool,
         alternate_queries: list[str],
     ) -> VectorStageResult:
-        self.calls.append("_run_vector_retriever_with_guardrail")
+        self.calls.append("run_vector_retriever_with_guardrail")
         for query in [
-            primary_query,
-            guardrail_query if use_guardrail else "",
+            main_retrieval_query,
+            secondary_guardrail_query if use_guardrail else "",
             *alternate_queries,
         ]:
             OrchestratorMessages.record_retrieval_query(mySession, query)
         return VectorStageResult(["v1"], 1, 2, list(alternate_queries))
 
     @staticmethod
-    def _accumulate_topk_counts(
-        current_orig_query_en: int,
-        current_post_rewrite_query_en: int,
-        add_orig_query_en: int,
-        add_post_rewrite_query_en: int,
+    def accumulate_retrieval_hit_counts(
+        current_guardrail_hits: int,
+        current_main_hits: int,
+        additional_guardrail_hits: int,
+        additional_main_hits: int,
     ) -> tuple[int, int]:
         return (
-            current_orig_query_en + add_orig_query_en,
-            current_post_rewrite_query_en + add_post_rewrite_query_en,
+            current_guardrail_hits + additional_guardrail_hits,
+            current_main_hits + additional_main_hits,
         )
 
-    def _indexed_retriever_specs(
+    def indexed_retriever_specs(
         self,
         mySession: LocalSessionStub,
         *,
@@ -920,7 +1130,7 @@ class LocalHostStub:
         graph_enabled: bool,
         regex_enabled: bool,
     ) -> list[tuple[str, bool, float, Any, int, Any]]:
-        self.calls.append("_indexed_retriever_specs")
+        self.calls.append("indexed_retriever_specs")
         _ = mySession
 
         def _noop_debug_printer(docs: list[Any]) -> None:
@@ -932,13 +1142,13 @@ class LocalHostStub:
             ("Regex", regex_enabled, 1.0, object(), 3000, _noop_debug_printer),
         ]
 
-    def _run_indexed_local_retrievers(
+    def run_indexed_local_retrievers(
         self,
         mySession: LocalSessionStub,
         *,
         indexed_specs: list[tuple[str, bool, float, Any, int, Any]],
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         use_guardrail: bool,
         file_filter: dict[str, Any] | None,
     ) -> tuple[dict[str, list[Any]], int, int]:
@@ -951,26 +1161,26 @@ class LocalHostStub:
         ]
         self.indexed_stage_labels.append(active_labels)
         self.run_indexed_file_filters.append(file_filter)
-        self.run_indexed_primary_queries.append(primary_query)
-        self.run_indexed_guardrail_queries.append(guardrail_query)
-        self.last_run_indexed_args = (primary_query, use_guardrail, file_filter)
+        self.run_indexed_primary_queries.append(main_retrieval_query)
+        self.run_indexed_guardrail_queries.append(secondary_guardrail_query)
+        self.last_run_indexed_args = (main_retrieval_query, use_guardrail, file_filter)
 
         docs: dict[str, list[Any]] = {
             "BM25": [],
             "Graph": [],
             "Regex": [],
         }
-        top_k_orig = 0
-        top_k_post = 0
+        guardrail_hits = 0
+        main_hits = 0
 
         if "BM25" in active_labels:
-            if guardrail_query and use_guardrail:
+            if secondary_guardrail_query and use_guardrail:
                 docs["BM25"] = ["b1", "b2"]
-                top_k_orig += 2
-                top_k_post += 3
+                guardrail_hits += 2
+                main_hits += 3
             else:
                 docs["BM25"] = ["b1"]
-                top_k_post += 1
+                main_hits += 1
 
         if "Graph" in active_labels:
             docs["Graph"] = ["g1"]
@@ -979,22 +1189,24 @@ class LocalHostStub:
             docs["Regex"] = ["r1"]
 
         if active_labels:
-            OrchestratorMessages.record_retrieval_query(mySession, primary_query)
+            OrchestratorMessages.record_retrieval_query(mySession, main_retrieval_query)
             if use_guardrail:
-                OrchestratorMessages.record_retrieval_query(mySession, guardrail_query)
-        return docs, top_k_orig, top_k_post
+                OrchestratorMessages.record_retrieval_query(
+                    mySession, secondary_guardrail_query
+                )
+        return docs, guardrail_hits, main_hits
 
-    def _store_guardrail_retrieval_topk(
+    def store_guardrail_retrieval_hit_counts(
         self,
         mySession: LocalSessionStub,
         *,
-        top_k_orig_query_en: int,
-        top_k_post_rewrite_query_en: int,
+        guardrail_retrieval_hit_count: int,
+        main_retrieval_hit_count: int,
     ) -> None:
-        self.calls.append("_store_guardrail_retrieval_topk")
-        self.last_store_args = (top_k_orig_query_en, top_k_post_rewrite_query_en)
-        mySession.retrieval_top_k_orig_query_en = top_k_orig_query_en
-        mySession.retrieval_top_k_post_rewrite_query_en = top_k_post_rewrite_query_en
+        self.calls.append("store_guardrail_retrieval_hit_counts")
+        self.last_store_args = (guardrail_retrieval_hit_count, main_retrieval_hit_count)
+        mySession.guardrail_retrieval_hit_count = guardrail_retrieval_hit_count
+        mySession.main_retrieval_hit_count = main_retrieval_hit_count
 
 
 class WebHostStub:
@@ -1022,6 +1234,9 @@ class WebHostStub:
     def _print_web_debug(self, docs: list[Any]) -> None:
         self.web_debug_calls.append(list(docs))
 
+    def print_web_debug(self, docs: list[Any]) -> None:
+        self._print_web_debug(docs)
+
     def _print_web_prefilter_debug(
         self,
         kept: list[Any],
@@ -1035,6 +1250,63 @@ class WebHostStub:
 
 
 class TestOrchestrator:
+    def test_flow_can_select_rewrite_input_as_main_and_final_as_guardrail(self) -> None:
+        orchestrator = Orchestrator(HostStub())
+        session = StubSession()
+        plan = RetrievalPlan(
+            user_query_original="original",
+            final_query="rewritten",
+            alternate_queries=[],
+            retrieve_mode="ALL",
+            main_retrieval_query="rewritten",
+            flow_translation_source_query="before rewrite",
+        )
+        profile = replace(
+            orchestrator.orchestratorOverrides.resolve_orchestration_flow_profile(
+                session
+            ),
+            main_retrieval_query_source="TRANSLATED_QUERY",
+            secondary_guardrail_query_source="REWRITTEN_QUERY",
+            enable_guardrail_leg=True,
+        )
+
+        inputs = orchestrator._resolve_guardrail_inputs_for_flow(
+            session, plan=plan, flow_profile=profile
+        )
+
+        assert inputs.main_retrieval_query == "before rewrite"
+        assert inputs.secondary_guardrail_query == "rewritten"
+        assert inputs.use_guardrail is True
+
+    def test_retrieval_vector_setup_does_not_reacquire_lock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class NonReentrantLock:
+            held = False
+
+            def __enter__(self) -> None:
+                if self.held:
+                    raise RuntimeError("lock acquired twice")
+                self.held = True
+
+            def __exit__(self, *args: Any) -> None:
+                self.held = False
+
+        host = HostStub()
+        host._lock = NonReentrantLock()
+        orchestrator = Orchestrator(host)
+        host._retrieve = orchestrator.run
+        host.set_vector_store_for_retrieval = (
+            lambda session: RAGChatImpl.set_vector_store_for_retrieval(host, session)
+        )
+        monkeypatch.setattr(
+            orchestrator, "_run_post_gate_pipeline", MagicMock(return_value=("OK", 1))
+        )
+
+        assert RAGChatImpl.retrieve(host, StubSession()) == ("OK", 1)
+        assert "_set_vector_store" in host.calls
+        assert host._lock.held is False
+
     def test_run_happy_path_sequences_stages(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1051,18 +1323,18 @@ class TestOrchestrator:
             my_session: StubSession,
             *,
             retrieve_mode: str,
-            bm25_query: str,
+            main_retrieval_query: str,
             alternate_queries: list[str],
-            orig_translated_query_en: str,
+            flow_translation_source_query: str,
             resolved_guardrail: Any | None,
         ) -> Any:
             nonlocal captured_local_args, captured_guardrail_use
             _ = my_session
             captured_local_args = (
                 retrieve_mode,
-                bm25_query,
+                main_retrieval_query,
                 list(alternate_queries),
-                orig_translated_query_en,
+                flow_translation_source_query,
             )
             if resolved_guardrail is not None:
                 captured_guardrail_use = bool(
@@ -1076,6 +1348,8 @@ class TestOrchestrator:
                     "bm25_docs": ["b1", "b2"],
                     "graph_docs": ["g1"],
                     "regex_docs": ["r1"],
+                    "hyde_docs": [],
+                    "hyde_enabled": False,
                 },
             )()
 
@@ -1090,8 +1364,8 @@ class TestOrchestrator:
             return ["w1"]
 
         monkeypatch.setattr(
-            orchestrator,
-            "_run_local_docs_stage",
+            orchestrator.localRetrievalPipeline,
+            "run_local_docs_stage",
             _fake_run_local_docs_stage,
         )
         monkeypatch.setattr(
@@ -1231,8 +1505,8 @@ class TestOrchestrator:
         assert result.should_abort is False
         assert result.post_gate_inputs is not None
         assert result.post_gate_inputs.resolved_guardrail == GuardrailInputs(
-            primary_query="Q2",
-            guardrail_query="",
+            main_retrieval_query="Q2",
+            secondary_guardrail_query="",
             use_guardrail=False,
         )
         assert result.post_gate_inputs.alternate_queries == []
@@ -1395,16 +1669,28 @@ class TestOrchestrator:
         assert effective.confidence_evaluation == "off"
         assert profile.confidence_evaluation == "llm"
 
-    def test_run_disables_low_recall_rescue_when_rerank_cli_off(
+    @pytest.mark.parametrize(
+        ("flow_rerank", "override", "expected"),
+        [
+            (True, False, False),
+            (False, True, True),
+            (True, None, True),
+            (False, None, False),
+        ],
+    )
+    def test_run_resolves_rerank_without_erasing_fallback_preferences(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        flow_rerank: bool,
+        override: bool | None,
+        expected: bool,
     ) -> None:
         class _CfgStub:
             def get_dict(self, key: str, default: Any = None) -> dict[str, Any]:
                 if key == "_ORCHESTRATION_FLOWS":
                     return {
                         "FLOW_ON": {
-                            "run_rerank": True,
+                            "run_rerank": flow_rerank,
                             "run_low_score_fallback": True,
                             "run_low_recall_rescue": True,
                         }
@@ -1436,9 +1722,7 @@ class TestOrchestrator:
             ) -> tuple[str, list[str]]:
                 _ = user_query_original
                 self.calls.append("_normalize_query")
-                self.observed_rerank_flag = bool(
-                    getattr(session, "enable_rerank", None)
-                )
+                self.observed_rerank_flag = bool(session.rerank)
                 self.observed_low_score_fallback_flag = bool(
                     getattr(session, "enable_low_score_fallback", None)
                 )
@@ -1449,7 +1733,7 @@ class TestOrchestrator:
 
         host = _FlowToggleHost()
         session = StubSession()
-        session.rerank = 0
+        session.rerank = override
         orchestrator = Orchestrator(host)
 
         def _fake_run_post_gate_pipeline(
@@ -1469,12 +1753,15 @@ class TestOrchestrator:
         context, count = orchestrator.run(session)
 
         assert (context, count) == ("CTX::FLOW", 1)
-        assert host.observed_rerank_flag is True
-        assert host.observed_low_score_fallback_flag is False
-        assert host.observed_rescue_flag is False
-        assert bool(getattr(session, "enable_rerank", False)) is True
-        assert bool(getattr(session, "enable_low_score_fallback", True)) is False
-        assert bool(getattr(session, "enable_low_recall_rescue", True)) is False
+        assert host.observed_rerank_flag is expected
+        assert host.observed_low_score_fallback_flag is True
+        assert host.observed_rescue_flag is True
+        assert session.rerank is expected
+        assert session.orchestration_step_confidence["Rerank stage"] == (
+            "PENDING" if expected else "N/A"
+        )
+        assert bool(getattr(session, "enable_low_score_fallback", False)) is True
+        assert bool(getattr(session, "enable_low_recall_rescue", False)) is True
 
     def test_run_local_only_skips_web_retrieval_stage(
         self,
@@ -1492,17 +1779,17 @@ class TestOrchestrator:
             my_session: StubSession,
             *,
             retrieve_mode: str,
-            bm25_query: str,
+            main_retrieval_query: str,
             alternate_queries: list[str],
-            orig_translated_query_en: str,
+            flow_translation_source_query: str,
             resolved_guardrail: Any | None,
         ) -> Any:
             _ = (
                 my_session,
                 retrieve_mode,
-                bm25_query,
+                main_retrieval_query,
                 alternate_queries,
-                orig_translated_query_en,
+                flow_translation_source_query,
                 resolved_guardrail,
             )
             return type(
@@ -1513,6 +1800,8 @@ class TestOrchestrator:
                     "bm25_docs": ["b1"],
                     "graph_docs": [],
                     "regex_docs": [],
+                    "hyde_docs": [],
+                    "hyde_enabled": False,
                 },
             )()
 
@@ -1527,8 +1816,8 @@ class TestOrchestrator:
             return ["w1"]
 
         monkeypatch.setattr(
-            orchestrator,
-            "_run_local_docs_stage",
+            orchestrator.localRetrievalPipeline,
+            "run_local_docs_stage",
             _fake_run_local_docs_stage,
         )
         monkeypatch.setattr(
@@ -1597,9 +1886,9 @@ class TestOrchestrator:
         assert captured[0] is session
         pipeline_inputs = captured[1]
         assert pipeline_inputs.retrieve_mode == "ALL"
-        assert pipeline_inputs.bm25_query == "Q2"
+        assert pipeline_inputs.main_retrieval_query == "Q2"
         assert pipeline_inputs.alternate_queries == ["ALT1", "ALT2"]
-        assert pipeline_inputs.orig_translated_query_en == "Q1"
+        assert pipeline_inputs.flow_translation_source_query == "Q1"
         assert pipeline_inputs.user_query_original == "USER_ORIG"
         assert bool(getattr(pipeline_inputs.resolved_guardrail, "use_guardrail", False))
 
@@ -1616,16 +1905,16 @@ class TestOrchestrator:
 
         class _Guardrail:
             def __init__(self) -> None:
-                self.primary_query = "Q2"
-                self.guardrail_query = "Q1"
+                self.main_retrieval_query = "Q2"
+                self.secondary_guardrail_query = "Q1"
                 self.use_guardrail = True
 
         class _PipelineInputs:
             def __init__(self) -> None:
                 self.retrieve_mode = "ALL"
-                self.bm25_query = "Q2"
+                self.main_retrieval_query = "Q2"
                 self.alternate_queries = ["ALT1"]
-                self.orig_translated_query_en = "Q1"
+                self.flow_translation_source_query = "Q1"
                 self.user_query_original = "USER_ORIG"
                 self.resolved_guardrail = _Guardrail()
 
@@ -1671,7 +1960,7 @@ class TestOrchestrator:
         assert captured_pre_gate_session is session
         assert captured_post_gate_inputs is not None
         assert captured_post_gate_inputs.retrieve_mode == "ALL"
-        assert captured_post_gate_inputs.bm25_query == "Q2"
+        assert captured_post_gate_inputs.main_retrieval_query == "Q2"
         assert host.calls == ["_set_vector_store"]
 
     def test_run_aborts_when_pre_gate_pipeline_requests_abort(
@@ -1771,18 +2060,18 @@ class TestOrchestrator:
             my_session: StubSession,
             *,
             retrieve_mode: str,
-            bm25_query: str,
+            main_retrieval_query: str,
             alternate_queries: list[str],
-            orig_translated_query_en: str,
+            flow_translation_source_query: str,
             resolved_guardrail: Any | None,
         ) -> Any:
             nonlocal local_stage_called
             _ = (
                 my_session,
                 retrieve_mode,
-                bm25_query,
+                main_retrieval_query,
                 alternate_queries,
-                orig_translated_query_en,
+                flow_translation_source_query,
                 resolved_guardrail,
             )
             local_stage_called = True
@@ -1798,8 +2087,8 @@ class TestOrchestrator:
             return ["w1"]
 
         monkeypatch.setattr(
-            orchestrator,
-            "_run_local_docs_stage",
+            orchestrator.localRetrievalPipeline,
+            "run_local_docs_stage",
             _fail_if_local_stage_called,
         )
         monkeypatch.setattr(
@@ -1865,17 +2154,17 @@ class TestOrchestrator:
             my_session: StubSession,
             *,
             retrieve_mode: str,
-            bm25_query: str,
+            main_retrieval_query: str,
             alternate_queries: list[str],
-            orig_translated_query_en: str,
+            flow_translation_source_query: str,
             resolved_guardrail: Any | None,
         ) -> Any:
             _ = (
                 my_session,
                 retrieve_mode,
-                bm25_query,
+                main_retrieval_query,
                 alternate_queries,
-                orig_translated_query_en,
+                flow_translation_source_query,
                 resolved_guardrail,
             )
             return type(
@@ -1886,6 +2175,8 @@ class TestOrchestrator:
                     "bm25_docs": [],
                     "graph_docs": [],
                     "regex_docs": [],
+                    "hyde_docs": [],
+                    "hyde_enabled": False,
                 },
             )()
 
@@ -1898,8 +2189,8 @@ class TestOrchestrator:
             return []
 
         monkeypatch.setattr(
-            orchestrator,
-            "_run_local_docs_stage",
+            orchestrator.localRetrievalPipeline,
+            "run_local_docs_stage",
             _fake_run_local_docs_stage,
         )
         monkeypatch.setattr(
@@ -1937,7 +2228,9 @@ class TestOrchestrator:
         ]
         assert local_candidate_messages
         assert all("mode=ALL" in msg for msg in local_candidate_messages)
-        assert all("primary_query=" not in msg for msg in local_candidate_messages)
+        assert all(
+            "main_retrieval_query=" not in msg for msg in local_candidate_messages
+        )
         assert all("query:" not in msg for msg in local_candidate_messages)
 
     def test_run_emits_query_rewrite_status_before_gate_checks(self) -> None:
@@ -1953,9 +2246,9 @@ class TestOrchestrator:
         session.current_query_lang = "german"  # type: ignore[attr-defined]
         session.rewrite_language = "english"  # type: ignore[attr-defined]
         session.retrieval_language = "english"  # type: ignore[attr-defined]
-        session.rewritten_query = "what do hedgehogs eat"  # type: ignore[attr-defined]
-        session.post_rewrite_query_en = "what do hedgehogs eat"  # type: ignore[attr-defined]
-        session.orig_translated_query_en = "what eat hedgehogs"  # type: ignore[attr-defined]
+        session.history_rewrite_output_query = "what do hedgehogs eat"  # type: ignore[attr-defined]
+        session.final_retrieval_query = "what do hedgehogs eat"  # type: ignore[attr-defined]
+        session.history_rewrite_input_query = "what eat hedgehogs"  # type: ignore[attr-defined]
 
         orchestrator = Orchestrator(host)
 
@@ -1968,9 +2261,9 @@ class TestOrchestrator:
         ]
         assert any(
             "query rewrite flow:" in msg
-            and "\nseed_en='what eat hedgehogs'" in msg
-            and "\nrewritten='what do hedgehogs eat'" in msg
-            and "\nfinal_en='what do hedgehogs eat'" in msg
+            and "\nflow_translation_source_query='what eat hedgehogs'" in msg
+            and "\nhistory_rewrite_output_query='what do hedgehogs eat'" in msg
+            and "\nfinal_retrieval_query='what do hedgehogs eat'" in msg
             and "\nalternate_count=2" in msg
             for msg in info_messages
         )
@@ -2036,7 +2329,7 @@ class TestOrchestrator:
             assert "original='are they mammals'" in args[2]
             assert "reason=no grounded referent" in args[2]
             assert "final=(unavailable)" in args[2]
-            assert "final_en=''" not in args[2]
+            assert "final_retrieval_query=''" not in args[2]
         assert not any(
             args[1] == "Retrieval Orchestration"
             and "normalized query final=''" in str(args[2])
@@ -2045,14 +2338,73 @@ class TestOrchestrator:
         )
 
 
+def test_query_planning_debug_runs_before_an_aborted_retrieval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orchestrator = Orchestrator(HostStub())
+    session = Session()
+    session.pretty = MagicMock()
+    session.debug_level = 3320
+    session.debug_mode = "is"
+    profile = SimpleNamespace(enable_rerank=True)
+    monkeypatch.setattr(
+        orchestrator, "_prepare_session_flow_profile", MagicMock(return_value=profile)
+    )
+
+    def fail_planning(current: Session) -> RetrievalPlan:
+        current.user_query_original = "question"
+        current.keyword_action_status = "failed"
+        return RetrievalPlan("question", "", [], "ALL", "", "")
+
+    monkeypatch.setattr(orchestrator, "_normalize_user_query", fail_planning)
+    result = orchestrator._run_pre_gate_pipeline(session, flow_profile=profile)
+
+    assert result.should_abort
+    messages = [
+        call.args[2]
+        for call in session.pretty.write.call_args_list
+        if call.args[1] == "Session (query planning)"
+    ]
+    assert "user_query_original = 'question'" in messages
+    assert "keyword_action_status = 'failed'" in messages
+
+
 class TestLocalRetrievalOrchestration:
+    def test_local_retrieval_emits_session_debug_checkpoint(self) -> None:
+        host = LocalHostStub(use_guardrail=False)
+        session = Session()
+        session.pretty = MagicMock()
+        session.debug_level = 3320
+        session.debug_mode = "is"
+        session.retriever_k = 5
+
+        Orchestrator(host).run_local_retrievers(
+            session,
+            retrieve_mode="ALL",
+            main_retrieval_query="question",
+            alternate_queries=[],
+            flow_translation_source_query="question",
+        )
+
+        messages = [
+            call.args[2]
+            for call in session.pretty.write.call_args_list
+            if call.args[1] == "Session (local retrieval)"
+        ]
+        assert "retrieval_queries_used = ['question']" in messages
+        assert any(
+            message.startswith("original_language_retrieval_leg_reason = ")
+            for message in messages
+        )
+        assert not any("<not found>" in message for message in messages)
+
     @pytest.mark.parametrize(
         ("flow_flag", "docs_field"),
         [
-            ("_flow_enable_vector_retriever", "vector_docs"),
-            ("_flow_enable_bm25_retriever", "bm25_docs"),
-            ("_flow_enable_graph_retriever", "graph_docs"),
-            ("_flow_enable_regex_retriever", "regex_docs"),
+            ("flow_enable_vector_retriever", "vector_docs"),
+            ("flow_enable_bm25_retriever", "bm25_docs"),
+            ("flow_enable_graph_retriever", "graph_docs"),
+            ("flow_enable_regex_retriever", "regex_docs"),
         ],
     )
     def test_disabled_flow_retriever_contributes_no_docs(
@@ -2063,14 +2415,14 @@ class TestLocalRetrievalOrchestration:
         host = LocalHostStub(use_guardrail=False)
         session = LocalSessionStub()
         orchestrator = Orchestrator(host)
-        setattr(orchestrator, flow_flag, False)
+        setattr(orchestrator.localRetrievalPipeline, flow_flag, False)
 
-        local_docs = orchestrator._run_local_docs_stage(
+        local_docs = orchestrator.localRetrievalPipeline.run_local_docs_stage(
             session,
             retrieve_mode="ALL",
-            bm25_query="question",
+            main_retrieval_query="question",
             alternate_queries=[],
-            orig_translated_query_en="question",
+            flow_translation_source_query="question",
             resolved_guardrail=GuardrailInputs("question", "", False),
         )
 
@@ -2086,12 +2438,12 @@ class TestLocalRetrievalOrchestration:
         host = LocalHostStub(use_guardrail=False)
         orchestrator = Orchestrator(host)
         for flow_flag in (
-            "_flow_enable_vector_retriever",
-            "_flow_enable_bm25_retriever",
-            "_flow_enable_graph_retriever",
-            "_flow_enable_regex_retriever",
+            "flow_enable_vector_retriever",
+            "flow_enable_bm25_retriever",
+            "flow_enable_graph_retriever",
+            "flow_enable_regex_retriever",
         ):
-            setattr(orchestrator, flow_flag, False)
+            setattr(orchestrator.localRetrievalPipeline, flow_flag, False)
 
         class _NoPathsRag:
             @staticmethod
@@ -2099,12 +2451,12 @@ class TestLocalRetrievalOrchestration:
                 return "", ""
 
             def retrieve(self, _session: Any) -> tuple[str, int]:
-                local_docs = orchestrator._run_local_docs_stage(
+                local_docs = orchestrator.localRetrievalPipeline.run_local_docs_stage(
                     LocalSessionStub(),
                     retrieve_mode="ALL",
-                    bm25_query="question",
+                    main_retrieval_query="question",
                     alternate_queries=[],
-                    orig_translated_query_en="question",
+                    flow_translation_source_query="question",
                     resolved_guardrail=GuardrailInputs("question", "", False),
                 )
                 assert local_docs.vector_docs == []
@@ -2117,20 +2469,24 @@ class TestLocalRetrievalOrchestration:
         chatter.is_streaming = False
         chatter.rag = _NoPathsRag()
         chatter.prompt = "{context}\n{input}"
-        chatter.cfg = SimpleNamespace(
-            get_str=lambda key, *_args: "RAGChat" if key == "_FRIENDLY_NAME" else "",
-            get=lambda key, default=None: (
-                120 if key == "TERMINAL_LINE_SIZE" else default
-            ),
-        )
+
+        def get_str(key: str, *_args: Any) -> str:
+            return "RAGChat" if key == "_FRIENDLY_NAME" else ""
+
+        def get(key: str, default: Any = None) -> Any:
+            return 120 if key == "TERMINAL_LINE_SIZE" else default
+
+        chatter.cfg = SimpleNamespace(get_str=get_str, get=get)
         chatter.pretty.write = MagicMock()
         chatter.print_llm_answer = MagicMock()
         chatter.confidence_logger.flush_turn_csv = MagicMock()
         chatter.llmCaller.call_llm = MagicMock()
         chatter._build_query_notice.return_value = ""
-        chatter._handle_no_results.side_effect = (
-            lambda *args: Chatter._handle_no_results(chatter, *args)
-        )
+
+        def handle_no_results(*args: Any) -> Any:
+            return Chatter._handle_no_results(chatter, *args)
+
+        chatter._handle_no_results.side_effect = handle_no_results
         session = SimpleNamespace(
             query="question",
             retrieve_mode="ALL",
@@ -2160,9 +2516,9 @@ class TestLocalRetrievalOrchestration:
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="BM25",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q1",
+                flow_translation_source_query="Q1",
             )
         )
 
@@ -2177,8 +2533,8 @@ class TestLocalRetrievalOrchestration:
         )
         assert host.indexed_stage_labels == [["BM25"]]
         assert host.last_store_args == (2, 3)
-        assert session.retrieval_top_k_orig_query_en == 2
-        assert session.retrieval_top_k_post_rewrite_query_en == 3
+        assert session.guardrail_retrieval_hit_count == 2
+        assert session.main_retrieval_hit_count == 3
 
     def test_run_local_retrievers_skips_guardrail_store_when_inactive(self) -> None:
         host = LocalHostStub(use_guardrail=False)
@@ -2189,9 +2545,9 @@ class TestLocalRetrievalOrchestration:
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="BM25",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q2",
+                flow_translation_source_query="Q2",
             )
         )
 
@@ -2206,8 +2562,8 @@ class TestLocalRetrievalOrchestration:
         )
         assert host.indexed_stage_labels == [["BM25"]]
         assert host.last_store_args is None
-        assert session.retrieval_top_k_orig_query_en is None
-        assert session.retrieval_top_k_post_rewrite_query_en is None
+        assert session.guardrail_retrieval_hit_count is None
+        assert session.main_retrieval_hit_count is None
 
     def test_run_local_retrievers_splits_indexed_stages(self) -> None:
         host = LocalHostStub(
@@ -2221,9 +2577,9 @@ class TestLocalRetrievalOrchestration:
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q2",
+                flow_translation_source_query="Q2",
             )
         )
 
@@ -2238,6 +2594,21 @@ class TestLocalRetrievalOrchestration:
             {"FileName": "A.txt", "Language": "en"},
         ]
 
+    def test_local_pipeline_exposes_fresh_rerank_queries_per_orchestrator(self) -> None:
+        first = Orchestrator(LocalHostStub(use_guardrail=False))
+        second = Orchestrator(LocalHostStub(use_guardrail=False))
+
+        for query in ("first query", "second query"):
+            first.run_local_retrievers(
+                LocalSessionStub(),
+                retrieve_mode="ALL",
+                main_retrieval_query=query,
+                alternate_queries=[],
+                flow_translation_source_query=query,
+            )
+            assert first.rerank_language_queries == [{"language": "en", "query": query}]
+            assert second.rerank_language_queries == []
+
     def test_run_local_retrievers_routes_calls_through_stage_seams(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -2251,18 +2622,23 @@ class TestLocalRetrievalOrchestration:
 
         bm25_stage_labels_seen: list[list[str]] = []
         graph_regex_stage_labels_seen: list[list[str]] = []
+        iteration_groups: list[list[IndexedStageIteration]] = []
 
-        original_indexed_stage_group = orchestrator._run_indexed_stage_group
+        original_indexed_stage_group = (
+            orchestrator.indexedStageDispatcher.run_stage_group
+        )
 
         def _wrapped_indexed_stage_group(
             mySession: LocalSessionStub,
             *,
-            stage_invocations: list[Any],
+            stage_iterations: list[IndexedStageIteration],
             specs: list[tuple[str, bool, float, Any, int, Any]],
             use_guardrail: bool,
             dispatch_per_spec: bool,
+            suppress_dispatch_trace: bool,
         ) -> tuple[dict[str, list[Any]], int, int]:
-            _ = (mySession, stage_invocations, use_guardrail)
+            _ = (mySession, stage_iterations, use_guardrail)
+            iteration_groups.append(stage_iterations)
             labels = [spec[0] for spec in specs]
             if dispatch_per_spec:
                 graph_regex_stage_labels_seen.append(labels)
@@ -2270,15 +2646,16 @@ class TestLocalRetrievalOrchestration:
                 bm25_stage_labels_seen.append(labels)
             return original_indexed_stage_group(
                 mySession,
-                stage_invocations=stage_invocations,
+                stage_iterations=stage_iterations,
                 specs=specs,
                 use_guardrail=use_guardrail,
                 dispatch_per_spec=dispatch_per_spec,
+                suppress_dispatch_trace=suppress_dispatch_trace,
             )
 
         monkeypatch.setattr(
-            orchestrator,
-            "_run_indexed_stage_group",
+            orchestrator.indexedStageDispatcher,
+            "run_stage_group",
             _wrapped_indexed_stage_group,
         )
 
@@ -2286,9 +2663,9 @@ class TestLocalRetrievalOrchestration:
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q2",
+                flow_translation_source_query="Q2",
             )
         )
 
@@ -2298,8 +2675,9 @@ class TestLocalRetrievalOrchestration:
         assert regex_docs == ["r1"]
         assert bm25_stage_labels_seen == [["BM25"]]
         assert graph_regex_stage_labels_seen == [["Graph", "Regex"]]
+        assert iteration_groups[0] is iteration_groups[1]
 
-    def test_run_local_retrievers_bm25_stage_uses_invocation_planner(
+    def test_run_local_retrievers_bm25_stage_uses_shared_indexed_plan(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -2307,46 +2685,41 @@ class TestLocalRetrievalOrchestration:
         session = LocalSessionStub()
         orchestrator = Orchestrator(host)
 
-        class _Invocation:
-            def __init__(
-                self,
-                file_filter: dict[str, Any] | None,
-                primary_query: str,
-                guardrail_query: str,
-            ) -> None:
-                self.file_filter = file_filter
-                self.primary_query = primary_query
-                self.guardrail_query = guardrail_query
-
-        def _fake_bm25_stage_invocation(
+        def _fake_indexed_stage_iterations(
             mySession: LocalSessionStub,
             *,
             file_filter: dict[str, Any] | None,
-            primary_query: str,
-            guardrail_query: str,
-        ) -> Any:
-            _ = (mySession, file_filter, primary_query, guardrail_query)
+            main_retrieval_query: str,
+            secondary_guardrail_query: str,
+        ) -> list[IndexedStageIteration]:
+            _ = (
+                mySession,
+                file_filter,
+                main_retrieval_query,
+                secondary_guardrail_query,
+            )
             return [
-                _Invocation(
+                IndexedStageIteration(
+                    None,
                     {"FileName": "B.txt"},
-                    "Q2|bm25",
-                    "Q1|bm25",
+                    "Q2|indexed",
+                    "Q1|indexed",
                 )
             ]
 
         monkeypatch.setattr(
-            orchestrator,
-            "_bm25_stage_invocations",
-            _fake_bm25_stage_invocation,
+            orchestrator.indexedRetrievalPlanner,
+            "indexed_stage_iterations",
+            _fake_indexed_stage_iterations,
         )
 
         vector_docs, bm25_docs, graph_docs, regex_docs = (
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="BM25",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q1",
+                flow_translation_source_query="Q1",
             )
         )
 
@@ -2356,8 +2729,8 @@ class TestLocalRetrievalOrchestration:
         assert regex_docs == []
         assert host.indexed_stage_labels == [["BM25"]]
         assert host.run_indexed_file_filters == [{"FileName": "B.txt"}]
-        assert host.run_indexed_primary_queries == ["Q2|bm25"]
-        assert host.run_indexed_guardrail_queries == ["Q1|bm25"]
+        assert host.run_indexed_primary_queries == ["Q2|indexed"]
+        assert host.run_indexed_guardrail_queries == ["Q1|indexed"]
 
     def test_run_local_retrievers_routes_through_indexed_stage_seam(
         self,
@@ -2377,15 +2750,15 @@ class TestLocalRetrievalOrchestration:
                 self.bm25_docs = ["bX"]
                 self.graph_docs = ["gX"]
                 self.regex_docs = ["rX"]
-                self.top_k_orig_query_en = 4
-                self.top_k_post_rewrite_query_en = 7
+                self.guardrail_retrieval_hit_count = 4
+                self.main_retrieval_hit_count = 7
 
         def _fake_run_indexed_retrieval_stages(
             mySession: LocalSessionStub,
             *,
             indexed_specs: list[tuple[str, bool, float, Any, int, Any]],
-            primary_query: str,
-            guardrail_query: str,
+            main_retrieval_query: str,
+            secondary_guardrail_query: str,
             use_guardrail: bool,
             file_filter: dict[str, Any] | None,
         ) -> Any:
@@ -2393,15 +2766,15 @@ class TestLocalRetrievalOrchestration:
             captured_args = (
                 mySession,
                 [spec[0] for spec in indexed_specs],
-                primary_query,
-                guardrail_query,
+                main_retrieval_query,
+                secondary_guardrail_query,
                 use_guardrail,
                 file_filter,
             )
             return _IndexedResult()
 
         monkeypatch.setattr(
-            orchestrator,
+            orchestrator.indexedRetrievalExecutor,
             "_run_indexed_retrieval_stages",
             _fake_run_indexed_retrieval_stages,
         )
@@ -2410,9 +2783,9 @@ class TestLocalRetrievalOrchestration:
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q1",
+                flow_translation_source_query="Q1",
             )
         )
 
@@ -2445,23 +2818,23 @@ class TestLocalRetrievalOrchestration:
         class _VectorResult:
             def __init__(self) -> None:
                 self.vector_docs = ["vX"]
-                self.top_k_orig_query_en = 2
-                self.top_k_post_rewrite_query_en = 5
+                self.guardrail_retrieval_hit_count = 2
+                self.main_retrieval_hit_count = 5
 
         class _IndexedResult:
             def __init__(self) -> None:
                 self.bm25_docs = ["bX"]
                 self.graph_docs: list[Any] = []
                 self.regex_docs: list[Any] = []
-                self.top_k_orig_query_en = 3
-                self.top_k_post_rewrite_query_en = 4
+                self.guardrail_retrieval_hit_count = 3
+                self.main_retrieval_hit_count = 4
 
         def _fake_run_vector_stage(
             mySession: LocalSessionStub,
             *,
             vector_enabled: bool,
-            primary_query: str,
-            guardrail_query: str,
+            main_retrieval_query: str,
+            secondary_guardrail_query: str,
             use_guardrail: bool,
             alternate_queries: list[str],
         ) -> Any:
@@ -2469,8 +2842,8 @@ class TestLocalRetrievalOrchestration:
             captured_vector_args = (
                 mySession,
                 vector_enabled,
-                primary_query,
-                guardrail_query,
+                main_retrieval_query,
+                secondary_guardrail_query,
                 use_guardrail,
                 list(alternate_queries),
             )
@@ -2480,28 +2853,28 @@ class TestLocalRetrievalOrchestration:
             mySession: LocalSessionStub,
             *,
             indexed_specs: list[tuple[str, bool, float, Any, int, Any]],
-            primary_query: str,
-            guardrail_query: str,
+            main_retrieval_query: str,
+            secondary_guardrail_query: str,
             use_guardrail: bool,
             file_filter: dict[str, Any] | None,
         ) -> Any:
             _ = (
                 mySession,
                 indexed_specs,
-                primary_query,
-                guardrail_query,
+                main_retrieval_query,
+                secondary_guardrail_query,
                 use_guardrail,
                 file_filter,
             )
             return _IndexedResult()
 
         monkeypatch.setattr(
-            orchestrator,
+            orchestrator.localRetrievalPipeline,
             "_run_vector_stage",
             _fake_run_vector_stage,
         )
         monkeypatch.setattr(
-            orchestrator,
+            orchestrator.indexedRetrievalExecutor,
             "_run_indexed_retrieval_stages",
             _fake_run_indexed_retrieval_stages,
         )
@@ -2510,9 +2883,9 @@ class TestLocalRetrievalOrchestration:
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=["ALT1"],
-                orig_translated_query_en="Q1",
+                flow_translation_source_query="Q1",
             )
         )
 
@@ -2548,8 +2921,8 @@ class TestLocalRetrievalOrchestration:
                 self.bm25_enabled = True
                 self.graph_enabled = True
                 self.regex_enabled = True
-                self.primary_query = "Q2"
-                self.guardrail_query = "Q1"
+                self.main_retrieval_query = "Q2"
+                self.secondary_guardrail_query = "Q1"
                 self.use_guardrail = True
                 self.alternate_queries = ["ALT1", "ALT2"]
                 self.file_filter = {"FileName": "A.txt"}
@@ -2566,24 +2939,24 @@ class TestLocalRetrievalOrchestration:
                         "regex_docs": ["rZ"],
                     },
                 )()
-                self.top_k_orig_query_en = 6
-                self.top_k_post_rewrite_query_en = 8
+                self.guardrail_retrieval_hit_count = 6
+                self.main_retrieval_hit_count = 8
 
         def _fake_resolve_local_stage_inputs(
             mySession: LocalSessionStub,
             *,
             retrieve_mode: str,
-            bm25_query: str,
+            main_retrieval_query: str,
             alternate_queries: list[str],
-            orig_translated_query_en: str,
+            flow_translation_source_query: str,
             resolved_guardrail: Any | None,
         ) -> Any:
             _ = (
                 mySession,
                 retrieve_mode,
-                bm25_query,
+                main_retrieval_query,
                 alternate_queries,
-                orig_translated_query_en,
+                flow_translation_source_query,
                 resolved_guardrail,
             )
             return _LocalInputs()
@@ -2599,12 +2972,12 @@ class TestLocalRetrievalOrchestration:
             return LocalStageResult()
 
         monkeypatch.setattr(
-            orchestrator,
+            orchestrator.localRetrievalPipeline,
             "_resolve_local_stage_inputs",
             _fake_resolve_local_stage_inputs,
         )
         monkeypatch.setattr(
-            orchestrator,
+            orchestrator.localRetrievalPipeline,
             "_run_local_retrieval_stages",
             _fake_run_local_retrieval_stages,
         )
@@ -2613,9 +2986,9 @@ class TestLocalRetrievalOrchestration:
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=["ALT1", "ALT2"],
-                orig_translated_query_en="Q1",
+                flow_translation_source_query="Q1",
             )
         )
 
@@ -2628,8 +3001,8 @@ class TestLocalRetrievalOrchestration:
         assert captured_local_stage_inputs.bm25_enabled is True
         assert captured_local_stage_inputs.graph_enabled is True
         assert captured_local_stage_inputs.regex_enabled is True
-        assert captured_local_stage_inputs.primary_query == "Q2"
-        assert captured_local_stage_inputs.guardrail_query == "Q1"
+        assert captured_local_stage_inputs.main_retrieval_query == "Q2"
+        assert captured_local_stage_inputs.secondary_guardrail_query == "Q1"
         assert captured_local_stage_inputs.use_guardrail is True
         assert captured_local_stage_inputs.alternate_queries == ["ALT1", "ALT2"]
         assert captured_local_stage_inputs.file_filter == {"FileName": "A.txt"}
@@ -2656,25 +3029,25 @@ class TestLocalRetrievalOrchestration:
             mySession: LocalSessionStub,
             *,
             retrieve_mode: str,
-            bm25_query: str,
+            main_retrieval_query: str,
             alternate_queries: list[str],
-            orig_translated_query_en: str,
+            flow_translation_source_query: str,
             resolved_guardrail: Any | None,
         ) -> Any:
             nonlocal captured_args
             captured_args = (
                 mySession,
                 retrieve_mode,
-                bm25_query,
+                main_retrieval_query,
                 list(alternate_queries),
-                orig_translated_query_en,
+                flow_translation_source_query,
                 resolved_guardrail,
             )
             return _Docs()
 
         monkeypatch.setattr(
-            orchestrator,
-            "_run_local_docs_stage",
+            orchestrator.localRetrievalPipeline,
+            "run_local_docs_stage",
             _fake_run_local_docs_stage,
         )
 
@@ -2682,9 +3055,9 @@ class TestLocalRetrievalOrchestration:
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=["ALT1"],
-                orig_translated_query_en="Q1",
+                flow_translation_source_query="Q1",
             )
         )
 
@@ -2716,8 +3089,8 @@ class TestLocalRetrievalOrchestration:
                 self.bm25_enabled = True
                 self.graph_enabled = True
                 self.regex_enabled = True
-                self.primary_query = "Q2"
-                self.guardrail_query = "Q1"
+                self.main_retrieval_query = "Q2"
+                self.secondary_guardrail_query = "Q1"
                 self.use_guardrail = True
                 self.alternate_queries = []
                 self.file_filter = {"FileName": "A.txt"}
@@ -2734,24 +3107,24 @@ class TestLocalRetrievalOrchestration:
                         "regex_docs": ["rY"],
                     },
                 )()
-                self.top_k_orig_query_en = 11
-                self.top_k_post_rewrite_query_en = 13
+                self.guardrail_retrieval_hit_count = 11
+                self.main_retrieval_hit_count = 13
 
         def _fake_resolve_local_stage_inputs(
             mySession: LocalSessionStub,
             *,
             retrieve_mode: str,
-            bm25_query: str,
+            main_retrieval_query: str,
             alternate_queries: list[str],
-            orig_translated_query_en: str,
+            flow_translation_source_query: str,
             resolved_guardrail: Any | None,
         ) -> Any:
             _ = (
                 mySession,
                 retrieve_mode,
-                bm25_query,
+                main_retrieval_query,
                 alternate_queries,
-                orig_translated_query_en,
+                flow_translation_source_query,
                 resolved_guardrail,
             )
             return _LocalInputs()
@@ -2768,39 +3141,39 @@ class TestLocalRetrievalOrchestration:
             mySession: LocalSessionStub,
             *,
             use_guardrail: bool,
-            top_k_orig_query_en: int,
-            top_k_post_rewrite_query_en: int,
+            guardrail_retrieval_hit_count: int,
+            main_retrieval_hit_count: int,
         ) -> None:
             nonlocal captured_guardrail_store
             captured_guardrail_store = (
                 mySession,
                 use_guardrail,
-                top_k_orig_query_en,
-                top_k_post_rewrite_query_en,
+                guardrail_retrieval_hit_count,
+                main_retrieval_hit_count,
             )
 
         monkeypatch.setattr(
-            orchestrator,
+            orchestrator.localRetrievalPipeline,
             "_resolve_local_stage_inputs",
             _fake_resolve_local_stage_inputs,
         )
         monkeypatch.setattr(
-            orchestrator,
+            orchestrator.localRetrievalPipeline,
             "_run_local_retrieval_stages",
             _fake_run_local_retrieval_stages,
         )
         monkeypatch.setattr(
-            orchestrator,
-            "_store_guardrail_topk_if_enabled",
+            orchestrator.localRetrievalPipeline,
+            "_store_guardrail_hit_counts_if_enabled",
             _fake_store_guardrail_topk_if_enabled,
         )
 
-        local_docs = orchestrator._run_local_docs_stage(
+        local_docs = orchestrator.localRetrievalPipeline.run_local_docs_stage(
             session,
             retrieve_mode="ALL",
-            bm25_query="Q2",
+            main_retrieval_query="Q2",
             alternate_queries=[],
-            orig_translated_query_en="Q1",
+            flow_translation_source_query="Q1",
             resolved_guardrail=None,
         )
 
@@ -2825,7 +3198,7 @@ class TestLocalRetrievalOrchestration:
         session = LocalSessionStub()
         orchestrator = Orchestrator(host)
 
-        def _fake_graph_regex_stage_filters(
+        def _fake_indexed_stage_filters(
             mySession: LocalSessionStub,
             file_filter: dict[str, Any] | None,
         ) -> list[dict[str, Any] | None]:
@@ -2836,18 +3209,18 @@ class TestLocalRetrievalOrchestration:
             ]
 
         monkeypatch.setattr(
-            orchestrator,
-            "_graph_regex_stage_filters",
-            _fake_graph_regex_stage_filters,
+            orchestrator.indexedRetrievalPlanner,
+            "_indexed_stage_filters",
+            _fake_indexed_stage_filters,
         )
 
         vector_docs, bm25_docs, graph_docs, regex_docs = (
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q2",
+                flow_translation_source_query="Q2",
             )
         )
 
@@ -2883,14 +3256,14 @@ class TestLocalRetrievalOrchestration:
         session = LocalSessionStub()
         orchestrator = Orchestrator(host)
 
-        def _fake_plan_graph_regex_language_buckets(
+        def _fake_plan_indexed_language_buckets(
             mySession: LocalSessionStub,
             file_filter: dict[str, Any] | None,
         ) -> list[str | None]:
             _ = (mySession, file_filter)
             return ["en", "de"]
 
-        def _fake_build_graph_regex_stage_filter(
+        def _fake_build_indexed_stage_filter(
             base_file_filter: dict[str, Any] | None,
             language_bucket: str | None,
         ) -> dict[str, Any] | None:
@@ -2900,23 +3273,23 @@ class TestLocalRetrievalOrchestration:
             return staged_filter or None
 
         monkeypatch.setattr(
-            orchestrator,
-            "_plan_graph_regex_language_buckets",
-            _fake_plan_graph_regex_language_buckets,
+            orchestrator.indexedRetrievalPlanner,
+            "_plan_indexed_language_buckets",
+            _fake_plan_indexed_language_buckets,
         )
         monkeypatch.setattr(
-            orchestrator,
-            "_build_graph_regex_stage_filter",
-            _fake_build_graph_regex_stage_filter,
+            orchestrator.indexedRetrievalPlanner,
+            "build_indexed_stage_filter",
+            _fake_build_indexed_stage_filter,
         )
 
         vector_docs, bm25_docs, graph_docs, regex_docs = (
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q2",
+                flow_translation_source_query="Q2",
             )
         )
 
@@ -2941,7 +3314,7 @@ class TestLocalRetrievalOrchestration:
             {"FileName": "A.txt", "Language": "de"},
         ]
 
-    def test_graph_regex_stage_iterations_plans_filters_and_shaped_queries(
+    def test_indexed_stage_iterations_plans_filters_and_shaped_queries(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -2951,50 +3324,50 @@ class TestLocalRetrievalOrchestration:
         )
         session = LocalSessionStub()
         orchestrator = Orchestrator(host)
-        orchestrator._indexed_alternate_queries = ["ALT1", "ALT2"]
+        orchestrator.indexedStageState.alternate_queries = ["ALT1", "ALT2"]
 
         stage_filters = [
             {"FileName": "A.txt", "Language": "de"},
             {"FileName": "A.txt", "Language": "en"},
         ]
 
-        def _fake_graph_regex_stage_filters(
+        def _fake_indexed_stage_filters(
             mySession: LocalSessionStub,
             file_filter: dict[str, Any] | None,
         ) -> list[dict[str, Any] | None]:
             _ = (mySession, file_filter)
             return list(stage_filters)
 
-        def _fake_shape_graph_regex_stage_queries(
+        def _fake_shape_indexed_stage_queries(
             mySession: LocalSessionStub,
             *,
             language_bucket: str | None,
-            primary_query: str,
-            guardrail_query: str,
+            main_retrieval_query: str,
+            secondary_guardrail_query: str,
         ) -> tuple[str, str]:
             _ = mySession
             suffix = language_bucket or "none"
             return (
-                f"{primary_query}|{suffix}",
-                f"{guardrail_query}|{suffix}",
+                f"{main_retrieval_query}|{suffix}",
+                f"{secondary_guardrail_query}|{suffix}",
             )
 
         monkeypatch.setattr(
-            orchestrator,
-            "_graph_regex_stage_filters",
-            _fake_graph_regex_stage_filters,
+            orchestrator.indexedRetrievalPlanner,
+            "_indexed_stage_filters",
+            _fake_indexed_stage_filters,
         )
         monkeypatch.setattr(
-            orchestrator,
-            "_shape_graph_regex_stage_queries",
-            _fake_shape_graph_regex_stage_queries,
+            orchestrator.indexedRetrievalPlanner,
+            "_shape_indexed_stage_queries",
+            _fake_shape_indexed_stage_queries,
         )
 
-        iterations = orchestrator._graph_regex_stage_iterations(
+        iterations = orchestrator.indexedRetrievalPlanner.indexed_stage_iterations(
             session,
             file_filter={"FileName": "A.txt"},
-            primary_query="Q2",
-            guardrail_query="Q1",
+            main_retrieval_query="Q2",
+            secondary_guardrail_query="Q1",
         )
 
         assert [it.language_bucket for it in iterations] == [
@@ -3013,7 +3386,7 @@ class TestLocalRetrievalOrchestration:
             stage_filters[1],
             stage_filters[1],
         ]
-        assert [it.primary_query for it in iterations] == [
+        assert [it.main_retrieval_query for it in iterations] == [
             "Q2|de",
             "ALT1|de",
             "ALT2|de",
@@ -3021,7 +3394,7 @@ class TestLocalRetrievalOrchestration:
             "ALT1|en",
             "ALT2|en",
         ]
-        assert [it.guardrail_query for it in iterations] == [
+        assert [it.secondary_guardrail_query for it in iterations] == [
             "Q1|de",
             "",
             "",
@@ -3038,9 +3411,13 @@ class TestLocalRetrievalOrchestration:
         ]
         assert len(status_messages) == 2
         assert "flow=N/A language=de" in status_messages[0]
-        assert "primary_query source=REWRITTEN_QUERY lang=en->de" in status_messages[0]
         assert (
-            "guardrail_query source=TRANSLATED_QUERY lang=en->de" in status_messages[0]
+            "main_retrieval_query source=REWRITTEN_QUERY lang=en->de"
+            in status_messages[0]
+        )
+        assert (
+            "secondary_guardrail_query source=TRANSLATED_QUERY lang=en->de"
+            in status_messages[0]
         )
         assert "original='Q1'" in status_messages[0]
         assert "staged='Q1|de'" in status_messages[0]
@@ -3059,14 +3436,14 @@ class TestLocalRetrievalOrchestration:
             mySession=LocalSessionStub(),
             flow_name="NATIVE_ALL",
             target_language="de",
-            primary_query_source="REWRITTEN_QUERY",
+            main_retrieval_query_source="REWRITTEN_QUERY",
             primary_source_language="en",
             was_translated=True,
-            primary_query="describe the device",
+            main_retrieval_query="describe the device",
             stage_primary_query="Gerät beschreiben",
-            guardrail_query_source="TRANSLATED_QUERY",
+            secondary_guardrail_query_source="TRANSLATED_QUERY",
             guardrail_source_language="en",
-            guardrail_query="",
+            secondary_guardrail_query="",
             stage_guardrail_query="",
             guardrail_disabled_reason="disabled_by_flow",
             indexed_shaping_enabled=True,
@@ -3080,7 +3457,9 @@ class TestLocalRetrievalOrchestration:
             and "idx_stage flow=" in str(call[0][2])
         )
         assert "flow=NATIVE_ALL language=de" in message
-        assert "guardrail_query source=TRANSLATED_QUERY lang=en->de" in message
+        assert (
+            "secondary_guardrail_query source=TRANSLATED_QUERY lang=en->de" in message
+        )
         assert (
             "value=N/A (disabled by flow NATIVE_ALL: guardrail leg is off)" in message
         )
@@ -3096,45 +3475,45 @@ class TestLocalRetrievalOrchestration:
         session = LocalSessionStub()
         orchestrator = Orchestrator(host)
 
-        def _fake_plan_graph_regex_language_buckets(
+        def _fake_plan_indexed_language_buckets(
             mySession: LocalSessionStub,
             file_filter: dict[str, Any] | None,
         ) -> list[str | None]:
             _ = (mySession, file_filter)
             return ["en", "de"]
 
-        def _fake_shape_graph_regex_stage_queries(
+        def _fake_shape_indexed_stage_queries(
             mySession: LocalSessionStub,
             *,
             language_bucket: str | None,
-            primary_query: str,
-            guardrail_query: str,
+            main_retrieval_query: str,
+            secondary_guardrail_query: str,
         ) -> tuple[str, str]:
             _ = mySession
             suffix = language_bucket or "none"
             return (
-                f"{primary_query}|{suffix}",
-                f"{guardrail_query}|{suffix}",
+                f"{main_retrieval_query}|{suffix}",
+                f"{secondary_guardrail_query}|{suffix}",
             )
 
         monkeypatch.setattr(
-            orchestrator,
-            "_plan_graph_regex_language_buckets",
-            _fake_plan_graph_regex_language_buckets,
+            orchestrator.indexedRetrievalPlanner,
+            "_plan_indexed_language_buckets",
+            _fake_plan_indexed_language_buckets,
         )
         monkeypatch.setattr(
-            orchestrator,
-            "_shape_graph_regex_stage_queries",
-            _fake_shape_graph_regex_stage_queries,
+            orchestrator.indexedRetrievalPlanner,
+            "_shape_indexed_stage_queries",
+            _fake_shape_indexed_stage_queries,
         )
 
         vector_docs, bm25_docs, graph_docs, regex_docs = (
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q1",
+                flow_translation_source_query="Q1",
             )
         )
 
@@ -3199,9 +3578,9 @@ class TestLocalRetrievalOrchestration:
         _ = orchestrator.run_local_retrievers(
             session,
             retrieve_mode="ALL",
-            bm25_query="Q2",
+            main_retrieval_query="Q2",
             alternate_queries=[],
-            orig_translated_query_en="Q1",
+            flow_translation_source_query="Q1",
         )
 
         trace_messages = [
@@ -3214,14 +3593,14 @@ class TestLocalRetrievalOrchestration:
             "retrievers='BM25/Graph/Regex'" in message
             and "language: de" in message
             and "query: 'Q2'" in message
-            and "guardrail_query='Q1'" in message
+            and "secondary_guardrail_query='Q1'" in message
             for message in trace_messages
         )
         assert any(
             "retrievers='BM25/Graph/Regex'" in message
             and "language: en" in message
             and "query: 'Q2'" in message
-            and "guardrail_query='Q1'" in message
+            and "secondary_guardrail_query='Q1'" in message
             for message in trace_messages
         )
 
@@ -3240,9 +3619,9 @@ class TestLocalRetrievalOrchestration:
         _ = orchestrator.run_local_retrievers(
             session,
             retrieve_mode="ALL",
-            bm25_query="Q2",
+            main_retrieval_query="Q2",
             alternate_queries=["ALT1", "ALT2"],
-            orig_translated_query_en="Q1",
+            flow_translation_source_query="Q1",
         )
 
         trace_messages = [
@@ -3276,7 +3655,7 @@ class TestLocalRetrievalOrchestration:
         )
         assert session.retrieval_queries_used == ["Q2", "ALT1", "ALT2"]
 
-    def test_shape_graph_regex_stage_queries_translates_non_english_with_argos(
+    def test_shape_indexed_stage_queries_translates_non_english_with_argos(
         self,
     ) -> None:
         host = LocalHostStub(use_guardrail=False)
@@ -3287,11 +3666,11 @@ class TestLocalRetrievalOrchestration:
         orchestrator = Orchestrator(host)
 
         stage_primary_query, stage_guardrail_query = (
-            orchestrator._shape_graph_regex_stage_queries(
+            orchestrator.indexedRetrievalPlanner._shape_indexed_stage_queries(
                 session,
                 language_bucket="de",
-                primary_query="Q2",
-                guardrail_query="Q1",
+                main_retrieval_query="Q2",
+                secondary_guardrail_query="Q1",
             )
         )
 
@@ -3302,7 +3681,7 @@ class TestLocalRetrievalOrchestration:
             ("Q1", "de", "en"),
         ]
 
-    def test_shape_graph_regex_stage_queries_does_not_log_incomplete_query_set(
+    def test_shape_indexed_stage_queries_does_not_log_incomplete_query_set(
         self,
     ) -> None:
         host = LocalHostStub(use_guardrail=False)
@@ -3314,11 +3693,11 @@ class TestLocalRetrievalOrchestration:
         orchestrator = Orchestrator(host)
 
         stage_primary_query, stage_guardrail_query = (
-            orchestrator._shape_graph_regex_stage_queries(
+            orchestrator.indexedRetrievalPlanner._shape_indexed_stage_queries(
                 session,
                 language_bucket="de",
-                primary_query="Q2",
-                guardrail_query="Q1",
+                main_retrieval_query="Q2",
+                secondary_guardrail_query="Q1",
             )
         )
 
@@ -3333,7 +3712,7 @@ class TestLocalRetrievalOrchestration:
             "idx_stage flow=" in message for message in orchestration_messages
         )
 
-    def test_shape_graph_regex_stage_queries_passes_translation_and_synonym_toggles(
+    def test_shape_indexed_stage_queries_passes_translation_and_synonym_toggles(
         self,
     ) -> None:
         class _ToggleHost(LocalHostStub):
@@ -3341,13 +3720,13 @@ class TestLocalRetrievalOrchestration:
                 super().__init__(use_guardrail=False)
                 self.received_flags: list[tuple[bool, bool]] = []
 
-            def _shape_graph_regex_stage_queries(
+            def shape_indexed_stage_queries(
                 self,
                 mySession: LocalSessionStub,
                 *,
                 language_bucket: str | None,
-                primary_query: str,
-                guardrail_query: str,
+                main_retrieval_query: str,
+                secondary_guardrail_query: str,
                 enable_translation: bool = True,
                 enable_synonym_expansion: bool = True,
             ) -> tuple[str, str]:
@@ -3355,20 +3734,20 @@ class TestLocalRetrievalOrchestration:
                 self.received_flags.append(
                     (enable_translation, enable_synonym_expansion)
                 )
-                return primary_query, guardrail_query
+                return main_retrieval_query, secondary_guardrail_query
 
         host = _ToggleHost()
         session = LocalSessionStub()
         orchestrator = Orchestrator(host)
-        orchestrator._flow_enable_indexed_query_translation = False
-        orchestrator._flow_enable_indexed_query_wordnet_expansion = False
+        orchestrator.indexedStageState.enable_translation = False
+        orchestrator.indexedStageState.enable_wordnet_expansion = False
 
         stage_primary_query, stage_guardrail_query = (
-            orchestrator._shape_graph_regex_stage_queries(
+            orchestrator.indexedRetrievalPlanner._shape_indexed_stage_queries(
                 session,
                 language_bucket="de",
-                primary_query="Q2",
-                guardrail_query="Q1",
+                main_retrieval_query="Q2",
+                secondary_guardrail_query="Q1",
             )
         )
 
@@ -3400,9 +3779,9 @@ class TestLocalRetrievalOrchestration:
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q1",
+                flow_translation_source_query="Q1",
             )
         )
 
@@ -3469,13 +3848,13 @@ class TestLocalRetrievalOrchestration:
         def _fake_run_vector_retriever_with_guardrail(
             *,
             mySession: LocalSessionStub,
-            primary_query: str,
-            guardrail_query: str,
+            main_retrieval_query: str,
+            secondary_guardrail_query: str,
             use_guardrail: bool,
             alternate_queries: list[str],
         ) -> VectorStageResult:
-            _ = (mySession, guardrail_query, use_guardrail, alternate_queries)
-            if primary_query == "Schenkung mit Auflage":
+            _ = (mySession, secondary_guardrail_query, use_guardrail, alternate_queries)
+            if main_retrieval_query == "Schenkung mit Auflage":
                 return VectorStageResult([RetrievalDocStub("v-de")], 0, 1, [])
             return VectorStageResult([RetrievalDocStub("v-en")], 0, 1, [])
 
@@ -3483,8 +3862,8 @@ class TestLocalRetrievalOrchestration:
             mySession: LocalSessionStub,
             *,
             indexed_specs: list[tuple[str, bool, float, Any, int, Any]],
-            primary_query: str,
-            guardrail_query: str,
+            main_retrieval_query: str,
+            secondary_guardrail_query: str,
             use_guardrail: bool,
             file_filter: dict[str, Any] | None,
         ) -> tuple[dict[str, list[Any]], int, int]:
@@ -3496,10 +3875,10 @@ class TestLocalRetrievalOrchestration:
             ]
             host.indexed_stage_labels.append(active_labels)
             host.run_indexed_file_filters.append(file_filter)
-            host.run_indexed_primary_queries.append(primary_query)
-            host.run_indexed_guardrail_queries.append(guardrail_query)
+            host.run_indexed_primary_queries.append(main_retrieval_query)
+            host.run_indexed_guardrail_queries.append(secondary_guardrail_query)
 
-            is_native_leg = primary_query == "Schenkung mit Auflage"
+            is_native_leg = main_retrieval_query == "Schenkung mit Auflage"
             docs: dict[str, list[Any]] = {
                 "BM25": [
                     (
@@ -3525,17 +3904,17 @@ class TestLocalRetrievalOrchestration:
             }
             return docs, 0, len(active_labels)
 
-        host._run_vector_retriever_with_guardrail = _fake_run_vector_retriever_with_guardrail  # type: ignore[attr-defined]
-        host._run_indexed_local_retrievers = _fake_run_indexed_local_retrievers  # type: ignore[attr-defined]
+        host.run_vector_retriever_with_guardrail = _fake_run_vector_retriever_with_guardrail  # type: ignore[attr-defined]
+        host.run_indexed_local_retrievers = _fake_run_indexed_local_retrievers  # type: ignore[method-assign]
 
         orchestrator = Orchestrator(host)
         vector_docs, bm25_docs, graph_docs, regex_docs = (
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="ALL",
-                bm25_query="Q2",
+                main_retrieval_query="Q2",
                 alternate_queries=[],
-                orig_translated_query_en="Q2",
+                flow_translation_source_query="Q2",
             )
         )
 
@@ -3552,12 +3931,12 @@ class TestLocalRetrievalOrchestration:
         assert "g-de" in graph_ids
         assert "r-en" in regex_ids
         assert "r-de" in regex_ids
-        assert session.original_query_leg_enabled is True
-        assert session.original_query_leg_language == "de"
-        assert session.original_query_leg_vector_added == 1
-        assert session.original_query_leg_bm25_added == 1
-        assert session.original_query_leg_graph_added == 1
-        assert session.original_query_leg_regex_added == 1
+        assert session.original_language_retrieval_leg_enabled is True
+        assert session.original_language_retrieval_leg_language == "de"
+        assert session.original_language_retrieval_leg_vector_added == 1
+        assert session.original_language_retrieval_leg_bm25_added == 1
+        assert session.original_language_retrieval_leg_graph_added == 1
+        assert session.original_language_retrieval_leg_regex_added == 1
 
         native_stage_calls = [
             (filt, query)
@@ -3583,9 +3962,11 @@ class TestLocalRetrievalOrchestration:
             calls.append(language)
             return "zz"
 
-        host._normalize_language_bucket = _fake_normalize_language_bucket  # type: ignore[attr-defined]
+        host.normalize_language_bucket = _fake_normalize_language_bucket  # type: ignore[attr-defined]
 
-        normalized = orchestrator._normalize_language_bucket("german")
+        normalized = orchestrator.indexedRetrievalPlanner.normalize_language_bucket(
+            "german"
+        )
 
         assert normalized == "zz"
         assert calls == ["german"]
@@ -3597,10 +3978,10 @@ class TestLocalRetrievalOrchestration:
         def fail(language: Any) -> str | None:
             raise ValueError("language normalization failed")
 
-        monkeypatch.setattr(host, "_normalize_language_bucket", fail)
+        monkeypatch.setattr(host, "normalize_language_bucket", fail)
 
         with pytest.raises(ValueError, match="language normalization failed"):
-            orchestrator._normalize_language_bucket("german")
+            orchestrator.indexedRetrievalPlanner.normalize_language_bucket("german")
 
     def test_query_shaping_type_error_is_logged_without_retry(
         self, monkeypatch
@@ -3613,14 +3994,14 @@ class TestLocalRetrievalOrchestration:
             calls.append(kwargs)
             raise TypeError("query shaping failed")
 
-        monkeypatch.setattr(host, "_shape_graph_regex_stage_queries", fail)
+        monkeypatch.setattr(host, "shape_indexed_stage_queries", fail)
 
         with pytest.raises(TypeError, match="query shaping failed"):
-            orchestrator._shape_graph_regex_stage_queries(
+            orchestrator.indexedRetrievalPlanner._shape_indexed_stage_queries(
                 LocalSessionStub(),
                 language_bucket="de",
-                primary_query="animal habitats",
-                guardrail_query="",
+                main_retrieval_query="animal habitats",
+                secondary_guardrail_query="",
             )
 
         assert len(calls) == 1
@@ -3629,7 +4010,35 @@ class TestLocalRetrievalOrchestration:
             for args, _ in host.pretty.calls
         )
 
-    def test_discover_graph_regex_languages_normalizes_from_collection(self) -> None:
+    @pytest.mark.parametrize(
+        ("result", "message"),
+        [
+            (["query", ""], "invalid query pair"),
+            (("query",), "invalid query pair"),
+            ((123, ""), "invalid query text"),
+            ((" ", ""), "invalid query text"),
+        ],
+    )
+    def test_query_shaping_rejects_malformed_results(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        result: Any,
+        message: str,
+    ) -> None:
+        host = LocalHostStub(use_guardrail=False)
+        monkeypatch.setattr(
+            host, "shape_indexed_stage_queries", MagicMock(return_value=result)
+        )
+
+        with pytest.raises(QueryTranslationError, match=message):
+            Orchestrator(host).indexedRetrievalPlanner._shape_indexed_stage_queries(
+                LocalSessionStub(),
+                language_bucket="en",
+                main_retrieval_query="query",
+                secondary_guardrail_query="",
+            )
+
+    def test_discover_indexed_languages_normalizes_from_collection(self) -> None:
         class _CollectionStub:
             def __init__(self) -> None:
                 self.calls: list[dict[str, Any]] = []
@@ -3659,7 +4068,7 @@ class TestLocalRetrievalOrchestration:
         host._shared = _SharedStub()  # type: ignore[attr-defined]
         orchestrator = Orchestrator(host)
 
-        languages = orchestrator._discover_graph_regex_languages(
+        languages = orchestrator.indexedRetrievalPlanner._discover_indexed_languages(
             {"FileName": "A.txt", "Language": "en"}
         )
 
@@ -3671,7 +4080,7 @@ class TestLocalRetrievalOrchestration:
             }
         ]
 
-    def test_plan_graph_regex_language_buckets_honors_explicit_language_filter(
+    def test_plan_indexed_language_buckets_honors_explicit_language_filter(
         self,
     ) -> None:
         class _SharedStub:
@@ -3690,13 +4099,17 @@ class TestLocalRetrievalOrchestration:
         session.current_query_lang = "german"
         orchestrator = Orchestrator(host)
 
-        buckets_plain = orchestrator._plan_graph_regex_language_buckets(
-            session,
-            {"Language": "german", "FileName": "A.txt"},
+        buckets_plain = (
+            orchestrator.indexedRetrievalPlanner._plan_indexed_language_buckets(
+                session,
+                {"Language": "german", "FileName": "A.txt"},
+            )
         )
-        buckets_eq = orchestrator._plan_graph_regex_language_buckets(
-            session,
-            {"Language": {"$eq": "english"}},
+        buckets_eq = (
+            orchestrator.indexedRetrievalPlanner._plan_indexed_language_buckets(
+                session,
+                {"Language": {"$eq": "english"}},
+            )
         )
 
         assert buckets_plain == ["de"]
@@ -3738,17 +4151,21 @@ class TestLocalRetrievalOrchestration:
         host.collection = _CollectionStub()  # type: ignore[assignment]
         orchestrator = Orchestrator(host)
         active_calls: list[None] = []
-        resolve_active = orchestrator._active_configured_language_codes
+        resolve_active = (
+            orchestrator.indexedRetrievalPlanner._active_configured_language_codes
+        )
 
         def count_active() -> set[str]:
             active_calls.append(None)
             return resolve_active()
 
         monkeypatch.setattr(
-            orchestrator, "_active_configured_language_codes", count_active
+            orchestrator.indexedRetrievalPlanner,
+            "_active_configured_language_codes",
+            count_active,
         )
 
-        buckets = orchestrator._plan_graph_regex_language_buckets(
+        buckets = orchestrator.indexedRetrievalPlanner._plan_indexed_language_buckets(
             LocalSessionStub(), file_filter
         )
 
@@ -3756,7 +4173,7 @@ class TestLocalRetrievalOrchestration:
         assert host.collection.where_calls == expected_where
         assert len(active_calls) == 1
 
-    def test_plan_graph_regex_language_buckets_intersects_active_and_present(
+    def test_plan_indexed_language_buckets_intersects_active_and_present(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -3765,26 +4182,26 @@ class TestLocalRetrievalOrchestration:
         session.current_query_lang = "german"
         orchestrator = Orchestrator(host)
 
-        def _fake_discover_graph_regex_languages(
+        def _fake_discover_indexed_languages(
             file_filter: dict[str, Any] | None,
         ) -> list[str]:
             _ = file_filter
             return ["de", "en", "fr"]
 
         monkeypatch.setattr(
-            orchestrator,
-            "_discover_graph_regex_languages",
-            _fake_discover_graph_regex_languages,
+            orchestrator.indexedRetrievalPlanner,
+            "_discover_indexed_languages",
+            _fake_discover_indexed_languages,
         )
 
-        buckets = orchestrator._plan_graph_regex_language_buckets(
+        buckets = orchestrator.indexedRetrievalPlanner._plan_indexed_language_buckets(
             session,
             {"FileName": "A.txt"},
         )
 
         assert buckets == ["de", "en"]
 
-    def test_plan_graph_regex_language_buckets_keeps_non_query_languages(
+    def test_plan_indexed_language_buckets_keeps_non_query_languages(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -3795,32 +4212,32 @@ class TestLocalRetrievalOrchestration:
         session.retrieval_language = "english"
         orchestrator = Orchestrator(host)
 
-        def _fake_discover_graph_regex_languages(
+        def _fake_discover_indexed_languages(
             file_filter: dict[str, Any] | None,
         ) -> list[str]:
             _ = file_filter
             return ["de", "en", "fr"]
 
         monkeypatch.setattr(
-            orchestrator,
-            "_discover_graph_regex_languages",
-            _fake_discover_graph_regex_languages,
+            orchestrator.indexedRetrievalPlanner,
+            "_discover_indexed_languages",
+            _fake_discover_indexed_languages,
         )
 
-        buckets = orchestrator._plan_graph_regex_language_buckets(
+        buckets = orchestrator.indexedRetrievalPlanner._plan_indexed_language_buckets(
             session,
             {"FileName": "A.txt"},
         )
 
         assert buckets == ["en", "de"]
 
-    def test_plan_graph_regex_language_buckets_skips_explicit_not_allowed(self) -> None:
+    def test_plan_indexed_language_buckets_skips_explicit_not_allowed(self) -> None:
         host = LocalHostStub(use_guardrail=False)
         session = LocalSessionStub()
         session.current_query_lang = "french"
         orchestrator = Orchestrator(host)
 
-        buckets = orchestrator._plan_graph_regex_language_buckets(
+        buckets = orchestrator.indexedRetrievalPlanner._plan_indexed_language_buckets(
             session,
             {"Language": "fr", "FileName": "A.txt"},
         )
@@ -3859,8 +4276,12 @@ class TestLocalRetrievalOrchestration:
 
         orchestrator.orchestratorMessages.emit_vector_store_language_status(
             session,
-            vector_store_languages=orchestrator._discover_graph_regex_languages(None),
-            active_codes=sorted(orchestrator._active_configured_language_codes()),
+            vector_store_languages=orchestrator.indexedRetrievalPlanner._discover_indexed_languages(
+                None
+            ),
+            active_codes=sorted(
+                orchestrator.indexedRetrievalPlanner._active_configured_language_codes()
+            ),
         )
 
         assert any(
@@ -3900,8 +4321,12 @@ class TestLocalRetrievalOrchestration:
 
         orchestrator.orchestratorMessages.emit_vector_store_language_status(
             session,
-            vector_store_languages=orchestrator._discover_graph_regex_languages(None),
-            active_codes=sorted(orchestrator._active_configured_language_codes()),
+            vector_store_languages=orchestrator.indexedRetrievalPlanner._discover_indexed_languages(
+                None
+            ),
+            active_codes=sorted(
+                orchestrator.indexedRetrievalPlanner._active_configured_language_codes()
+            ),
         )
 
         assert any(
@@ -3924,12 +4349,14 @@ class TestMultilingualQueryPlan:
         host = LocalHostStub(use_guardrail=False)
         host.collection = _LocalCollectionStub([{"Language": "en"}, {"Language": "de"}])
 
-        def shape(session, *, primary_query, guardrail_query, **kwargs):
-            if primary_query.startswith("bad"):
+        def shape(
+            session, *, main_retrieval_query, secondary_guardrail_query, **kwargs
+        ):
+            if main_retrieval_query.startswith("bad"):
                 raise QueryTranslationError("translation failed")
-            return primary_query, guardrail_query
+            return main_retrieval_query, secondary_guardrail_query
 
-        monkeypatch.setattr(host, "_shape_graph_regex_stage_queries", shape)
+        monkeypatch.setattr(host, "shape_indexed_stage_queries", shape)
         orchestrator = Orchestrator(host)
         session = LocalSessionStub()
         session.debug_level = debug
@@ -3937,7 +4364,7 @@ class TestMultilingualQueryPlan:
             orchestrator.run_local_retrievers(
                 session,
                 retrieve_mode="BM25",
-                bm25_query="original",
+                main_retrieval_query="original",
                 alternate_queries=["bad1", "bad2", "bad3"],
             )
             warnings = [
@@ -3970,7 +4397,7 @@ class TestMultilingualQueryPlan:
         host.cfg = _LocalCfgStub(indexed_settings={"language_detection_limit": limit})
         host.collection = _Collection()
         assert (
-            Orchestrator(host)._discover_graph_regex_languages(
+            Orchestrator(host).indexedRetrievalPlanner._discover_indexed_languages(
                 {"FileName": "A.txt", "Language": "en"}
             )
             == expected
@@ -3989,7 +4416,7 @@ class TestMultilingualQueryPlan:
         host = LocalHostStub(use_guardrail=False)
         host.cfg = _LocalCfgStub(indexed_settings=settings)
         with pytest.raises(ConfigurationError):
-            Orchestrator(host)._indexed_query_settings()
+            Orchestrator(host).indexedRetrievalPlanner._indexed_query_settings()
 
     def test_shares_four_by_four_matrix_across_three_retrievers(
         self, monkeypatch
@@ -4002,21 +4429,26 @@ class TestMultilingualQueryPlan:
         translations = []
 
         def shape(
-            session, *, language_bucket, primary_query, guardrail_query, **kwargs
+            session,
+            *,
+            language_bucket,
+            main_retrieval_query,
+            secondary_guardrail_query,
+            **kwargs,
         ):
             if language_bucket != "de":
-                translations.append((primary_query, language_bucket))
-                return f"{primary_query}|{language_bucket}", ""
-            return primary_query, ""
+                translations.append((main_retrieval_query, language_bucket))
+                return f"{main_retrieval_query}|{language_bucket}", ""
+            return main_retrieval_query, ""
 
-        monkeypatch.setattr(host, "_shape_graph_regex_stage_queries", shape)
+        monkeypatch.setattr(host, "shape_indexed_stage_queries", shape)
         session = LocalSessionStub()
         session.current_query_lang = session.retrieval_language = "de"
         orchestrator = Orchestrator(host)
         orchestrator.run_local_retrievers(
             session,
             retrieve_mode="ALL",
-            bm25_query="original",
+            main_retrieval_query="original",
             alternate_queries=["alt1", "alt2", "alt3"],
         )
         assert len(translations) == 12
@@ -4050,33 +4482,38 @@ class TestMultilingualQueryPlan:
         host.collection = _LocalCollectionStub([{"Language": "en"}, {"Language": "de"}])
 
         def shape(
-            session, *, language_bucket, primary_query, guardrail_query, **kwargs
+            session,
+            *,
+            language_bucket,
+            main_retrieval_query,
+            secondary_guardrail_query,
+            **kwargs,
         ):
             if language_bucket == "de":
                 raise QueryTranslationError("missing en->de")
-            return primary_query, guardrail_query
+            return main_retrieval_query, secondary_guardrail_query
 
-        monkeypatch.setattr(host, "_shape_graph_regex_stage_queries", shape)
+        monkeypatch.setattr(host, "shape_indexed_stage_queries", shape)
         orchestrator = Orchestrator(host)
         arguments = dict(
             retrieve_mode="ALL",
-            bm25_query="original",
+            main_retrieval_query="original",
             alternate_queries=[],
         )
         if policy == "stop":
             with pytest.raises(QueryTranslationError, match="document language 'de'"):
                 orchestrator.run_local_retrievers(LocalSessionStub(), **arguments)
-            assert "_run_vector_retriever_with_guardrail" not in host.calls
+            assert "run_vector_retriever_with_guardrail" not in host.calls
             assert host.run_indexed_primary_queries == []
         else:
             orchestrator.run_local_retrievers(LocalSessionStub(), **arguments)
-            assert "_run_vector_retriever_with_guardrail" in host.calls
+            assert "run_vector_retriever_with_guardrail" in host.calls
             assert all(
                 f is not None and f["Language"] == "en"
                 for f in host.run_indexed_file_filters
             )
             assert any("coverage is incomplete" in str(a) for a, _ in host.pretty.calls)
-        assert orchestrator._prepared_indexed_stage_iterations is None
+        assert orchestrator.indexedStageState.prepared_iterations is None
 
     def test_failed_alternative_does_not_abort_strict_policy(self, monkeypatch) -> None:
         host = LocalHostStub(use_guardrail=False)
@@ -4085,17 +4522,22 @@ class TestMultilingualQueryPlan:
         )
 
         def shape(
-            session, *, language_bucket, primary_query, guardrail_query, **kwargs
+            session,
+            *,
+            language_bucket,
+            main_retrieval_query,
+            secondary_guardrail_query,
+            **kwargs,
         ):
-            if primary_query == "bad":
+            if main_retrieval_query == "bad":
                 raise QueryTranslationError("alternative unavailable")
-            return primary_query, guardrail_query
+            return main_retrieval_query, secondary_guardrail_query
 
-        monkeypatch.setattr(host, "_shape_graph_regex_stage_queries", shape)
+        monkeypatch.setattr(host, "shape_indexed_stage_queries", shape)
         Orchestrator(host).run_local_retrievers(
             LocalSessionStub(),
             retrieve_mode="BM25",
-            bm25_query="original",
+            main_retrieval_query="original",
             alternate_queries=["good", "bad"],
         )
         assert host.run_indexed_primary_queries == ["original", "good"]
@@ -4108,18 +4550,24 @@ class TestMultilingualQueryPlan:
         host = LocalHostStub(use_guardrail=False)
         shaped_queries: list[str] = []
 
-        def shape(session, *, primary_query, guardrail_query, **kwargs):
-            shaped_queries.append(primary_query)
+        def shape(
+            session, *, main_retrieval_query, secondary_guardrail_query, **kwargs
+        ):
+            shaped_queries.append(main_retrieval_query)
             return (
-                "normalized" if primary_query == "original" else "same alternative",
-                guardrail_query,
+                (
+                    "normalized"
+                    if main_retrieval_query == "original"
+                    else "same alternative"
+                ),
+                secondary_guardrail_query,
             )
 
-        monkeypatch.setattr(host, "_shape_graph_regex_stage_queries", shape)
+        monkeypatch.setattr(host, "shape_indexed_stage_queries", shape)
         Orchestrator(host).run_local_retrievers(
             LocalSessionStub(),
             retrieve_mode="BM25",
-            bm25_query="original",
+            main_retrieval_query="original",
             alternate_queries=["ORIGINAL", "first", "second"],
         )
 
@@ -4142,12 +4590,12 @@ class TestMultilingualQueryPlan:
         def shape(*args, **kwargs):
             raise QueryTranslationError("no translator")
 
-        monkeypatch.setattr(host, "_shape_graph_regex_stage_queries", shape)
+        monkeypatch.setattr(host, "shape_indexed_stage_queries", shape)
         with pytest.raises(QueryTranslationError, match="No usable"):
             Orchestrator(host).run_local_retrievers(
                 LocalSessionStub(),
                 retrieve_mode="BM25",
-                bm25_query="original",
+                main_retrieval_query="original",
                 alternate_queries=[],
             )
         assert host.run_indexed_primary_queries == []
@@ -4161,18 +4609,20 @@ class TestMultilingualQueryPlan:
             indexed_settings={"translation_failure_policy": "stop"}
         )
 
-        def shape(session, *, primary_query, guardrail_query, **kwargs):
-            if primary_query == "seed":
+        def shape(
+            session, *, main_retrieval_query, secondary_guardrail_query, **kwargs
+        ):
+            if main_retrieval_query == "seed":
                 raise QueryTranslationError("seed translation failed")
-            return primary_query, guardrail_query
+            return main_retrieval_query, secondary_guardrail_query
 
-        monkeypatch.setattr(host, "_shape_graph_regex_stage_queries", shape)
+        monkeypatch.setattr(host, "shape_indexed_stage_queries", shape)
         Orchestrator(host).run_local_retrievers(
             LocalSessionStub(),
             retrieve_mode="BM25",
-            bm25_query="original",
+            main_retrieval_query="original",
             alternate_queries=[],
-            orig_translated_query_en="seed",
+            flow_translation_source_query="seed",
         )
         assert host.last_run_indexed_args == (
             "original",
@@ -4188,12 +4638,12 @@ class TestMultilingualQueryPlan:
         host.cfg = _LocalCfgStub(
             indexed_settings={"translation_failure_policy": "stop"}
         )
-        original_specs = host._indexed_retriever_specs
+        original_specs = host.indexed_retriever_specs
 
         def specs(*args, **kwargs):
             return [
                 (label, enabled, 0.0, retriever, level, printer)
-                for label, enabled, weight, retriever, level, printer in original_specs(
+                for label, enabled, _weight, retriever, level, printer in original_specs(
                     *args, **kwargs
                 )
             ]
@@ -4201,17 +4651,17 @@ class TestMultilingualQueryPlan:
         def shape(*args, **kwargs):
             pytest.fail("Disabled indexed retrievers must not translate queries")
 
-        monkeypatch.setattr(host, "_indexed_retriever_specs", specs)
-        monkeypatch.setattr(host, "_shape_graph_regex_stage_queries", shape)
+        monkeypatch.setattr(host, "indexed_retriever_specs", specs)
+        monkeypatch.setattr(host, "shape_indexed_stage_queries", shape)
         session = LocalSessionStub()
         session.bm25_weight = session.graph_weight = session.regex_weight = 0.0
         Orchestrator(host).run_local_retrievers(
             session,
             retrieve_mode="ALL",
-            bm25_query="original",
+            main_retrieval_query="original",
             alternate_queries=[],
         )
-        assert "_run_vector_retriever_with_guardrail" in host.calls
+        assert "run_vector_retriever_with_guardrail" in host.calls
         assert host.run_indexed_primary_queries == []
 
     @pytest.mark.parametrize(
@@ -4225,7 +4675,7 @@ class TestMultilingualQueryPlan:
         Orchestrator(host).run_local_retrievers(
             session,
             retrieve_mode="BM25",
-            bm25_query="original",
+            main_retrieval_query="original",
             alternate_queries=["alternative"],
         )
         assert host.run_indexed_primary_queries == (
@@ -4257,33 +4707,58 @@ class TestMultilingualQueryPlan:
             assert "original='original'" in indexed_messages[0]
             assert ("alternative_query='alternative'" in indexed_messages[0]) is enabled
 
+    @pytest.mark.parametrize(
+        ("configured", "override", "expected"),
+        [
+            (True, None, True),
+            (False, None, False),
+            (False, True, True),
+            (True, False, False),
+        ],
+    )
+    def test_indexed_alternative_session_override(
+        self, configured, override, expected
+    ) -> None:
+        host = LocalHostStub(use_guardrail=False)
+        host.cfg = _LocalCfgStub(indexed_settings={"use_alternates": configured})
+        session = LocalSessionStub()
+        session.indexed_queries_alternatives = override
+        Orchestrator(host).run_local_retrievers(
+            session,
+            retrieve_mode="BM25",
+            main_retrieval_query="original",
+            alternate_queries=["alternative"],
+        )
+        assert host.run_indexed_primary_queries == (
+            ["original", "alternative"] if expected else ["original"]
+        )
+
     def test_repeated_alternative_hits_do_not_outvote_original(
         self, monkeypatch
     ) -> None:
-        from Orchestrator.OrchestratorTypes import GraphRegexStageIteration
-
         host = LocalHostStub(use_guardrail=False)
         orchestrator = Orchestrator(host)
         original = RetrievalDocStub("anchor")
 
-        def search(session, *, primary_query, **kwargs):
+        def search(session, *, main_retrieval_query, **kwargs):
             docs = (
                 [original]
-                if primary_query == "original"
+                if main_retrieval_query == "original"
                 else [RetrievalDocStub("alternate")]
             )
             return {"BM25": docs, "Graph": [], "Regex": []}, 0, len(docs)
 
-        monkeypatch.setattr(orchestrator, "_run_indexed_specs_stage", search)
-        docs, _, _ = orchestrator._run_indexed_stage_group(
+        monkeypatch.setattr(orchestrator.indexedStageDispatcher, "run_specs", search)
+        docs, _, _ = orchestrator.indexedStageDispatcher.run_stage_group(
             LocalSessionStub(),
-            stage_invocations=[
-                GraphRegexStageIteration("en", {"Language": "en"}, query, "", index > 0)
+            stage_iterations=[
+                IndexedStageIteration("en", {"Language": "en"}, query, "", index > 0)
                 for index, query in enumerate(["original", "alt1", "alt2", "alt3"])
             ],
             specs=[("BM25", True, 1.0, None, 1000, None)],
             use_guardrail=False,
             dispatch_per_spec=False,
+            suppress_dispatch_trace=False,
         )
         assert [doc.metadata["id"] for doc in docs["BM25"]] == ["anchor", "alternate"]
 
@@ -4333,6 +4808,7 @@ class TestWebRetrievalOrchestration:
     ) -> None:
         monkeypatch.setenv("WEB_SEARCH_MODE", "1")
         d1 = WebDocStub("https://a")
+        d1.metadata["chroma_score"] = 0.9
         d2 = WebDocStub("https://b")
         d3 = WebDocStub("https://c")
         host = WebHostStub(
@@ -4343,6 +4819,14 @@ class TestWebRetrievalOrchestration:
         )
         session = WebSessionStub(web_search=True, query="hedgehog query")
         orchestrator = Orchestrator(host)
+        original_bm25 = host.web_pre_filter.bm25_prefilter
+
+        def mutate_scores(docs, query):
+            for doc in docs:
+                doc.metadata["chroma_score"] = 0.1
+            return original_bm25(docs, query)
+
+        host.web_pre_filter.bm25_prefilter = mutate_scores
 
         docs = orchestrator.run_web_retriever(
             session,
@@ -4351,6 +4835,7 @@ class TestWebRetrievalOrchestration:
         )
 
         assert docs == [d2]
+        assert session.retriever_best_scores["Web"].best == pytest.approx(0.9)
         assert host.web_retriever.calls == [
             ("hedgehog query", 7, False, "original", "Test")
         ]

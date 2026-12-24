@@ -1,10 +1,35 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from Chat.Query.KeywordActionSplitter import KeywordActionSplit
+
+
+@dataclass(frozen=True)
+class RetrieverScoreSummary:
+    """Best native score observed across a retriever's successful searches."""
+
+    best: float | None = None
+    hits: int = 0
+    missing_scores: int = 0
+
+
+@dataclass(frozen=True)
+class FusionSummary:
+    mode: str
+    candidates: int | None
+    after_cap: int
+    best_rrf: float | None = None
+
+
+@dataclass(frozen=True)
+class RerankerSummary:
+    scored: int
+    best_logit: float | None = None
+    mean_top3: float | None = None
+    nonfinite: int = 0
 
 
 @dataclass
@@ -13,8 +38,8 @@ class RetrievalPlan:
     final_query: str
     alternate_queries: list[str]
     retrieve_mode: str
-    bm25_query: str
-    orig_translated_query_en: str
+    main_retrieval_query: str
+    flow_translation_source_query: str
     keyword_action_split: KeywordActionSplit | None = None
 
 
@@ -24,12 +49,14 @@ class LocalDocs:
     bm25_docs: list[Any]
     graph_docs: list[Any]
     regex_docs: list[Any]
+    hyde_docs: list[Any] = field(default_factory=list[Any])
+    hyde_enabled: bool = False
 
 
 @dataclass(frozen=True)
 class GuardrailInputs:
-    primary_query: str
-    guardrail_query: str
+    main_retrieval_query: str
+    secondary_guardrail_query: str
     use_guardrail: bool
 
 
@@ -42,20 +69,36 @@ class OriginalQueryLeg:
 
 
 @dataclass(frozen=True)
-class GraphRegexStageIteration:
+class IndexedStageIteration:
+    """One language-filtered query variant shared by BM25, Graph, and Regex."""
+
     language_bucket: str | None
     file_filter: dict[str, Any] | None
-    primary_query: str
-    guardrail_query: str
+    main_retrieval_query: str
+    secondary_guardrail_query: str
     is_alternate: bool = False
 
 
-@dataclass(frozen=True)
-class Bm25StageInvocation:
-    file_filter: dict[str, Any] | None
-    primary_query: str
-    guardrail_query: str
-    is_alternate: bool = False
+@dataclass
+class IndexedStageState:
+    """Indexed planning settings and temporary state owned by one orchestrator.
+
+    Shares planned language/query iterations, flow switches, and alternate
+    queries between the planner, executor, and local retrieval pipeline.
+    Nested stages restore temporary fields after use; turn-specific settings
+    are refreshed for each retrieval.
+    """
+
+    prepared_iterations: list[IndexedStageIteration] | None = None
+    shape_queries: bool = True
+    suppress_dispatch_trace: bool = False
+    alternate_queries: list[str] = field(default_factory=lambda: [])
+    flow_name: str = "N/A"
+    main_retrieval_query_source: str = "REWRITTEN_QUERY"
+    secondary_guardrail_query_source: str = "TRANSLATED_QUERY"
+    guardrail_enabled: bool = True
+    enable_translation: bool = True
+    enable_wordnet_expansion: bool = True
 
 
 @dataclass(frozen=True)
@@ -63,15 +106,15 @@ class IndexedStageResult:
     bm25_docs: list[Any]
     graph_docs: list[Any]
     regex_docs: list[Any]
-    top_k_orig_query_en: int
-    top_k_post_rewrite_query_en: int
+    guardrail_retrieval_hit_count: int
+    main_retrieval_hit_count: int
 
 
 @dataclass(frozen=True)
 class VectorStageResult:
     vector_docs: list[Any]
-    top_k_orig_query_en: int
-    top_k_post_rewrite_query_en: int
+    guardrail_retrieval_hit_count: int
+    main_retrieval_hit_count: int
     alternate_queries: list[str] | None = None
 
 
@@ -82,31 +125,31 @@ class LocalStageInputs:
     graph_enabled: bool
     regex_enabled: bool
     indexed_query_shaping: bool
-    primary_query: str
-    guardrail_query: str
+    main_retrieval_query: str
+    secondary_guardrail_query: str
     use_guardrail: bool
     alternate_queries: list[str]
     file_filter: dict[str, Any] | None
-    original_query_leg: OriginalQueryLeg
+    original_language_retrieval_leg: OriginalQueryLeg
 
 
 @dataclass(frozen=True)
 class LocalStageResult:
     local_docs: LocalDocs
-    top_k_orig_query_en: int
-    top_k_post_rewrite_query_en: int
+    guardrail_retrieval_hit_count: int
+    main_retrieval_hit_count: int
 
 
 @dataclass(frozen=True)
 class PostGatePipelineInputs:
     flow_name: str
-    primary_query_source: str
-    guardrail_query_source: str
+    main_retrieval_query_source: str
+    secondary_guardrail_query_source: str
     enable_guardrail_leg: bool
     retrieve_mode: str
-    bm25_query: str
+    main_retrieval_query: str
     alternate_queries: list[str]
-    orig_translated_query_en: str
+    flow_translation_source_query: str
     user_query_original: str
     resolved_guardrail: GuardrailInputs
     enable_indexed_query_shaping: bool
@@ -117,6 +160,7 @@ class PostGatePipelineInputs:
     enable_bm25_retriever: bool
     enable_graph_retriever: bool
     enable_regex_retriever: bool
+    enable_hyde_retriever: bool = False
 
 
 @dataclass(frozen=True)
@@ -135,9 +179,8 @@ class StageExecutionGates:
 @dataclass(frozen=True)
 class OrchestrationFlowProfile:
     name: str
-    retrieve_mode_override: str
-    primary_query_source: str
-    guardrail_query_source: str
+    main_retrieval_query_source: str
+    secondary_guardrail_query_source: str
     enable_guardrail_leg: bool
     enable_original_language_vector_leg: bool
     enable_indexed_query_shaping: bool
@@ -155,13 +198,13 @@ class OrchestrationFlowProfile:
     enable_low_recall_rescue: bool
     enable_grounding: bool
     confidence_evaluation: str = "both"
-    # Query the cross-encoder scores against. REWRITTEN_QUERY keeps the legacy
-    # behaviour (mySession.query, i.e. the normalized/rewritten query).
-    rerank_query_source: str = "REWRITTEN_QUERY"
+    # REWRITTEN_QUERY uses the normalized query as the reranking fallback.
+    reranking_query_source: str = "REWRITTEN_QUERY"
     # ENGLISH: normalize the query to English (legacy). NATIVE: keep the query
     # in the user's language through rewrite, retrieval and rerank.
     retrieval_language_mode: str = "ENGLISH"
     enable_keyword_action_splitter: bool = False
+    enable_hyde_retriever: bool = False
     explanation: str = ""
 
 

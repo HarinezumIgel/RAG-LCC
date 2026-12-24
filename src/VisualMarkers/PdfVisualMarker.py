@@ -26,6 +26,7 @@ import re
 from pathlib import Path
 from typing import Any, Sequence
 
+from VisualMarkers.TextMatchHelpers import iter_fragments, tokenize
 from VisualMarkers.VisualMarker import ChunkSnippet, VisualMarker
 
 # Ingestion prefixes are context, not source text to highlight.
@@ -33,11 +34,6 @@ _PAGE_PREFIX_RX = re.compile(
     r"^\s*(?:Page\s+\S+|PDF page \d+)\s*\n+",
     re.IGNORECASE,
 )
-# Minimum length of a fallback line/sentence to bother searching for.
-_MIN_FRAGMENT_LEN = 12
-# Used to normalise text before token comparison.
-_PUNCT_RX = re.compile(r"[^\w\s]")
-
 # Named highlight colours → 6-char hex strings (no '#') as accepted by
 # pypdf's Highlight.highlight_color parameter.
 _NAMED_COLORS: dict[str, str] = {
@@ -319,7 +315,7 @@ def _find_rects(
     rects = _match_word_sequence(words, page_height, text, flat, first_index)
     if rects:
         return rects
-    for fragment in _iter_fragments(text):
+    for fragment in iter_fragments(text):
         rects.extend(
             _match_word_sequence(words, page_height, fragment, flat, first_index)
         )
@@ -336,7 +332,7 @@ def _flatten(words: list[dict[str, Any]]) -> "list[tuple[str, int]]":
     """Flatten page words into ``(token, word_index)`` pairs (one per token)."""
     flat: list[tuple[str, int]] = []
     for wi, w in enumerate(words):
-        for tok in _tokenize(w["text"]):
+        for tok in tokenize(w["text"]):
             flat.append((tok, wi))
     return flat
 
@@ -362,7 +358,7 @@ def _match_token_windows(
     window: int = 4,
 ) -> list[tuple[float, float, float, float]]:
     """Match consecutive ``window``-token slices of *text*, deduping rects."""
-    tokens = _tokenize(text)
+    tokens = tokenize(text)
     if len(tokens) <= window:
         return []
     seen: set[tuple[float, float, float, float]] = set()
@@ -390,7 +386,7 @@ def _match_word_sequence(
     Candidate start positions are looked up via ``first_index`` (positions of the
     first target token) so only plausible windows are compared.
     """
-    target = _tokenize(text)
+    target = tokenize(text)
     if not target:
         return []
     if flat is None:
@@ -446,23 +442,3 @@ def _match_word_sequence(
                     )
             last_end = start + n
     return rects
-
-
-def _tokenize(text: str) -> list[str]:
-    """Lower-case, strip punctuation, split into non-empty tokens."""
-    return _PUNCT_RX.sub(" ", text.lower()).split()
-
-
-def _iter_fragments(text: str):
-    """Yield non-trivial substrings of *text* for the fragment fallback."""
-    seen: set[str] = set()
-    for line in text.splitlines():
-        stripped = line.strip()
-        if len(stripped) >= _MIN_FRAGMENT_LEN and stripped not in seen:
-            seen.add(stripped)
-            yield stripped
-    for sent in re.split(r"(?<=[\.\!\?])\s+", text):
-        stripped = sent.strip()
-        if len(stripped) >= _MIN_FRAGMENT_LEN and stripped not in seen:
-            seen.add(stripped)
-            yield stripped

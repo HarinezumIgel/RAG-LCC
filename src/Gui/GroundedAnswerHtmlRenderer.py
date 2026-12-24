@@ -111,8 +111,22 @@ class GroundedAnswerHtmlRenderer:
         rendered_body = markdown.renderer.render(tokens, markdown.options, {})
         rendered_confidence = ""
         if confidence_separator:
-            confidence_html = MarkdownIt("default", {"html": False}).render(
-                "**Answer confidence:**\n" + confidence_payload
+            confidence_html = (
+                MarkdownIt("default", {"html": False})
+                .enable("table")
+                .render("**Answer confidence:**\n" + confidence_payload)
+            )
+            confidence_html = re.sub(
+                r"(<th(?:\s[^>]*)?>Heuristic metric)&lt;br&gt;"
+                r"(?=\(no answer quality verification\)</th>)",
+                r"\1<br>",
+                confidence_html,
+            )
+            confidence_html = re.sub(
+                r"(<th(?:\s[^>]*)?>Judge: [^\n]*?)&lt;br&gt;"
+                r"(?=\(answer text only\)</th>)",
+                r"\1<br>",
+                confidence_html,
             )
             rendered_confidence = (
                 '<section class="answer-confidence">\n<hr>\n'

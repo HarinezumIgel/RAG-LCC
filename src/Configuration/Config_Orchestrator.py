@@ -18,7 +18,7 @@ INTRODUCTION - the words used in this file
 
 Query sources and rewrite order (what text is sent to a search engine)
 ----------------------------------------------------------------------
-The keys main_query_source, secondary_query_source and rerank_query_source
+The keys main_retrieval_query_source, secondary_guardrail_query_source and reranking_query_source
 select among up to three query sources. Their creation depends on rewrite
 mode, splitting and retrieval language:
 
@@ -46,6 +46,7 @@ ORIGINAL_QUERY
 TRANSLATED_QUERY
     Input to contextual rewriting, translated when English retrieval requires it.
     In salient modes it can already contain deterministic reference resolution.
+    For split requests it is the combined normalized information questions.
 REWRITTEN_QUERY
     The mode-specific result. It can equal TRANSLATED_QUERY when no rewrite runs.
 
@@ -88,11 +89,11 @@ Leg (a single retrieval pass with one query version)
 A *leg* is a retrieval pass with one query source. A turn can use the main,
 secondary and original-language legs; split requests and alternate queries
 may cause additional local searches. Results are combined before reranking:
-  main leg       Uses "main_query_source" and enabled retrievers when retrieval
+  main leg       Uses "main_retrieval_query_source" and enabled retrievers when retrieval
                  passes its gates. Split requests instead run the normalized
                  information questions through the local retrievers.
   secondary leg  Optional safety net ("guardrail").  Runs the same retrievers
-                 again with "secondary_query_source".  Typical use: if the LLM
+                 again with "secondary_guardrail_query_source".  Typical use: if the LLM
                  rewrite drifts away from the question, the un-rewritten
                  TRANSLATED_QUERY may find other chunks. It is skipped when
                  its text is empty or identical to the main query. Split
@@ -112,14 +113,15 @@ The MultiQuery LLM proposes alternate phrasings of the REWRITTEN_QUERY; these
 are not WordNet synonym expansion. With
 "use_vector_alternates" each eligible paraphrase runs as an extra vector search
 inside the main leg. Indexed retrievers use paraphrases too when
-_INDEXED_QUERY["use_alternates"] is True, query shaping is on and the main leg
-uses the REWRITTEN_QUERY. Alternates are suppressed for split requests and when
+_INDEXED_QUERY["use_alternates"] (or its session override
+indexed_queries_alternatives) is True, query shaping is on and the main leg uses
+the REWRITTEN_QUERY. Alternates are suppressed for split requests and when
 deterministic reference resolution records a decision.
 
 After retrieval
 ---------------
 rerank             A cross-encoder re-scores every merged candidate against
-                   "rerank_query_source" and keeps the best ones.
+                   "reranking_query_source" and keeps the best ones.
 low-score fallback If every rerank score is below the threshold, keep the
                    retrieval order instead of returning nothing.
 low-recall rescue  If the reranker keeps too few chunks, add local chunks that
@@ -141,12 +143,10 @@ Text keys:
   ----------------------  ----------------------------------  ----------------
   explanation             nonempty text (optional)            none
   retrieval_language      english | native                    english
-  main_query_source       ORIGINAL_QUERY | TRANSLATED_QUERY   REWRITTEN_QUERY
+  main_retrieval_query_source       ORIGINAL_QUERY | TRANSLATED_QUERY   REWRITTEN_QUERY
                           | REWRITTEN_QUERY
-  secondary_query_source  same three query versions           TRANSLATED_QUERY
-  rerank_query_source     same three query versions           REWRITTEN_QUERY
-  force_retrieve_mode     "" | VECTOR | BM25 | GRAPH | REGEX  "" (none)
-                          | VECTOR_BM25 | ... | ALL | WEB
+  secondary_guardrail_query_source  same three query versions           TRANSLATED_QUERY
+  reranking_query_source     same three query versions           REWRITTEN_QUERY
   confidence_evaluation   off | heuristic | llm | both        both
 
   explanation             Human-readable flow baseline shown at the start of
@@ -154,18 +154,11 @@ Text keys:
                           change actual execution.
   retrieval_language      Language the question is searched in (see
                           "Retrieval language" above).
-  main_query_source       Query version used by the main leg.
-  secondary_query_source  Query version used by the secondary leg.
-  rerank_query_source     Query version the reranker compares chunks with.
+  main_retrieval_query_source       Query version used by the main leg.
+  secondary_guardrail_query_source  Query version used by the secondary leg.
+  reranking_query_source     Query version the reranker compares chunks with.
                           Use ORIGINAL_QUERY only with a multilingual
                           reranker.
-  force_retrieve_mode     "" = use the run_* switches below.  A local mode
-                          (VECTOR, BM25, VECTOR_BM25, ...) additionally
-                          limits the local retrievers to that mode; ALL
-                          does not limit; WEB skips local retrieval (needs
-                          WEB_SEARCH_MODE=1).  Full list:
-                          _ALLOWED_RETRIEVE_MODES in
-                          Config_RAGChat_Strategies.py.
   confidence_evaluation   See "After retrieval".
 
 On/off keys (True / False).  A key that is MISSING counts as True; a
@@ -191,6 +184,7 @@ misspelled key is rejected at startup with a ConfigurationError.
   expand_indexed_queries_with_synonyms add English WordNet synonyms to shaped
                                        BM25/Graph/Regex queries, not vector search
   run_vector                           run the vector retriever
+  run_hyde                             run hypothetical-document retrieval (default False)
   run_bm25                             run the BM25 retriever
   run_graph                            run the graph retriever
   run_regex                            run the regex retriever
@@ -202,7 +196,7 @@ misspelled key is rejected at startup with a ConfigurationError.
 
 The control keys and on/off keys can be overridden for one session:
 CLI  "<key>=value" (on/off keys use their enable_* or friendly names),
-API  request fields (main_query_source, rerank_query_source, ...).
+API  request fields (main_retrieval_query_source, reranking_query_source, ...).
 
 ===============================================================================
 HOW TO EXPERIMENT
@@ -290,6 +284,7 @@ _INDEXED_QUERY: dict[str, str | int | bool] = {
     "translation_failure_policy": "skip_language",
     # True: MultiQuery paraphrases also run against BM25/Graph/Regex (only when
     # the main leg uses REWRITTEN_QUERY and shape_indexed_queries is on).
+    # Session override: indexed_queries_alternatives.
     "use_alternates": True,
 }
 
@@ -325,9 +320,8 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
             "reranking against the rewritten query, fallback, rescue and grounding."
         ),
         "retrieval_language": "native",
-        "force_retrieve_mode": "",
-        "main_query_source": "REWRITTEN_QUERY",
-        "secondary_query_source": "TRANSLATED_QUERY",
+        "main_retrieval_query_source": "REWRITTEN_QUERY",
+        "secondary_guardrail_query_source": "TRANSLATED_QUERY",
         "use_secondary_query": False,
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
@@ -338,11 +332,12 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_keyword_action_splitter": True,
         "use_pronoun_substitution": True,
         "run_vector": True,
+        "run_hyde": False,
         "run_bm25": True,
         "run_graph": True,
         "run_regex": True,
         "run_rerank": True,
-        "rerank_query_source": "REWRITTEN_QUERY",
+        "reranking_query_source": "REWRITTEN_QUERY",
         "run_low_score_fallback": True,
         "run_low_recall_rescue": True,
         "run_grounding": True,
@@ -367,9 +362,8 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
             "the rewritten query, fallback, rescue and grounding."
         ),
         "retrieval_language": "english",
-        "force_retrieve_mode": "",
-        "main_query_source": "REWRITTEN_QUERY",
-        "secondary_query_source": "TRANSLATED_QUERY",
+        "main_retrieval_query_source": "REWRITTEN_QUERY",
+        "secondary_guardrail_query_source": "TRANSLATED_QUERY",
         "use_secondary_query": False,
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
@@ -380,11 +374,12 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_keyword_action_splitter": True,
         "use_pronoun_substitution": True,
         "run_vector": True,
+        "run_hyde": False,
         "run_bm25": True,
         "run_graph": True,
         "run_regex": True,
         "run_rerank": True,
-        "rerank_query_source": "REWRITTEN_QUERY",
+        "reranking_query_source": "REWRITTEN_QUERY",
         "run_low_score_fallback": True,
         "run_low_recall_rescue": True,
         "run_grounding": True,
@@ -410,9 +405,8 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
             "rescue and grounding; WordNet is off."
         ),
         "retrieval_language": "english",
-        "force_retrieve_mode": "",
-        "main_query_source": "REWRITTEN_QUERY",
-        "secondary_query_source": "TRANSLATED_QUERY",
+        "main_retrieval_query_source": "REWRITTEN_QUERY",
+        "secondary_guardrail_query_source": "TRANSLATED_QUERY",
         "use_secondary_query": True,
         "use_original_language_vector": True,
         "shape_indexed_queries": True,
@@ -423,11 +417,12 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_keyword_action_splitter": True,
         "use_pronoun_substitution": True,
         "run_vector": True,
+        "run_hyde": False,
         "run_bm25": True,
         "run_graph": True,
         "run_regex": True,
         "run_rerank": True,
-        "rerank_query_source": "REWRITTEN_QUERY",
+        "reranking_query_source": "REWRITTEN_QUERY",
         "run_low_score_fallback": True,
         "run_low_recall_rescue": True,
         "run_grounding": True,
@@ -450,9 +445,8 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
             "rescue and grounding."
         ),
         "retrieval_language": "english",
-        "force_retrieve_mode": "",
-        "main_query_source": "REWRITTEN_QUERY",
-        "secondary_query_source": "TRANSLATED_QUERY",
+        "main_retrieval_query_source": "REWRITTEN_QUERY",
+        "secondary_guardrail_query_source": "TRANSLATED_QUERY",
         "use_secondary_query": False,
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
@@ -463,11 +457,12 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_keyword_action_splitter": True,
         "use_pronoun_substitution": True,
         "run_vector": True,
+        "run_hyde": False,
         "run_bm25": True,
         "run_graph": True,
         "run_regex": True,
         "run_rerank": True,
-        "rerank_query_source": "REWRITTEN_QUERY",
+        "reranking_query_source": "REWRITTEN_QUERY",
         "run_low_score_fallback": True,
         "run_low_recall_rescue": True,
         "run_grounding": True,
@@ -492,9 +487,8 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
             "and grounding."
         ),
         "retrieval_language": "english",
-        "force_retrieve_mode": "",
-        "main_query_source": "REWRITTEN_QUERY",
-        "secondary_query_source": "TRANSLATED_QUERY",
+        "main_retrieval_query_source": "REWRITTEN_QUERY",
+        "secondary_guardrail_query_source": "TRANSLATED_QUERY",
         "use_secondary_query": False,
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
@@ -505,11 +499,12 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_keyword_action_splitter": True,
         "use_pronoun_substitution": False,
         "run_vector": True,
+        "run_hyde": False,
         "run_bm25": True,
         "run_graph": True,
         "run_regex": True,
         "run_rerank": True,
-        "rerank_query_source": "REWRITTEN_QUERY",
+        "reranking_query_source": "REWRITTEN_QUERY",
         "run_low_score_fallback": True,
         "run_low_recall_rescue": True,
         "run_grounding": True,
@@ -531,9 +526,8 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
             "fallback and low-recall rescue; grounding remains enabled."
         ),
         "retrieval_language": "english",
-        "force_retrieve_mode": "",
-        "main_query_source": "REWRITTEN_QUERY",
-        "secondary_query_source": "TRANSLATED_QUERY",
+        "main_retrieval_query_source": "REWRITTEN_QUERY",
+        "secondary_guardrail_query_source": "TRANSLATED_QUERY",
         "use_secondary_query": False,
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
@@ -544,11 +538,12 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_keyword_action_splitter": True,
         "use_pronoun_substitution": True,
         "run_vector": True,
+        "run_hyde": False,
         "run_bm25": True,
         "run_graph": True,
         "run_regex": True,
         "run_rerank": False,
-        "rerank_query_source": "REWRITTEN_QUERY",
+        "reranking_query_source": "REWRITTEN_QUERY",
         "run_low_score_fallback": False,
         "run_low_recall_rescue": False,
         "run_grounding": True,
@@ -570,9 +565,8 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
             "rescue and grounding are enabled."
         ),
         "retrieval_language": "english",
-        "force_retrieve_mode": "",
-        "main_query_source": "REWRITTEN_QUERY",
-        "secondary_query_source": "TRANSLATED_QUERY",
+        "main_retrieval_query_source": "REWRITTEN_QUERY",
+        "secondary_guardrail_query_source": "TRANSLATED_QUERY",
         "use_secondary_query": False,
         "use_original_language_vector": False,
         "shape_indexed_queries": False,
@@ -582,12 +576,13 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,
         "use_pronoun_substitution": True,
+        "run_hyde": False,
         "run_vector": True,
         "run_bm25": False,
         "run_graph": False,
         "run_regex": False,
         "run_rerank": True,
-        "rerank_query_source": "REWRITTEN_QUERY",
+        "reranking_query_source": "REWRITTEN_QUERY",
         "run_low_score_fallback": True,
         "run_low_recall_rescue": True,
         "run_grounding": True,
@@ -608,9 +603,8 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
             "WordNet or extra legs. Enable reranking, fallback, rescue and grounding."
         ),
         "retrieval_language": "english",
-        "force_retrieve_mode": "",
-        "main_query_source": "REWRITTEN_QUERY",
-        "secondary_query_source": "TRANSLATED_QUERY",
+        "main_retrieval_query_source": "REWRITTEN_QUERY",
+        "secondary_guardrail_query_source": "TRANSLATED_QUERY",
         "use_secondary_query": False,
         "use_original_language_vector": False,
         "shape_indexed_queries": True,
@@ -620,12 +614,13 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,
         "use_pronoun_substitution": True,
+        "run_hyde": False,
         "run_vector": False,
         "run_bm25": True,
         "run_graph": False,
         "run_regex": False,
         "run_rerank": True,
-        "rerank_query_source": "REWRITTEN_QUERY",
+        "reranking_query_source": "REWRITTEN_QUERY",
         "run_low_score_fallback": True,
         "run_low_recall_rescue": True,
         "run_grounding": True,
@@ -636,7 +631,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     # Selects ORIGINAL_QUERY for vector retrieval without alternates; when
     # splitting is enabled local retrieval instead uses normalized split
     # questions. Reranking selects REWRITTEN_QUERY.
-    # Differs from ENGLISH_VECTOR only in main_query_source.
+    # Differs from ENGLISH_VECTOR only in main_retrieval_query_source.
     # =========================================================================
     "ORIGINAL_VECTOR": {
         "explanation": (
@@ -646,9 +641,8 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
             "fallback, rescue and grounding are enabled."
         ),
         "retrieval_language": "english",
-        "force_retrieve_mode": "",
-        "main_query_source": "ORIGINAL_QUERY",
-        "secondary_query_source": "TRANSLATED_QUERY",
+        "main_retrieval_query_source": "ORIGINAL_QUERY",
+        "secondary_guardrail_query_source": "TRANSLATED_QUERY",
         "use_secondary_query": False,
         "use_original_language_vector": False,
         "shape_indexed_queries": False,
@@ -658,12 +652,13 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "use_query_rewrite": True,
         "use_keyword_action_splitter": True,
         "use_pronoun_substitution": True,
+        "run_hyde": False,
         "run_vector": True,
         "run_bm25": False,
         "run_graph": False,
         "run_regex": False,
         "run_rerank": True,
-        "rerank_query_source": "REWRITTEN_QUERY",
+        "reranking_query_source": "REWRITTEN_QUERY",
         "run_low_score_fallback": True,
         "run_low_recall_rescue": True,
         "run_grounding": True,

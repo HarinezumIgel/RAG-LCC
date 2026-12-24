@@ -1,12 +1,84 @@
 from __future__ import annotations
 
+import math
+from numbers import Real
 from typing import Any, cast
 
-from Orchestrator.OrchestratorTypes import INDEXED_RETRIEVER_LABELS
+from Globals.Session import Session
+from Helpers.LanguageConfig import get_lang_name_to_code
+from Orchestrator.OrchestratorTypes import (INDEXED_RETRIEVER_LABELS,
+                                            RetrieverScoreSummary)
 
 
 class OrchestratorHelper:
     """Candidate identity and merging policies, independent of pipeline state."""
+
+    @staticmethod
+    def record_retriever_scores(session: Session, label: str, docs: list[Any]) -> None:
+        """Record native scores before query fusion or filtering changes them."""
+        score_keys = {
+            "Vector": "chroma_sim",
+            "HyDE": "chroma_sim",
+            "BM25": "bm25_score",
+            "Graph": "graph_score",
+            "Regex": "regex_score",
+            "Web": "chroma_score",
+        }
+        score_key = score_keys[label]
+        previous = session.retriever_best_scores.get(label, RetrieverScoreSummary())
+        groups = session.retriever_language_scores.setdefault(label, {})
+        if not docs:
+            session.retriever_best_scores[label] = previous
+            if not groups:
+                groups[""] = RetrieverScoreSummary()
+            return
+
+        groups.pop("", None)
+        name_to_code = get_lang_name_to_code(session.cfg)
+        lower_is_better = label in ("Vector", "HyDE")
+
+        def accumulate(
+            summary: RetrieverScoreSummary, value: float | None
+        ) -> RetrieverScoreSummary:
+            best = summary.best
+            if value is not None and (
+                best is None or (value < best if lower_is_better else value > best)
+            ):
+                best = value
+            return RetrieverScoreSummary(
+                best=best,
+                hits=summary.hits + 1,
+                missing_scores=summary.missing_scores + (value is None),
+            )
+
+        for doc in docs:
+            metadata_obj = getattr(doc, "metadata", None)
+            metadata = (
+                cast(dict[str, Any], metadata_obj)
+                if isinstance(metadata_obj, dict)
+                else {}
+            )
+            language_value: Any = metadata.get("Language")
+            language = (
+                language_value.strip().lower()
+                if isinstance(language_value, str)
+                else ""
+            )
+            language = name_to_code.get(language, language) or "unknown"
+            raw: Any = metadata.get(score_key)
+            value = (
+                float(raw)
+                if not isinstance(raw, bool) and isinstance(raw, Real)
+                else None
+            )
+            if value is not None and not math.isfinite(value):
+                value = None
+
+            previous = accumulate(previous, value)
+            groups[language] = accumulate(
+                groups.get(language, RetrieverScoreSummary()), value
+            )
+        session.retriever_best_scores[label] = previous
 
     @staticmethod
     def doc_identity(doc: Any) -> str:

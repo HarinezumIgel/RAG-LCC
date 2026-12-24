@@ -2,8 +2,8 @@
 Deployment Manifest
 ================================================================================
 
-Generated      : 2026-12-02T13:51:30.230086+00:00
-Python         : 3.14.10 (CPython)
+Generated      : 2026-12-24T00:28:20.589506+00:00
+Python         : 3.14.11 (CPython)
 Platform       : Windows-11-10.0.26300-SP0
 Git commit     : unavailable
 Release        : See current release
@@ -13,16 +13,16 @@ Release date   : See current Date
 License Generation Tool
 ────────────────────────────────────────────────────────────────────────────────
   Tool           : pip-licenses (piplicenses)
-  Version        : 6.0.0
-  Command        : pip-licenses --with-system --with-license-file --with-authors --with-urls --format json
+  Version        : 6.0.2
+  Command        : pip-licenses --with-system --with-license-files --with-authors --with-urls --format json
 
 ────────────────────────────────────────────────────────────────────────────────
 SHA-256 Integrity Hashes
 ────────────────────────────────────────────────────────────────────────────────
   requirements_final.txt : 7fb1682c9a5991f84c013cdd509f2083c10d3ee6b9aa6b77d9f439e5635586d9
-  Licenses.json          : 7f040ba9fff76956db5f5a5b93780973503b8f05fd0c61488d397b0a48408f86
-  Licenses.txt           : a6e69afbe72458f89d689f58619a1ce933ad13032138d7cc2bbf9b1d19595011
-  Licenses.spdx          : 717957d0308f20d52181600a66f554894edfb8f608c5b061e4b7a8ec287b2778
+  Licenses.json          : 65098becc3ed5258d46f59f054feca315adef16e247b5f9f742b2c487eee8480
+  Licenses.txt           : f90319bd90cdfa3b69b326c9326bfe4bfd036e8f01146840bde826c1e430e46b
+  Licenses.spdx          : bead8b1df776595546954614a87392d6ba748251e0536983312ffc45baf30639
 
 ────────────────────────────────────────────────────────────────────────────────
 Installed Packages  (requirements_final.txt)
@@ -90,8 +90,8 @@ This overview is provided for informational purposes only. Signing attests only 
 this document, not to the legal validity, authorship, or completeness of any third-party licenses
 referenced herein. Users are responsible for reviewing and complying with all third-party terms.
 
-Generated : 2026-12-02T14:51:30.201728
-Packages  : 187
+Generated : 2026-12-24T01:28:20.533490
+Packages  : 215
 
 ---------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -99,133 +99,164 @@ Name                                     Version      License                   
 --------------------------------------   ----------   ------------------------------------------------   ------------------------------------
 Jinja2                                   3.1.6        BSD License                                        []
 MarkupSafe                               3.0.4        BSD-3-Clause                                       []
-PyPika                                   0.51.1       Apache Software License; Apache License Versi...   ['Timothy Heys', 'theys@kayak.com']
-PyYAML                                   6.0.4        MIT; MIT License                                   ['Kirill Simonov', 'xi@resolvent....
-Pygments                                 2.21.0       BSD-2-Clause                                       ['Georg Brandl']
-aiohappyeyeballs                         2.7.1        Python Software Foundation License; PSF-2.0        ['J. Nick Koston', 'nick@koston.o...
+PyPika                                   0.51.1       Apache License Version 2.0; Apache Software L...   ['Timothy Heys', 'theys@kayak.com']
+PyYAML                                   6.0.5        MIT; MIT License                                   ['Kirill Simonov', 'xi@resolvent....
+Pygments                                 2.21.1       BSD-2-Clause                                       ['Georg Brandl']
+aiohappyeyeballs                         2.7.1        PSF-2.0; Python Software Foundation License        ['J. Nick Koston', 'nick@koston.o...
 aiohttp                                  3.14.5       Apache-2.0 AND MIT                                 []
 aiohttp-retry                            2.9.1        MIT; MIT License                                   ['Dmitry Inyutin', 'inyutin.da@gm...
 aiosignal                                1.4.0        Apache 2.0; Apache Software License                []
 annotated-doc                            0.0.7        MIT                                                ['Sebastián Ramírez']
-annotated-types                          0.8.0        MIT                                                ['Adrian Garcia Badaracco']
+annotated-types                          0.8.0        MIT                                                ['Adrian Garcia Badaracco', 'Samu...
 anyio                                    4.16.0       MIT                                                ['Alex Grönholm']
 argostranslate                           1.11.0       MIT License                                        ['Argos Open Technologies, LLC', ...
+asttokens                                3.0.2        Apache 2.0                                         ['Dmitry Sagalovskiy, Grist Labs'...
 attrs                                    26.1.0       MIT                                                ['Hynek Schlawack']
 bcrypt                                   5.1.0        Apache-2.0                                         ['The Python Cryptographic Author...
+beautifulsoup4                           4.15.0       MIT License                                        ['Leonard Richardson']
 blingfire                                0.1.8        MIT License                                        ['Bling', 'bling@microsoft.com']
-blis                                     1.3.4        BSD License; BSD                                   ['Matthew Honnibal', 'matt@explos...
-build                                    1.6.1        MIT                                                ['Filipe Laíns']
+blis                                     1.3.4        BSD; BSD License                                   ['Matthew Honnibal', 'matt@explos...
+build                                    1.6.1        MIT                                                ['Bernát Gábor', 'Filipe Laíns', ...
 catalogue                                2.0.10       MIT; MIT License                                   ['Explosion', 'contact@explosion....
 certifi                                  2026.11.20   MPL-2.0; Mozilla Public License 2.0 (MPL 2.0)      ['Kenneth Reitz', 'me@kennethreit...
 cffi                                     2.1.1        MIT-0                                              ['Armin Rigo, Maciej Fijalkowski']
 chardet                                  7.7.0        0BSD                                               ['Dan Blanchard']
-charset-normalizer                       3.5.3        MIT                                                ['"Ahmed R. TAHRI"']
-chromadb                                 1.5.9        Apache Software License                            ['Jeff Huber']
+charset-normalizer                       3.5.3        MIT                                                ['Ahmed R. TAHRI']
+chromadb                                 1.5.9        Apache Software License                            ['Anton Troynikov', 'Jeff Huber']
 click                                    8.5.1        BSD-3-Clause                                       []
 cloudpathlib                             0.26.0       MIT License                                        ['DrivenData']
 cloudpickle                              3.1.3        BSD-3-Clause                                       ['The cloudpickle developer team']
 colorama                                 0.4.6        BSD License                                        ['Jonathan Hartley']
 confection                               1.3.4        MIT; MIT License                                   ['Explosion', 'contact@explosion....
-cryptography                             51.0.0       Apache-2.0 OR BSD-3-Clause                         ['The Python Cryptographic Author...
-ctranslate2                              4.9.1        MIT                                                ['OpenNMT']
+cryptography                             51.0.1       Apache-2.0 OR BSD-3-Clause                         ['The Python Cryptographic Author...
+ctranslate2                              4.9.4        MIT                                                ['OpenNMT']
 cymem                                    2.0.16       MIT; MIT License                                   ['Matthew Honnibal', 'matt@explos...
 ddgs                                     9.16.1       MIT                                                ['deedy5']
-distro                                   1.9.0        Apache Software License; Apache License, Vers...   ['Nir Cohen', 'nir36g@gmail.com']
+defusedxml                               0.7.1        PSFL; Python Software Foundation License           ['Christian Heimes', 'christian@p...
+distro                                   1.9.0        Apache License, Version 2.0; Apache Software ...   ['Nir Cohen', 'nir36g@gmail.com']
 docopt                                   0.6.2        MIT; MIT License                                   ['Vladimir Keleshev', 'vladimir@k...
 durationpy                               0.12         MIT                                                ['Ilia Choly']
-emoji                                    2.16.0       BSD License                                        ['Taehoon Kim']
+emoji                                    2.16.0       BSD License                                        ['Kevin Wurster', 'Taehoon Kim']
 et_xmlfile                               2.0.0        MIT; MIT License                                   ['See AUTHORS.txt', 'charlie.clar...
-fastapi                                  0.165.0      MIT                                                ['Sebastián Ramírez']
-filelock                                 4.3.2        MIT                                                []
-flatbuffers                              25.12.19     Apache 2.0; Apache Software License                ['Derek Bailey', 'derekbailey@goo...
+executing                                2.3.0        MIT; MIT License                                   ['Alex Hall']
+fastapi                                  0.168.4      MIT                                                ['Sebastián Ramírez']
+fastjsonschema                           2.22.3       BSD License; BSD-3-Clause                          ['Michal Horejsek', 'fastjsonsche...
+filelock                                 4.7.0        MIT                                                []
+flatbuffers                              26.12.11     Apache 2.0                                         ['Derek Bailey', 'derekbailey@goo...
 frozenlist                               1.8.0        Apache-2.0                                         []
 fsspec                                   2026.9.0     BSD-3-Clause                                       []
 googleapis-common-protos                 1.76.0       Apache-2.0                                         ['Google LLC']
 graphviz                                 0.21         MIT                                                ['Sebastian Bank']
-grpcio                                   1.86.0       Apache-2.0                                         ['The gRPC Authors']
+grpcio                                   1.86.1       Apache-2.0                                         ['The gRPC Authors']
 h11                                      0.16.0       MIT; MIT License                                   ['Nathaniel J. Smith', 'njs@pobox...
-hf-xet                                   1.8.0        Apache-2.0                                         []
+hf-xet                                   1.8.2        Apache-2.0                                         []
 html2text                                2025.4.15    GPL-3.0-or-later                                   ['Aaron Swartz']
 httpcore                                 1.0.9        BSD-3-Clause                                       ['Tom Christie']
-httpcore2                                2.17.0       BSD-3-Clause                                       ['Tom Christie']
+httpcore2                                2.18.2       BSD-3-Clause                                       ['Tom Christie']
 httptools                                0.9.0        MIT                                                ['Yury Selivanov']
 httpx                                    0.29.0       BSD-3-Clause                                       ['Tom Christie']
-httpx2                                   2.17.0       BSD-3-Clause                                       ['Tom Christie']
-huggingface_hub                          2.5.0        Apache Software License; Apache-2.0                ['Hugging Face, Inc.', 'julien@hu...
-idna                                     3.20         BSD-3-Clause                                       ['Kim Davies']
+httpx2                                   2.18.2       BSD-3-Clause                                       ['Tom Christie']
+huggingface_hub                          2.8.0        Apache Software License; Apache-2.0                ['Hugging Face, Inc.', 'julien@hu...
+idna                                     3.22         BSD-3-Clause                                       ['Kim Davies']
 importlib_resources                      7.1.0        Apache-2.0                                         ['Barry Warsaw']
-iniconfig                                2.3.1        MIT                                                ['Ronny Pfannschmidt']
+iniconfig                                2.3.1        MIT                                                ['Holger Krekel', 'Ronny Pfannsch...
 inquirerpy                               0.3.4        MIT; MIT License                                   ['Kevin Zhuang', 'kevin7441@gmail...
+ipython                                  9.19.1       BSD-3-Clause                                       ['The IPython Development Team', ...
+ipython_pygments_lexers                  1.2.0        BSD-3-Clause                                       ['The IPython Development Team']
+jedi                                     0.20.2       MIT; MIT License                                   ['David Halter', 'davidhalter88@g...
 joblib                                   1.6.0        BSD-3-Clause                                       ['Gael Varoquaux']
 json5                                    0.17.3       Apache-2.0                                         ['Dirk Pranke']
-jsonpatch                                1.48         BSD-3-Clause                                       ['Stefan Kögl', 'stefan@skoegl.net']
-jsonpointer                              3.12         BSD-3-Clause                                       ['Stefan Kögl', 'stefan@skoegl.net']
+jsonpatch                                1.49         BSD-3-Clause                                       ['Stefan Kögl', 'stefan@skoegl.net']
+jsonpointer                              3.13         BSD-3-Clause                                       ['Stefan Kögl', 'stefan@skoegl.net']
 jsonschema                               4.26.0       MIT                                                ['Julian Berman']
 jsonschema-specifications                2025.9.1     MIT                                                ['Julian Berman']
-kernels                                  0.19.1       Apache-2.0                                         ['Daniel de Kok']
+jupyter_client                           8.10.0       BSD 3-Clause License
+
+- Copyright (c) 2001-20...   ['Jupyter Development Team']
+jupyter_core                             5.9.1        BSD-3-Clause                                       ['Jupyter Development Team']
+jupyterlab_pygments                      0.3.0        BSD License; Copyright (c) 2015 Project Jupyt...   ['Jupyter Development Team']
+kernels                                  0.19.3       Apache-2.0                                         ['Daniel de Kok', 'David Holtz']
 keybert                                  0.9.0        MIT License; MIT License
 
 Copyright (c) 2020,...   ['Maarten Grootendorst']
 kubernetes                               37.0.3       Apache-2.0                                         ['', 'Kubernetes']
 langchain-chroma                         1.2.0        MIT; MIT License                                   []
-langchain-core                           1.8.5        MIT; MIT License                                   []
+langchain-core                           1.9.6        MIT; MIT License                                   []
 langchain-huggingface                    1.3.0        MIT; MIT License                                   []
 langchain-protocol                       0.0.22       MIT; MIT License                                   []
 langchain-text-splitters                 1.2.0        MIT; MIT License                                   []
 langdetect                               1.0.9        Apache Software License; MIT                       ['Michal Mimino Danilak', 'michal...
-langsmith                                0.16.4       MIT                                                ['LangChain']
-lingua-language-detector                 2.2.0        Apache Software License                            ['"Peter M. Stahl"']
+langsmith                                0.18.3       MIT                                                ['LangChain']
+lingua-language-detector                 2.2.0        Apache Software License                            ['Peter M. Stahl']
 lxml                                     6.2.1        BSD-3-Clause                                       ['lxml dev team', 'lxml@lxml.de']
-markdown-it-py                           4.3.0        MIT License                                        ['Chris Sewell']
+markdown-it-py                           4.4.0        MIT License                                        ['Chris Sewell']
+matplotlib-inline                        0.2.2        BSD-3-Clause                                       ['IPython Development Team']
 mdurl                                    0.1.2        MIT License                                        ['Taneli Hukkinen']
-minisbd                                  0.9.5        GNU Affero General Public License v3; GNU AFF...   ['LibreTranslate Authors', 'Piero...
-mmh3                                     5.3.1        MIT License
+meteorjson                               3.13.0       MPL-2.0 AND (Apache-2.0 OR MIT)                    []
+minisbd                                  0.9.5        GNU AFFERO GENERAL PUBLIC LICENSE
+           ...   ['LibreTranslate Authors', 'Piero...
+mistune                                  3.4.0        BSD License; BSD-3-Clause                          ['Hsiaoming Yang']
+mmh3                                     5.3.2        MIT License; MIT License
 
-Copyright (c) 2011-2026 Hajime S...   ['Hajime Senuma']
-mpmath                                   1.3.0        BSD License; BSD                                   ['Fredrik Johansson', 'fredrik.jo...
-multidict                                7.2.1        Apache-2.0                                         ['Andrew Svetlov']
+Copyright (c) 2011-...   ['Hajime Senuma']
+mpmath                                   1.3.0        BSD; BSD License                                   ['Fredrik Johansson', 'fredrik.jo...
+multidict                                7.3.0        Apache-2.0                                         ['Andrew Svetlov']
 murmurhash                               1.0.16       MIT; MIT License                                   ['Explosion', 'contact@explosion....
-narwhals                                 2.30.0       MIT                                                ['Marco Gorelli']
+narwhals                                 2.31.0       MIT                                                ['Marco Gorelli']
+nbclient                                 0.11.0       BSD 3-Clause License
+
+Copyright (c) 2020-, Ju...   ['Jupyter Development Team']
+nbconvert                                7.18.0       BSD 3-Clause License
+
+- Copyright (c) 2001-20...   ['Jupyter Development Team']
+nbformat                                 5.11.1       BSD 3-Clause License
+
+- Copyright (c) 2001-20...   ['Jupyter Development Team']
 networkx                                 3.7          BSD-3-Clause                                       ['Aric Hagberg']
-nltk                                     3.9.2        Apache Software License; Apache License, Vers...   ['NLTK Team', 'nltk.team@gmail.com']
+nltk                                     3.9.2        Apache License, Version 2.0; Apache Software ...   ['NLTK Team', 'nltk.team@gmail.com']
 numpy                                    2.5.5        BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC...   ['Travis E. Oliphant et al.']
 oauthlib                                 4.0.1        BSD-3-Clause                                       ['The OAuthlib Community']
 onnxruntime                              1.32.0       MIT License                                        ['Microsoft Corporation', 'onnxru...
 openpyxl                                 3.1.5        MIT; MIT License                                   ['See AUTHORS', 'charlie.clark@cl...
-opentelemetry-api                        1.45.3       Apache-2.0                                         ['OpenTelemetry Authors']
-opentelemetry-exporter-otlp-common       0.66b3       Apache-2.0                                         ['OpenTelemetry Authors']
-opentelemetry-exporter-otlp-proto-c...   1.45.3       Apache-2.0                                         ['OpenTelemetry Authors']
-opentelemetry-exporter-otlp-proto-grpc   1.45.3       Apache-2.0                                         ['OpenTelemetry Authors']
-opentelemetry-proto                      1.45.3       Apache-2.0                                         ['OpenTelemetry Authors']
-opentelemetry-sdk                        1.45.3       Apache-2.0                                         ['OpenTelemetry Authors']
-opentelemetry-semantic-conventions       0.66b3       Apache-2.0                                         ['OpenTelemetry Authors']
+opentelemetry-api                        1.46.2       Apache-2.0                                         ['OpenTelemetry Authors']
+opentelemetry-exporter-otlp-common       0.67b2       Apache-2.0                                         ['OpenTelemetry Authors']
+opentelemetry-exporter-otlp-proto-c...   1.46.2       Apache-2.0                                         ['OpenTelemetry Authors']
+opentelemetry-exporter-otlp-proto-grpc   1.46.2       Apache-2.0                                         ['OpenTelemetry Authors']
+opentelemetry-proto                      1.46.2       Apache-2.0                                         ['OpenTelemetry Authors']
+opentelemetry-sdk                        1.46.2       Apache-2.0                                         ['OpenTelemetry Authors']
+opentelemetry-semantic-conventions       0.67b2       Apache-2.0                                         ['OpenTelemetry Authors']
 orjson                                   3.13.0       MPL-2.0 AND (Apache-2.0 OR MIT)                    []
 overrides                                7.7.0        Apache License, Version 2.0                        ['Mikko Korpela', 'mikko.korpela@...
 packaging                                26.4         Apache-2.0 OR BSD-2-Clause                         ['Donald Stufft']
 pandas                                   3.1.2        BSD-3-Clause                                       ['The Pandas Development Team']
+pandocfilters                            1.5.1        BSD License; BSD-3-Clause                          ['John MacFarlane', 'fiddlosopher...
+parso                                    0.8.8        MIT; MIT License                                   ['David Halter', 'davidhalter88@g...
 pdf2image                                1.17.1       MIT; MIT License                                   ['Edouard Belval', 'edouard@belva...
 pdfminer.six                             20260107     MIT                                                ['Philippe Guglielmetti', 'Yusuke...
 pdfplumber                               0.11.11      MIT License                                        ['Jeremy Singer-Vine', 'jsvine@gm...
 pfzy                                     0.3.4        MIT; MIT License                                   ['Kevin Zhuang', 'kevin7441@gmail...
 pillow                                   13.0.0       MIT-CMU                                            ["Jeffrey 'Alex' Clark"]
-pip                                      26.3         MIT                                                ['The pip developers']
-pip-licenses                             6.0.0        MIT                                                ['raimon']
-pip-review                               1.3.0        BSD License; BSD                                   ['Julian Gonggrijp, Vincent Dries...
-pipreqs                                  0.4.13       Apache Software License; Apache License            ['Vadim Kravcenko', 'vadim.kravce...
+pip                                      26.3.1       MIT                                                ['The pip developers']
+pip-licenses                             6.0.2        MIT                                                ['Mr. Walls', 'raimon']
+pip-review                               1.3.0        BSD; BSD License                                   ['Julian Gonggrijp, Vincent Dries...
+pipreqs                                  0.6.0        Apache-2.0                                         ['Srinivas Chippagiri', 'cvas22@g...
+platformdirs                             4.16.0       MIT                                                []
 pluggy                                   1.7.0        MIT; MIT License                                   ['Holger Krekel']
-preshed                                  3.0.15       MIT; MIT License                                   ['Explosion', 'contact@explosion....
+preshed                                  3.0.16       MIT; MIT License                                   ['Explosion', 'contact@explosion....
 prettytable                              3.19.0       BSD-3-Clause                                       ['Luke Maurits']
-primp                                    2.0.1        MIT License                                        ['deedy5']
+primp                                    2.0.2        MIT License                                        ['deedy5']
 prompt_toolkit                           3.0.53       BSD License                                        ['Jonathan Slenders']
 propcache                                0.5.4        Apache-2.0                                         ['Andrew Svetlov', 'andrew.svetlo...
-protobuf                                 7.36.2       3-Clause BSD License                               ['protobuf@googlegroups.com']
-pybase64                                 1.5.2        BSD-2-Clause                                       ['Matthieu Darbois']
+protobuf                                 7.37.1       BSD-3-Clause                                       ['protobuf@googlegroups.com']
+psutil                                   7.2.2        BSD-3-Clause                                       ['Giampaolo Rodola', 'g.rodola@gm...
+pure_eval                                0.2.4        MIT; MIT License                                   ['Alex Hall', 'alex.mojaki@gmail....
+pybase64                                 1.5.4        BSD-2-Clause                                       ['Matthieu Darbois']
 pycparser                                3.12         BSD-3-Clause                                       ['Eli Bendersky']
-pydantic                                 2.14.4       MIT                                                ['Samuel Colvin']
-pydantic-settings                        2.16.3       MIT                                                ['Samuel Colvin']
-pydantic_core                            2.50.5       MIT                                                ['Samuel Colvin']
-pypdf                                    7.2.0        BSD-3-Clause                                       ['Mathieu Fenniak']
-pypdfium2                                5.15.2       BSD-3-Clause, Apache-2.0, dependency licenses      ['geisserml@gmail.com', 'pypdfium...
+pydantic                                 2.14.4       MIT                                                ['Adrian Garcia Badaracco', 'Alex...
+pydantic-settings                        2.16.4       MIT                                                ['Eric Jolibois', 'Hasan Ramezani...
+pydantic_core                            2.50.5       MIT                                                ['Adrian Garcia Badaracco', 'Davi...
+pypdf                                    7.4.2        BSD-3-Clause                                       ['Mathieu Fenniak']
+pypdfium2                                5.16.0       BSD-3-Clause, Apache-2.0, dependency licenses      ['geisserml@gmail.com', 'pypdfium...
 pyproject_hooks                          1.3.3        MIT                                                ['Thomas Kluyver']
 pytesseract                              0.3.13       Apache License 2.0; Apache Software License        ['Samuel Hoffstaetter', 'samuel@h...
 pytest                                   9.2.0        MIT                                                ['Brianna Laugher, Bruno Oliveira...
@@ -233,61 +264,69 @@ python-dateutil                          4.0.0        BSD-3-Clause              
 python-docx                              1.2.0        MIT; MIT License                                   ['Steve Canny']
 python-dotenv                            1.2.4        BSD-3-Clause                                       ['Saurabh Kumar']
 python-pptx                              1.0.2        MIT; MIT License                                   ['Steve Canny']
-pywin32                                  312          Python Software Foundation License; PSF            ['Mark Hammond (et al)', 'mhammon...
+pywin32                                  312          PSF; Python Software Foundation License            ['Mark Hammond (et al)', 'mhammon...
+pyzmq                                    27.3.0       BSD-3-Clause                                       ['Brian E. Granger, Min Ragan-Kel...
 referencing                              0.37.0       MIT                                                ['Julian Berman']
-regex                                    2026.11.30   Apache-2.0 AND CNRI-Python                         ['Matthew Barnett']
+regex                                    2026.12.23   Apache-2.0 AND CNRI-Python                         ['Matthew Barnett']
 requests                                 2.34.2       Apache Software License; Apache-2.0                ['Kenneth Reitz']
 requests-oauthlib                        2.0.0        BSD License; ISC                                   ['Kenneth Reitz', 'me@kennethreit...
 requests-toolbelt                        1.0.0        Apache 2.0; Apache Software License                ['Ian Cordasco, Cory Benfield', '...
 rich                                     15.0.0       MIT; MIT License                                   ['Will McGugan', 'willmcgugan@gma...
 rpds-py                                  2026.9.1     MIT                                                ['Julian Berman']
 sacremoses                               0.1.1        MIT License                                        ['']
-safetensors                              0.8.0        Apache Software License                            ['Nicolas Patry']
-scikit-learn                             1.9.1        BSD-3-Clause                                       []
+safetensors                              0.8.0        Apache Software License                            ['Daniël De Kok', 'Luc Georges', ...
+scikit-learn                             1.10.0       BSD-3-Clause                                       []
 scipy                                    1.18.1       BSD License; Copyright (c) 2001-2002 Enthough...   []
-sentence-transformers                    6.3.0        Apache-2.0                                         ['Nils Reimers']
+sentence-transformers                    6.3.0        Apache-2.0                                         ['Nils Reimers', 'Tom Aarsen']
 sentencepiece                            0.2.3        Apache-2.0                                         ['Taku Kudo']
 setuptools                               81.0.0       MIT                                                ['Python Packaging Authority']
-shellingham                              1.5.4        ISC License (ISCL); ISC License                    ['Tzu-ping Chung', 'uranusjr@gmai...
+shellingham                              1.5.4        ISC License; ISC License (ISCL)                    ['Tzu-ping Chung', 'uranusjr@gmai...
 six                                      1.17.0       MIT; MIT License                                   ['Benjamin Peterson', 'benjamin@p...
-smart_open                               10.0.1       MIT                                                ['Radim Rehurek']
-sniffio                                  1.3.1        Apache Software License; MIT OR Apache-2.0; M...   ['"Nathaniel J. Smith"']
-spacy                                    3.8.18       MIT; MIT License                                   ['Explosion', 'contact@explosion....
+smart_open                               10.0.6       MIT                                                ['Radim Rehurek']
+sniffio                                  1.3.1        Apache Software License; MIT License; MIT OR ...   ['Nathaniel J. Smith']
+soupsieve                                4.1.6        MIT                                                ['Isaac Muse']
+spacy                                    3.8.21       MIT; MIT License                                   ['Explosion', 'contact@explosion....
 spacy-legacy                             3.0.12       MIT; MIT License                                   ['Explosion', 'contact@explosion....
 spacy-loggers                            1.0.5        MIT                                                ['Explosion', 'contact@explosion....
 srsly                                    2.5.6        MIT; MIT License                                   ['Explosion', 'contact@explosion....
+stack-data                               0.6.3        MIT; MIT License                                   ['Alex Hall', 'alex.mojaki@gmail....
 stanza                                   1.10.1       Apache License 2.0                                 ['Stanford Natural Language Proce...
-starlette                                1.10.0       BSD-3-Clause                                       ['Tom Christie']
-sympy                                    1.14.0       BSD License; BSD                                   ['SymPy development team', 'sympy...
+starlette                                1.11.2       BSD-3-Clause                                       ['Tom Christie']
+sympy                                    1.14.0       BSD; BSD License                                   ['SymPy development team', 'sympy...
 tenacity                                 9.2.1        Apache-2.0                                         ['Julien Danjou']
-thinc                                    8.3.14       MIT; MIT License                                   ['Explosion', 'contact@explosion....
+thinc                                    10.0.0       MIT; MIT License                                   ['Explosion', 'contact@explosion....
 threadpoolctl                            3.8.0        BSD-3-Clause                                       ['Thomas Moreau']
-tokenizers                               0.23.3       Apache Software License                            ['Nicolas Patry']
+tokenizers                               0.23.3       Apache Software License                            ['Anthony Moi', 'Nicolas Patry']
 tomlkit                                  0.15.3       MIT                                                ['Sébastien Eustace', 'sebastien@...
-torch                                    2.15.0       Apache-2.0 AND Apache-2.0 WITH LLVM-exception...   ['PyTorch Team']
-tqdm                                     4.70.1       MPL-2.0 AND MIT                                    []
-transformers                             5.25.0       Apache 2.0 License                                 ['The Hugging Face team (past and...
-truststore                               0.10.5       MIT                                                ['Seth Michael Larson']
-typer                                    0.29.3       MIT                                                ['Sebastián Ramírez']
+torch                                    2.16.0       Apache-2.0 AND Apache-2.0 WITH LLVM-exception...   ['PyTorch Team']
+tornado                                  6.6.2        Apache Software License; Apache-2.0                ['Facebook', 'python-tornado@goog...
+tqdm                                     4.70.2       MPL-2.0 AND MIT                                    []
+traitlets                                5.16.1       BSD 3-Clause License
+
+- Copyright (c) 2001-, ...   ['IPython Development Team']
+transformers                             5.27.1       Apache 2.0 License                                 ['The Hugging Face team (past and...
+truststore                               0.10.5       MIT                                                ['David Glick', 'Seth Michael Lar...
+turbohtml                                1.17.5       MIT                                                []
+typer                                    0.29.5       MIT                                                ['Sebastián Ramírez']
 typing-inspection                        0.4.5        MIT                                                ['Victorien Plot']
-typing_extensions                        4.16.0       PSF-2.0                                            ['"Guido van Rossum, Jukka Lehtos...
+typing_extensions                        4.16.0       PSF-2.0                                            ['Guido van Rossum, Jukka Lehtosa...
 tzdata                                   2026.6       Apache-2.0                                         ['Python Software Foundation', 'd...
-urllib3                                  2.8.0        MIT                                                ['Andrey Petrov']
-uuid_utils                               0.20.0       BSD-3-Clause                                       ['Amin Alaee']
-uvicorn                                  0.55.0       BSD-3-Clause                                       ['Tom Christie']
+urllib3                                  2.8.1        MIT                                                ['Andrey Petrov']
+uuid_utils                               1.3.0        BSD-3-Clause                                       ['Amin Alaee']
+uvicorn                                  0.58.0       BSD-3-Clause                                       ['Tom Christie']
 wasabi                                   1.1.3        MIT                                                ['Explosion', 'contact@explosion....
 watchfiles                               1.3.0        MIT; MIT License                                   ['Samuel Colvin']
-wcwidth                                  0.9.5        MIT License                                        ['Jeff Quast']
-weasel                                   1.0.1        MIT; MIT License                                   ['Explosion', 'contact@explosion....
+wcwidth                                  0.9.6        MIT License                                        ['Jeff Quast']
+weasel                                   1.1.0        MIT; MIT License                                   ['Explosion', 'contact@explosion....
 websocket-client                         1.9.2        Apache-2.0                                         ['liris', 'liris.pp@gmail.com']
 websockets                               17.4         BSD-3-Clause                                       ['Aymeric Augustin']
 wheel                                    0.48.0       MIT                                                ['Daniel Holth']
 wrapt                                    2.5.2        BSD-2-Clause                                       ['Graham Dumpleton']
-xlsxwriter                               3.3.5        BSD-2-Clause                                       ['John McNamara']
+xlsxwriter                               3.3.7        BSD-2-Clause                                       ['John McNamara']
 xxhash                                   4.1.0        BSD-2-Clause                                       ['Yue Du', 'ifduyue@gmail.com']
 yarg                                     0.1.10       MIT; MIT License                                   ['Kura', 'kura@kura.io']
 yarl                                     1.25.1       Apache-2.0                                         ['Andrew Svetlov', 'andrew.svetlo...
-zstandard                                0.25.0       BSD-3-Clause                                       ['Gregory Szorc']
+zstandard                                0.26.0       BSD-3-Clause                                       ['Gregory Szorc']
 
 =============================================================================================================================================
 

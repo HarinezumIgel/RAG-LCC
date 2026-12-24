@@ -44,6 +44,7 @@ class KeywordActionSplitter:
         helpers: Helpers | None = None,
         llm_caller: LLMCaller | None = None,
     ) -> None:
+        """Initialize the model and helpers used to split queries into needs."""
         self.cfg = cfg or Config()
         self.pretty = pretty or PrettyWriter()
         self.helpers = helpers or Helpers()
@@ -53,6 +54,7 @@ class KeywordActionSplitter:
         self.perf_logger = PerfLogger()
 
     def _string_list(self, data: dict[str, Any], key: str) -> list[str]:
+        """Validate a JSON field as a list of unique, nonempty strings."""
         value: object = data[key]
         if not isinstance(value, list):
             raise ValueError(f"{key} must be an array of strings")
@@ -237,7 +239,7 @@ class KeywordActionSplitter:
                 else (session.user_query_original or session.query or "")
             ),
             "translated_request": (
-                (session.orig_translated_query_en or "") if accepted_rewrite else ""
+                (session.history_rewrite_input_query or "") if accepted_rewrite else ""
             ),
             "accepted_rewrite": accepted_rewrite,
         }

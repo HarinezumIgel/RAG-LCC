@@ -72,6 +72,10 @@ class QuerySettingsPresenter:
                             "summary: is an alias. Without a pin, CLI opens path!; "
                             "OpenWebUI offers recent grounded sources."
                         )
+                    if group == "Orchestration strategy":
+                        lines.append(
+                            "      ▶ flow: show the current flow without running a query."
+                        )
                 else:
                     line = header
                     continuation = " " * (width + 8)
@@ -125,13 +129,27 @@ class QuerySettingsPresenter:
             "chat_name": getattr(s, "chat_name", None),
             "strategy": getattr(s, "strategy", None),
             "orchestrator_flow": getattr(s, "orchestrator_flow", None),
+            "flow_visualizer": getattr(s, "flow_visualizer", True),
+            "indexed_queries_alternatives": (
+                s.indexed_queries_alternatives
+                if s.indexed_queries_alternatives is not None
+                else self.cfg.get_bool("_INDEXED_QUERY.use_alternates", True)
+            ),
+            "rerank_low_score_fallback": (
+                s.rerank_low_score_fallback
+                if s.rerank_low_score_fallback is not None
+                else self.cfg.get_bool("_RERANK_LOW_SCORE_FALLBACK.enabled", True)
+            ),
             "confidence_evaluation": QualityDimensionEvaluator.resolve_mode(
                 self.cfg, s
             ),
-            "force_retrieve_mode": getattr(s, "force_retrieve_mode", None),
-            "main_query_source": getattr(s, "main_query_source", None),
-            "secondary_query_source": getattr(s, "secondary_query_source", None),
-            "rerank_query_source": getattr(s, "rerank_query_source", None),
+            "main_retrieval_query_source": getattr(
+                s, "main_retrieval_query_source", None
+            ),
+            "secondary_guardrail_query_source": getattr(
+                s, "secondary_guardrail_query_source", None
+            ),
+            "reranking_query_source": getattr(s, "reranking_query_source", None),
             "retrieval_language": getattr(s, "retrieval_language_override", None),
             "fetch_k": getattr(s, "retriever_k", None),
             "context_chunks": getattr(s, "final_chunks_to_llm", None),
@@ -156,6 +174,7 @@ class QuerySettingsPresenter:
             "top_k": getattr(s, "top_k", None),
             "rerank": getattr(s, "rerank", None),
             "vector_weight": getattr(s, "vector_weight", None),
+            "hyde_weight": getattr(s, "hyde_weight", None),
             "bm25_weight": getattr(s, "bm25_weight", None),
             "graph_weight": getattr(s, "graph_weight", None),
             "regex_weight": getattr(s, "regex_weight", None),
@@ -206,7 +225,6 @@ class QuerySettingsPresenter:
                 "enable_vector_alternate_queries",
                 None,
             ),
-            "enable_rerank": getattr(s, "enable_rerank", None),
             "enable_low_score_fallback": getattr(
                 s,
                 "enable_low_score_fallback",
@@ -239,6 +257,7 @@ class QuerySettingsPresenter:
                 None,
             ),
             "enable_vector_retriever": getattr(s, "enable_vector_retriever", None),
+            "enable_hyde_retriever": getattr(s, "enable_hyde_retriever", None),
             "enable_bm25_retriever": getattr(s, "enable_bm25_retriever", None),
             "enable_graph_retriever": getattr(s, "enable_graph_retriever", None),
             "enable_regex_retriever": getattr(s, "enable_regex_retriever", None),
@@ -347,17 +366,15 @@ class QuerySettingsPresenter:
             "orchestrator_flow": lambda: print(
                 f"[orchestrator_flow] {s.orchestrator_flow}"
             ),
-            "force_retrieve_mode": lambda: print(
-                f"[force_retrieve_mode] {getattr(s, 'force_retrieve_mode', None)}"
+            "flow_visualizer": lambda: print(f"[flow_visualizer] {s.flow_visualizer}"),
+            "main_retrieval_query_source": lambda: print(
+                f"[main_retrieval_query_source] {getattr(s, 'main_retrieval_query_source', None)}"
             ),
-            "main_query_source": lambda: print(
-                f"[main_query_source] {getattr(s, 'main_query_source', None)}"
+            "secondary_guardrail_query_source": lambda: print(
+                f"[secondary_guardrail_query_source] {getattr(s, 'secondary_guardrail_query_source', None)}"
             ),
-            "secondary_query_source": lambda: print(
-                f"[secondary_query_source] {getattr(s, 'secondary_query_source', None)}"
-            ),
-            "rerank_query_source": lambda: print(
-                f"[rerank_query_source] {getattr(s, 'rerank_query_source', None)}"
+            "reranking_query_source": lambda: print(
+                f"[reranking_query_source] {getattr(s, 'reranking_query_source', None)}"
             ),
             "retrieval_language": lambda: print(
                 f"[retrieval_language] {getattr(s, 'retrieval_language_override', None)}"
@@ -375,6 +392,7 @@ class QuerySettingsPresenter:
             "top_k": lambda: print(f"[top_k] {s.top_k}"),
             "file_cap": lambda: print(f"[file_cap] {s.per_file_limit}"),
             "vector_weight": lambda: print(f"[vector_weight] {s.vector_weight}"),
+            "hyde_weight": lambda: print(f"[hyde_weight] {s.hyde_weight}"),
             "bm25_weight": lambda: print(f"[bm25_weight] {s.bm25_weight}"),
             "graph_weight": lambda: print(f"[graph_weight] {s.graph_weight}"),
             "regex_weight": lambda: print(f"[regex_weight] {s.regex_weight}"),

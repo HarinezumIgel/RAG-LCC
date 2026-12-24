@@ -21,9 +21,6 @@ class DebugHelper:
         if self.dbg.on(3000):        # DEBUG_LEVEL >= 3000  (unconditional)
             self.pretty.write(...)
 
-        if self.dbg.only(4500):      # DEBUG_LEVEL == 4500  (unconditional)
-            self.pretty.write(...)
-
         if self.dbg.active(3000):    # respects DEBUG_MODE ("ge", "is", or "le")
             self.pretty.write(...)
 
@@ -36,6 +33,7 @@ class DebugHelper:
     """
 
     def __init__(self, cfg: "Config") -> None:
+        """Bind debug-level checks to the supplied configuration."""
         self._cfg = cfg
 
     def _parsed(self) -> tuple[int, str]:
@@ -49,11 +47,6 @@ class DebugHelper:
         """Return True when DEBUG_LEVEL >= *level* (always uses >= regardless of mode)."""
         configured, _ = self._parsed()
         return configured >= level
-
-    def only(self, level: int) -> bool:
-        """Return True when DEBUG_LEVEL == *level* exactly (always uses == regardless of mode)."""
-        configured, _ = self._parsed()
-        return configured == level
 
     # ── mode-aware check ─────────────────────────────────────────────────────
 
@@ -69,6 +62,7 @@ class DebugHelper:
 
     @staticmethod
     def _matches(configured: int, mode: str, level: int) -> bool:
+        """Apply the configured debug comparison mode to a message level."""
         if configured == 0:
             return False
         if mode in ("is", "eq", "=="):

@@ -45,7 +45,6 @@ class StubConfig:
         self._data: dict[str, Any] = {
             "REQUEST_TIMEOUT": 30,
             "DEBUG_LEVEL": 0,
-            "_MODELS.ollama._OLLAMA.BASE_URL": "http://localhost:11434/api/generate",
         }
         if overrides:
             self._data.update(overrides)
@@ -72,7 +71,16 @@ class StubConfig:
 class StubHelpers:
     def get_model_args(self, key, **kwargs):
         return {
-            "BASE_URL": "http://localhost:11434/api/generate",
+            "CONNECTION": {
+                "USE_TLS": False,
+                "HTTP": {
+                    "BASE_URL": "http://localhost:11434/api/generate",
+                },
+                "HTTPS": {
+                    "BASE_URL": "https://localhost:11444/api/generate",
+                    "CERT_CHECK": True,
+                },
+            },
             "STREAMING_REQ": False,
             "OLLAMA_USES_GPU": True,
         }
@@ -223,6 +231,50 @@ class TestCallLlmOptions:
     @pytest.mark.parametrize(
         ("endpoint", "lines"),
         [
+            ("ollama", [json.dumps({"response": "passage-secret", "done": True})]),
+            (
+                "vllm",
+                [
+                    'data: {"choices":[{"delta":{"content":"passage-secret"}}]}',
+                    "data: [DONE]",
+                ],
+            ),
+        ],
+    )
+    def test_sensitive_call_caps_tokens_and_suppresses_content_logging(
+        self, endpoint, lines
+    ):
+        caller = _make_caller({"DEBUG_LEVEL": 10000, "_ACTIVE_ENDPOINT": endpoint})
+        captured, result = self._capture_post(
+            caller,
+            lines=lines,
+            model="test-model",
+            prompt="prompt-secret",
+            options={},
+            output_token_cap=23,
+            sensitive=True,
+        )
+        payload = captured["json"]
+        assert (
+            payload["options"]["num_predict"]
+            if endpoint == "ollama"
+            else payload["max_tokens"]
+        ) == 23
+        assert result["content"] == "passage-secret"
+        messages = repr(caller.pretty.calls)
+        assert "prompt-secret" not in messages and "passage-secret" not in messages
+
+    @pytest.mark.parametrize("cap", [0, -1, True, 1.5])
+    def test_invalid_output_cap_fails(self, cap):
+        caller = _make_caller()
+        with pytest.raises(ValueError, match="positive integer"):
+            caller.call_llm(
+                model="test", prompt="test", options={}, output_token_cap=cap
+            )
+
+    @pytest.mark.parametrize(
+        ("endpoint", "lines"),
+        [
             ("ollama", [json.dumps({"response": "ok", "done": True})]),
             (
                 "vllm",
@@ -318,17 +370,42 @@ class TestCallLlmOptions:
 
         captured = {}
 
-        def fake_post(url, json=None, headers=None, stream=None, timeout=None):
+        def fake_post(
+            url, json=None, headers=None, stream=None, timeout=None, verify=True
+        ):
             captured["url"] = url
             captured["json"] = json
             captured["headers"] = headers
             captured["stream"] = stream
+            captured["verify"] = verify
             return _fake_response(lines)
 
         with patch("AI.LLMCaller.requests.post", side_effect=fake_post):
             result = caller.call_llm(**call_kwargs)
 
         return captured, result
+
+    def test_request_uses_configured_certificate_check(self):
+        caller = _make_caller()
+        caller.helpers.get_active_endpoint_args = lambda: {
+            "CONNECTION": {
+                "USE_TLS": True,
+                "HTTP": {"BASE_URL": "http://localhost:11434/api/generate"},
+                "HTTPS": {
+                    "BASE_URL": "https://localhost:11444/api/generate",
+                    "CERT_CHECK": False,
+                },
+            },
+            "STREAMING_REQ": False,
+            "OLLAMA_USES_GPU": True,
+        }
+
+        captured, _ = self._capture_post(
+            caller, model="mistral:7b", prompt="hello", options={}
+        )
+
+        assert captured["url"] == "https://localhost:11444/api/generate"
+        assert captured["verify"] is False
 
     def test_sampling_params_in_options(self):
         caller = _make_caller()
@@ -579,6 +656,31 @@ class TestCallLlmLabelDetection:
 
 
 class TestCallLlmErrors:
+    def test_https_request_logs_tls_failure_at_level_8100(self):
+        import requests
+
+        caller = _make_caller({"DEBUG_LEVEL": "is 8100"})
+        caller.helpers.get_active_endpoint_args = lambda: {
+            "BASE_URL": "https://models.example/v1/chat/completions",
+            "VERIFY_TLS": True,
+            "API_KEY": "secret",
+        }
+        with patch(
+            "AI.LLMCaller.requests.post",
+            side_effect=requests.exceptions.SSLError("handshake failed"),
+        ) as post:
+            result = caller.call_llm(
+                model="mistral:7b",
+                prompt="private prompt",
+                options={"temperature": 0.1, "num_predict": 512, "num_ctx": 4096},
+            )
+        output = str(caller.pretty.calls)
+        assert "requests.exceptions.SSLError" in output
+        assert "secret" not in output
+        assert "private prompt" not in output
+        assert "error" in result
+        assert post.call_count == 1
+
     def test_request_exception_returns_error(self):
         caller = _make_caller()
         import requests as req_mod
@@ -726,6 +828,49 @@ class TestBackendAdapterSelection:
         }
 
         assert adapter.extract_text(chunk) == "hello"
+
+    def test_vllm_stream_delivers_chunks_before_response_finishes(self):
+        caller = _make_caller({"_ACTIVE_ENDPOINT": "vllm"})
+        received = []
+        resp = _fake_response([])
+        resp.headers = {"content-type": "text/event-stream; charset=utf-8"}
+        resp.request.method = "POST"
+        resp.json.side_effect = AssertionError("stream must not be buffered")
+
+        def lines():
+            yield b'data: {"choices":[{"delta":{"content":"first"}}]}'
+            assert received == ["first"]
+            yield b'data: {"choices":[{"delta":{"content":" second"}}]}'
+            yield b"data: [DONE]"
+
+        resp.iter_lines.return_value = lines()
+        with patch("AI.LLMCaller.requests.post", return_value=resp):
+            result = caller.call_llm(
+                model="test",
+                prompt="test",
+                options={"num_predict": 100, "num_ctx": 4096},
+                streaming=True,
+                on_chunk=lambda chunk: received.append(chunk["content"]),
+            )
+
+        assert received == ["first", " second"]
+        assert result["content"] == "first second"
+        resp.json.assert_not_called()
+
+    def test_vllm_non_streaming_json_response(self):
+        caller = _make_caller({"_ACTIVE_ENDPOINT": "vllm"})
+        resp = _fake_response([])
+        resp.request.method = "POST"
+        resp.json.return_value = {"choices": [{"message": {"content": "complete"}}]}
+        with patch("AI.LLMCaller.requests.post", return_value=resp):
+            result = caller.call_llm(
+                model="test",
+                prompt="test",
+                options={"num_predict": 100, "num_ctx": 4096},
+                streaming=False,
+            )
+
+        assert result["content"] == "complete"
 
 
 class TestGetModelContextLimit:

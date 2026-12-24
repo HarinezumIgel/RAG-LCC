@@ -20,7 +20,10 @@ from __future__ import annotations
 import ntpath
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Sequence
+from html import unescape
+from typing import TYPE_CHECKING, Callable, Iterable, Literal, Sequence
+
+from markdown_it import MarkdownIt
 
 from Globals.Session import Session
 
@@ -38,10 +41,87 @@ CONFIRMATION_PREFIX = "Summarizing document:"
 CANCELLED_MESSAGE = "Summarization cancelled. Nothing was summarized."
 
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_TABLE_LINK_RE = re.compile(r"\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(([^)]*)\)")
 _MARKED_RE = re.compile(r"^\s*-\s*🟢\s*\[(?P<name>.+?) \(highlighted\)\]\(")
 _FILEPATH_RE = re.compile(r"^\s*-\s*FilePath:\s*(?P<path>.+?)\s*$")
 _CONFIRMATION_RE = re.compile(rf"^{re.escape(CONFIRMATION_PREFIX)}\s*`(?P<path>[^`]+)`")
 _CHOICE_RE = re.compile(r"^\s*(?P<number>\d+)\.\s+(?:👉\s+)?`(?P<path>[^`]+)`\s*$")
+_METADATA_HEADINGS = (
+    "Grounded docs, sources and metadata",
+    "Sources and metadata",
+    "Document metadata",
+)
+
+
+def _metadata_table_paths(text: str) -> list[str]:
+    if not any(heading in text for heading in _METADATA_HEADINGS):
+        return []
+    tokens = MarkdownIt("commonmark").enable("table").parse(text)
+    paths: list[str] = []
+    for index, token in enumerate(tokens):
+        if (
+            token.type != "heading_open"
+            or index + 3 >= len(tokens)
+            or tokens[index + 1].content.strip() not in _METADATA_HEADINGS
+            or tokens[index + 3].type != "table_open"
+        ):
+            continue
+        rows: list[list[str]] = []
+        row: list[str] | None = None
+        in_cell = False
+        for item in tokens[index + 4 :]:
+            if item.type == "table_close":
+                break
+            if item.type == "tr_open":
+                row = []
+            elif item.type in {"th_open", "td_open"}:
+                in_cell = True
+            elif item.type == "inline" and in_cell and row is not None:
+                children = item.children or []
+                cell = "".join(
+                    " " if child.type == "html_inline" else child.content
+                    for child in children
+                    if child.type in {"text", "code_inline"}
+                    or (
+                        child.type == "html_inline"
+                        and child.content.lower() in {"<br>", "<br/>", "<br />"}
+                    )
+                ).strip()
+                if not row and cell.startswith(("Source: http://", "Source: https://")):
+                    href = next(
+                        (
+                            child.attrGet("href")
+                            for child in children
+                            if child.type == "link_open"
+                        ),
+                        None,
+                    )
+                    if isinstance(href, str) and href.startswith(
+                        ("http://", "https://")
+                    ):
+                        cell = f"Source: {href}"
+                row.append(cell)
+            elif item.type in {"th_close", "td_close"}:
+                in_cell = False
+            elif item.type == "tr_close" and row is not None:
+                rows.append(row)
+                row = None
+        if rows and rows[0] == ["File/Path", "Metadata"]:
+            for row in rows[1:]:
+                if len(row) != 2 or not row[0]:
+                    continue
+                path = re.sub(
+                    _TABLE_LINK_RE,
+                    lambda match: match.group(1),
+                    row[0],
+                )
+                path = unescape(path)
+                if " Source: " in path:
+                    path = path.rsplit(" Source: ", 1)[1]
+                elif path.startswith("Source: "):
+                    path = path[len("Source: ") :]
+                paths.append(path.strip())
+    return paths
 
 
 @dataclass(frozen=True)
@@ -268,6 +348,7 @@ class ServiceFileSelector(FileSelector):
                 if match:
                     references.append(match.group(1).strip())
                     break
+        references.extend(_metadata_table_paths(text))
         return [
             ref for ref in dict.fromkeys(references) if ref and ref != _CHAT_CONTEXT
         ]

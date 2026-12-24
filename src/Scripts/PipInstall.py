@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -117,7 +116,7 @@ def _write_report(exit_code: int) -> None:
     except Exception:
         pip_version = "unknown"
 
-    report: dict = {
+    report: dict[str, str | int | bool | None] = {
         "step": "pip_install",
         "requirements_file": (
             str(_REQUIREMENTS.relative_to(_PROJECT_ROOT))

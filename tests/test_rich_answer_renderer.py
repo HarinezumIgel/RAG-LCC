@@ -11,12 +11,470 @@ from rich.text import Text
 
 from Grounding.Grounder import Grounder
 from Gui.Colors import BRIGHT_CYAN, ORANGE, TURQUOISE, YELLOW
-from Gui.RichAnswerRenderer import ANSWER_META_SEPARATOR, RichAnswerRenderer
+from Gui.RichAnswerRenderer import (
+    ANSWER_META_SEPARATOR,
+    RichAnswerRenderer,
+    format_compliance_checks,
+)
 from Gui.Symbols import Symbols
 
 
 def _plain(text: str) -> str:
     return re.sub(r"\033\[[0-9;]*m", "", text)
+
+
+def _compliance_check(label: str, *, failed: bool = False) -> str:
+    icon = "⚠️" if failed else "✅"
+    return (
+        f"**{label}**\n\n"
+        "| | | |\n|---|---|---|\n"
+        f"| {icon} **Depth** | 🟢 0 algos passed threshold | vs. required 2 |\n"
+        "| ✅ **Breadth** | 🟢 1 algos had a score | vs. required 3 |"
+    )
+
+
+@pytest.mark.parametrize("width", [80, 160])
+@pytest.mark.parametrize("failed", [False, True])
+def test_source_and_filter_headings_have_one_rendered_blank_line(
+    width: int, failed: bool
+):
+    from types import SimpleNamespace
+
+    from Helpers.Helpers import Helpers
+
+    source = Helpers().build_document_metadata_md(
+        [
+            SimpleNamespace(
+                metadata={"FileName": "doc.pdf", "FilePath": "D:\\docs\\doc.pdf"}
+            ),
+        ]
+    )
+    checks = format_compliance_checks(
+        _compliance_check("Query compliance check", failed=failed),
+        _compliance_check("Answer compliance check"),
+    )
+    markup = source + "\n\n---\n### Filter chain algo results\n\n" + checks
+    output = io.StringIO()
+    RichAnswerRenderer(Console(file=output, width=width)).render(markup, width)
+    lines = output.getvalue().splitlines()
+    for heading, following in (
+        ("Grounded docs, sources and metadata", "File/Path"),
+        ("Filter chain algo results", "Query compliance check"),
+    ):
+        index = next(i for i, line in enumerate(lines) if heading in line)
+        assert not lines[index + 1].strip()
+        assert following in lines[index + 2]
+
+
+@pytest.mark.parametrize("width", [80, 160])
+@pytest.mark.parametrize("with_retriever", [False, True])
+@pytest.mark.parametrize("with_note", [False, True])
+def test_confidence_has_one_heading_and_one_rendered_blank_line(
+    width: int,
+    with_retriever: bool,
+    with_note: bool,
+):
+    from markdown_it import MarkdownIt
+
+    from Config.Config import Config
+    from Gui.ScoreDigest import ScoreDigest
+    from Orchestrator.OrchestratorTypes import RetrieverScoreSummary
+
+    digest = ScoreDigest(Config())
+    summary = digest.build_confidence_summary(
+        level="HIGH",
+        score=0.8,
+        c_top=0.1,
+        c_mean_top3=0.1,
+        c_coverage=0.1,
+        c_local=0.1,
+        c_fallback_penalty=0,
+        top_score=0.8,
+        mean_top3=0.8,
+        coverage=1,
+        local_share=1,
+        evidence_chunks=1,
+        fallback_triggered=False,
+        note="confidence note" if with_note else "",
+        retriever_scores=(
+            {"Vector": RetrieverScoreSummary(best=0.1, hits=1)}
+            if with_retriever
+            else None
+        ),
+    )
+    heading = (
+        "Retrieval and heuristic confidence:"
+        if with_retriever
+        else "Heuristic Confidence:"
+    )
+    assert summary.count(heading) == 1
+    if with_retriever:
+        assert "Heuristic Confidence:" not in summary
+    html = MarkdownIt().enable("table").render(summary)
+    assert f"<h3>{heading}</h3>" in html and "<table>" in html and "C_heuristic" in html
+    if with_note:
+        assert "Note: confidence note" in html
+
+    output = io.StringIO()
+    console = Console(
+        file=output, width=width, force_terminal=True, color_system="truecolor"
+    )
+    RichAnswerRenderer(console).render(
+        "### Grounded docs, sources and metadata\n\n" + summary,
+        width,
+        background="\033[48;5;238m",
+        foreground="\033[38;5;252m",
+    )
+    styled_lines = [Text.from_ansi(line) for line in output.getvalue().splitlines()]
+    lines = [line.plain for line in styled_lines]
+    source = next(
+        line
+        for line in styled_lines
+        if "Grounded docs, sources and metadata" in line.plain
+    )
+    confidence = next(line for line in styled_lines if heading in line.plain)
+    source_style = source.get_style_at_offset(
+        console, source.plain.index("Grounded docs, sources and metadata")
+    )
+    confidence_style = confidence.get_style_at_offset(
+        console, confidence.plain.index(heading)
+    )
+    assert confidence_style.color == source_style.color == Color.from_ansi(5)
+    assert confidence_style.bold
+    index = next(i for i, line in enumerate(lines) if heading in line)
+    assert not lines[index + 1].strip()
+    assert (
+        "Note: confidence note"
+        if with_note
+        else "Retriever →" if with_retriever else "Metric"
+    ) in lines[index + 2]
+    if with_note:
+        assert not lines[index + 3].strip()
+        assert ("Retriever →" if with_retriever else "Metric") in lines[index + 4]
+
+
+@pytest.mark.parametrize("width", [80, 160])
+def test_passing_compliance_summaries_are_side_by_side(width: int):
+    query = _compliance_check("Query compliance check")
+    answer = _compliance_check("Answer compliance check")
+    combined = format_compliance_checks(query, answer)
+    output = io.StringIO()
+    RichAnswerRenderer(Console(file=output, width=width)).render(combined, width)
+    lines = output.getvalue().splitlines()
+    header = next(i for i, line in enumerate(lines) if "Query compliance check" in line)
+    assert "Answer compliance check" in lines[header]
+    assert "─" in lines[header + 1]
+    assert sum(line.count("compliance") for line in lines) == 2
+    assert sum(line.count("Depth") for line in lines) == 2
+    assert sum(line.count("Breadth") for line in lines) == 2
+    assert "…" not in output.getvalue()
+
+
+@pytest.mark.parametrize("failed_check", ["query", "answer"])
+def test_failed_compliance_summaries_remain_stacked(failed_check: str):
+    query = _compliance_check("Query compliance check", failed=failed_check == "query")
+    answer = _compliance_check(
+        "Answer compliance check", failed=failed_check == "answer"
+    )
+    combined = format_compliance_checks(query, answer)
+    assert combined.index("Query compliance check") < combined.index(
+        "Answer compliance check"
+    )
+    output = io.StringIO()
+    RichAnswerRenderer(Console(file=output, width=160)).render(combined, 160)
+    lines = output.getvalue().splitlines()
+    query_header = next(i for i, line in enumerate(lines) if "Query compliance" in line)
+    answer_header = next(
+        i for i, line in enumerate(lines) if "Answer compliance" in line
+    )
+    assert query_header < answer_header
+    assert "─" in lines[query_header + 1]
+    assert "─" in lines[answer_header + 1]
+    assert not any(
+        "Query compliance" in line and "Answer compliance" in line for line in lines
+    )
+
+
+def test_compliance_layout_preserves_detailed_or_missing_checks():
+    query = _compliance_check("Query compliance check")
+    answer = _compliance_check("Answer compliance check")
+    detailed = query.replace(
+        "| | | |", "| Phrase | Score |\n| --- | --- |\n| example | 0.1 |\n\n| | | |"
+    )
+    combined = format_compliance_checks(detailed, answer)
+    assert "| example | 0.1 |" in combined
+    assert "| **Query compliance check** | | | **Answer compliance check**" in combined
+    assert "| **Query compliance check** | | |" in format_compliance_checks(query, "")
+    with_notice = query + "\n✅ **IntentFilter:** score 0"
+    assert "✅ **IntentFilter:** score 0" in format_compliance_checks(
+        with_notice, answer
+    )
+
+
+@pytest.mark.parametrize("width", [80, 160])
+def test_confidence_metrics_render_as_a_terminal_table(width: int):
+    from Chat.Chatter import Chatter
+    from Chat.ConfidenceEvaluator import ConfidenceEvaluator
+    from types import SimpleNamespace
+
+    evaluator = ConfidenceEvaluator()
+    session = SimpleNamespace(final_chunks_to_llm=1)
+    confidence = evaluator.store_answer_confidence(
+        session,
+        [SimpleNamespace(metadata={"rerank_score": 0.8})],
+        emit=False,
+    )
+    notice = Chatter._build_answer_confidence_notice_cli(confidence)
+    output = io.StringIO()
+    console = Console(file=output, width=width, force_terminal=False)
+    RichAnswerRenderer(console).render(notice, width)
+
+    text = output.getvalue()
+    assert "Metric" in text and "Value" in text and "Meaning" in text
+    assert "C_heuristic" in text and "0.84" in text
+    assert "selected_chunks" in text
+    assert "─" in text
+
+
+@pytest.mark.parametrize("width", [80, 125, 160, 240])
+def test_retriever_scores_render_next_to_confidence_metrics(width: int):
+    from types import SimpleNamespace
+
+    from Chat.ConfidenceEvaluator import ConfidenceEvaluator
+    from Orchestrator.OrchestratorTypes import (
+        FusionSummary,
+        RerankerSummary,
+        RetrieverScoreSummary,
+    )
+
+    session = SimpleNamespace(
+        final_chunks_to_llm=1,
+        retriever_best_scores={
+            "Vector": RetrieverScoreSummary(best=0.123, hits=1),
+            "BM25": RetrieverScoreSummary(best=7.5, hits=1),
+        },
+        retriever_language_scores={
+            "Vector": {"en": RetrieverScoreSummary(best=0.123, hits=1)},
+            "BM25": {"de": RetrieverScoreSummary(best=7.5, hits=1)},
+        },
+        fusion_summary=FusionSummary("RRF", 120, 100, 0.0482),
+        reranker_summary=RerankerSummary(100, 1.8, 1.25),
+        reranker_requested=True,
+    )
+    result = ConfidenceEvaluator().store_answer_confidence(
+        session,
+        [SimpleNamespace(metadata={"rerank_score": 0.8})],
+        emit=False,
+    )
+    output = io.StringIO()
+    RichAnswerRenderer(Console(file=output, width=width)).render(result.summary, width)
+
+    text = output.getvalue()
+    assert (
+        "Retriever →" in text
+        and "Lang" in text
+        and "Fusion →" in text
+        and "Reranker →" in text
+    )
+    assert any(
+        "Vector" in line and "0.123" in line and "RRF" in line
+        for line in text.splitlines()
+    )
+    assert any(
+        "BM25" in line and "7.500" in line and "120" in line
+        for line in text.splitlines()
+    )
+    assert "C_heuristic" in text and "1.800" in text and "1.250" in text
+    lines = text.splitlines()
+    meaning_column = next(line.index("Meaning") for line in lines if "Meaning" in line)
+    first_metric = next(i for i, line in enumerate(lines) if "C_heuristic" in line)
+    next_metric = next(i for i, line in enumerate(lines) if "C_top_score" in line)
+    meaning = " ".join(
+        line[meaning_column:].strip() for line in lines[first_metric:next_metric]
+    )
+    assert meaning == "uncalibrated retrieval heuristic in [0,1], not a probability."
+    if width >= 160:
+        assert any(
+            "Vector" in line and "C_heuristic" in line for line in text.splitlines()
+        )
+    assert "Meaning" in text
+    assert "selected_chunks" in text
+    assert "…" not in text
+
+
+@pytest.mark.parametrize("width", [80, 160])
+def test_retrieval_language_column_is_narrow_without_losing_long_codes(width: int):
+    from types import SimpleNamespace
+
+    from Chat.ConfidenceEvaluator import ConfidenceEvaluator
+    from Orchestrator.OrchestratorTypes import RetrieverScoreSummary
+
+    session = SimpleNamespace(
+        final_chunks_to_llm=1,
+        retriever_language_scores={
+            "Vector": {"zh-Hant": RetrieverScoreSummary(best=0.1, hits=1)},
+            "Web": {"unknown": RetrieverScoreSummary(best=1.0, hits=1)},
+        },
+    )
+    result = ConfidenceEvaluator().store_answer_confidence(session, [], emit=False)
+    assert "| Vector | zh-Hant |" in result.summary
+    output = io.StringIO()
+    RichAnswerRenderer(Console(file=output, width=width)).render(result.summary, width)
+    lines = output.getvalue().splitlines()
+    header = next(line for line in lines if "Retriever →" in line and "Lang" in line)
+    start, end = header.index("Lang"), header.index("Hits")
+    assert end - start <= 6
+    vector_index = next(i for i, line in enumerate(lines) if "Vector" in line)
+    language = "".join(
+        line[start:end].strip() for line in lines[vector_index : vector_index + 2]
+    )
+    assert language == "zh-Hant"
+    assert any("Lang: ? = unknown language." in line for line in lines)
+
+
+@pytest.mark.parametrize("width", [60, 80, 125, 160, 240])
+@pytest.mark.parametrize("with_retriever", [False, True])
+def test_quality_tables_render_and_align_at_terminal_widths(
+    width: int, with_retriever: bool
+):
+    from types import SimpleNamespace
+
+    from Chat.ConfidenceEvaluator import ConfidenceEvaluator
+    from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
+    from Orchestrator.OrchestratorTypes import RetrieverScoreSummary
+
+    session = SimpleNamespace(final_chunks_to_llm=1)
+    if with_retriever:
+        session.retriever_best_scores = {
+            "Vector": RetrieverScoreSummary(best=0.2, hits=1)
+        }
+    evaluator = ConfidenceEvaluator()
+    result = evaluator.store_answer_confidence(
+        session,
+        [SimpleNamespace(metadata={"rerank_score": 0.8})],
+        emit=False,
+    )
+    result.judge_model = "judge-model"
+    evaluator.add_quality_dimensions(
+        result,
+        {
+            "evidence_relevance": {"heuristic": 0.74},
+            "retrieval_coverage": {"heuristic": 1.0},
+            "evidence_availability": {"heuristic": 0.79},
+            "internal_consistency": {"llm": 1.0},
+        },
+    )
+    output = io.StringIO()
+    RichAnswerRenderer(Console(file=output, width=width)).render(result.summary, width)
+    text = output.getvalue()
+    lines = text.splitlines()
+    assert "0.74" in text and "1.00" in text and "0.79" in text
+    assert "not assessed" in text and "judge-model" in text
+    assert "Subjective ratings, not probabilities." in text
+    assert "…" not in text
+
+    heuristic_start = next(
+        i for i, line in enumerate(lines) if "Heuristic metric" in line
+    )
+    judge_start = next(
+        i for i, line in enumerate(lines) if "Judge: judge-model" in line
+    )
+    if width >= 80:
+        assert "(no answer quality verification)" in lines[heuristic_start + 1]
+    else:
+        assert "(no answer quality" in lines[heuristic_start + 1]
+        assert "verification)" in lines[heuristic_start + 2]
+    assert "(answer text only)" in lines[judge_start + 1]
+    meanings: list[str]
+    if width >= 150:
+        assert heuristic_start == judge_start
+        assert any(
+            "Evidence relevance" in line and "Internal consistency" in line
+            for line in lines
+        )
+        judge_column = lines[judge_start].index("Judge:")
+        header_index = next(
+            i
+            for i in range(heuristic_start, len(lines))
+            if lines[i].count("Meaning") == 2
+        )
+        first_meaning = lines[header_index].index("Meaning")
+        second_meaning = lines[header_index].index("Meaning", judge_column)
+        end = next(
+            i for i in range(header_index + 2, len(lines)) if not lines[i].strip()
+        )
+        meanings = [
+            " ".join(
+                " ".join(line[first_meaning:judge_column].split())
+                for line in lines[header_index + 2 : end]
+            ),
+            " ".join(
+                " ".join(line[second_meaning:].split())
+                for line in lines[header_index + 2 : end]
+            ),
+        ]
+    else:
+        assert heuristic_start < judge_start
+        meanings = []
+        for start in (heuristic_start, judge_start):
+            header_index = next(
+                i
+                for i in range(start, len(lines))
+                if "Value" in lines[i] and "Meaning" in lines[i]
+            )
+            meaning_column = lines[header_index].index("Meaning")
+            end = next(
+                i for i in range(header_index + 2, len(lines)) if not lines[i].strip()
+            )
+            meanings.append(
+                " ".join(
+                    " ".join(line[meaning_column:].split())
+                    for line in lines[header_index + 2 : end]
+                )
+            )
+    for meaning, metrics in zip(
+        meanings,
+        (
+            QualityDimensionEvaluator.HEURISTIC_METRICS,
+            QualityDimensionEvaluator.JUDGE_METRICS,
+        ),
+    ):
+        meaning = " ".join(meaning.split())
+        for _, explanation in metrics.values():
+            assert explanation in meaning
+
+
+@pytest.mark.parametrize("width", [60, 160])
+@pytest.mark.parametrize("scorer", ["heuristic", "llm"])
+def test_single_quality_table_has_two_line_header(width: int, scorer: str):
+    from types import SimpleNamespace
+
+    from Chat.ConfidenceEvaluator import ConfidenceEvaluator
+
+    evaluator = ConfidenceEvaluator()
+    result = evaluator.store_answer_confidence(
+        SimpleNamespace(final_chunks_to_llm=1),
+        [],
+        emit=False,
+    )
+    result.judge_model = "judge-model"
+    key = "evidence_relevance" if scorer == "heuristic" else "internal_consistency"
+    evaluator.add_quality_dimensions(result, {key: {scorer: 0.0}})
+    output = io.StringIO()
+    RichAnswerRenderer(Console(file=output, width=width)).render(result.summary, width)
+    lines = output.getvalue().splitlines()
+    heading, subtitle = (
+        ("Heuristic metric", "(no answer quality verification)")
+        if scorer == "heuristic"
+        else ("Judge: judge-model", "(answer text only)")
+    )
+    start = next(i for i, line in enumerate(lines) if heading in line)
+    if scorer == "heuristic" and width < 80:
+        assert "(no answer quality" in lines[start + 1]
+        assert "verification)" in lines[start + 2]
+    else:
+        assert subtitle in lines[start + 1]
+    assert "not assessed" in output.getvalue()
 
 
 @pytest.mark.parametrize("background", ["", "\033[48;5;238m"])
@@ -27,7 +485,7 @@ def test_query_notice_is_compact_colored_and_does_not_color_the_answer(backgroun
 
     session = Session()
     session.query = "Do they eat meat?"
-    session.rewritten_query = session.final_retrieval_query = (
+    session.history_rewrite_output_query = session.final_retrieval_query = (
         "Do cats and fish eat meat?"
     )
     session.retrieval_queries_used = [
@@ -205,7 +663,7 @@ def test_terminal_answer_is_bright_cyan_with_configured_background():
     assert style.bgcolor == Color.from_ansi(238)
 
 
-def test_terminal_sections_keep_first_icon_and_use_full_width_brown_separators():
+def test_terminal_sections_keep_first_icon_and_use_blank_separators():
     from Chat.Chatter import Chatter
     from Config.Config import Config
     from unittest.mock import MagicMock
@@ -224,15 +682,129 @@ def test_terminal_sections_keep_first_icon_and_use_full_width_brown_separators()
 
     lines = [Text.from_ansi(line) for line in output.getvalue().splitlines()]
     assert sum(Symbols.sym_icon("CHAT").strip() in line.plain for line in lines) == 1
-    separators = [line for line in lines if line.plain == " " * 60]
-    assert len(separators) == 2
-    for line in separators:
-        assert line.get_style_at_offset(console, 0).bgcolor == Color.from_rgb(
-            198, 168, 137
-        )
-        assert line.get_style_at_offset(console, 59).bgcolor == Color.from_rgb(
-            198, 168, 137
-        )
+    for label in ("Answer", "Confidence"):
+        index = next(i for i, line in enumerate(lines) if label in line.plain)
+        assert not lines[index - 1].plain.strip()
+        assert lines[index - 2].plain.strip()
+    assert "\033[48;2;198;168;137m" not in output.getvalue()
+
+
+@pytest.mark.parametrize("width", [80, 160])
+@pytest.mark.parametrize(
+    "notice",
+    [
+        "📚 **Local-only search** — web search is off; only local sources are searched.",
+        "🚫 **Web search unavailable** — disabled by the administrator.",
+    ],
+)
+def test_terminal_answer_notice_and_topics_have_single_blank_lines(
+    width: int, notice: str
+):
+    from Chat.Chatter import Chatter
+    from Config.Config import Config
+    from unittest.mock import MagicMock
+
+    output = io.StringIO()
+    console = Console(
+        file=output, width=width, force_terminal=True, color_system="truecolor"
+    )
+    chatter = object.__new__(Chatter)
+    chatter.cfg = MagicMock(spec=Config)
+    chatter.cfg.get.return_value = {"bg": "ANSWER_BG", "fg": "ANSWER_FG"}
+    chatter.answer_renderer = RichAnswerRenderer(console)
+    chatter.print_llm_answer("Query details", width)
+    chatter.print_llm_answer(
+        "**Answer:**\n\n" + notice + "\n\n---\n\nAnswer body.",
+        width,
+        section_separator=True,
+    )
+    chatter.print_llm_answer(
+        "\n\n---\n### Grounded docs, sources and metadata\n\n"
+        "| File/Path | Metadata |\n| --- | --- |\n| Source: doc.pdf | Author: A |",
+        width,
+        section_separator=True,
+    )
+    chatter.print_llm_answer(
+        "\n\n---\n### Filter chain algo results\n\n"
+        + format_compliance_checks(
+            _compliance_check("Query compliance check"),
+            _compliance_check("Answer compliance check"),
+        ),
+        width,
+        section_separator=True,
+    )
+    chatter.print_llm_answer(
+        "\n\n---\n\n**Answer confidence:**\n\nHIGH",
+        width,
+        section_separator=True,
+    )
+
+    rendered = _plain(output.getvalue())
+    lines = rendered.splitlines()
+    answer_index = next(i for i, line in enumerate(lines) if "Answer:" in line)
+    assert notice.split("**")[1] in lines[answer_index]
+    assert not lines[answer_index - 1].strip()
+    assert "Query details" in lines[answer_index - 2]
+    for heading in (
+        "Grounded docs, sources and metadata",
+        "Filter chain algo results",
+        "Answer confidence:",
+    ):
+        index = next(i for i, line in enumerate(lines) if heading in line)
+        assert not lines[index - 1].strip()
+        assert lines[index - 2].strip()
+    assert "\033[48;2;198;168;137m" not in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "| Animal | Mammal |\n| --- | --- |\n| Cat | Yes |",
+        "```mermaid\nflowchart LR\nA --> B\n```",
+    ],
+)
+def test_terminal_topic_separator_follows_answer_table_or_code_with_one_blank_line(
+    body: str,
+):
+    output = io.StringIO()
+    renderer = RichAnswerRenderer(Console(file=output, width=80))
+    renderer.render(body, 80)
+    renderer.render("Grounded docs, sources and metadata", 80, section_separator=True)
+    lines = output.getvalue().splitlines()
+    index = next(
+        i
+        for i, line in enumerate(lines)
+        if "Grounded docs, sources and metadata" in line
+    )
+    assert not lines[index - 1].strip()
+    assert lines[index - 2].strip()
+
+
+def test_original_query_is_separated_from_answer(monkeypatch: pytest.MonkeyPatch):
+    import sys
+
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    renderer = RichAnswerRenderer(Console(file=output, width=80))
+    renderer.render("**Answer:** text", 80, original_query="animals")
+    lines = _plain(output.getvalue()).splitlines()
+    assert "Original query: animals" in lines[0]
+    assert not lines[1].strip()
+    assert "Answer: text" in lines[2]
+
+
+def test_terminal_keeps_horizontal_rules_in_generated_answer():
+    from Chat.Chatter import Chatter
+    from Config.Config import Config
+    from unittest.mock import MagicMock
+
+    output = io.StringIO()
+    chatter = object.__new__(Chatter)
+    chatter.cfg = MagicMock(spec=Config)
+    chatter.cfg.get.return_value = {}
+    chatter.answer_renderer = RichAnswerRenderer(Console(file=output, width=80))
+    chatter.print_llm_answer("**Answer:**\n\nFirst.\n\n---\n\nSecond.", 80)
+    assert re.search(r"[-─]{10,}", output.getvalue())
 
 
 @pytest.mark.parametrize("marked", [False, True])
@@ -483,7 +1055,8 @@ def test_grounded_mermaid_fills_every_terminal_cell(terminal_width: int):
     )
 
     lines = output.getvalue().splitlines()
-    body_lines = lines[:-1]
+    assert not _plain(lines[-2]).strip()
+    body_lines = lines[:-2]
     assert all(len(_plain(line)) == 100 for line in lines)
     for line in body_lines:
         decoded = Text.from_ansi(line)

@@ -29,15 +29,12 @@ from typing import Sequence
 from urllib.parse import quote
 
 from VisualMarkers.ImageVisualMarker import marked_image_filename
+from VisualMarkers.TextMatchHelpers import para_matches, tokenize
 from VisualMarkers.VisualMarker import ChunkSnippet, VisualMarker
 
 # Strip known chunker prefixes before token comparison.
 _PAGE_PREFIX_RX = re.compile(r"^\s*Page\s+\d+\s*\n+", re.IGNORECASE)
 _SLIDE_PREFIX_RX = re.compile(r"^\s*Slide\s+\d+(?::[^\n]*)?\n+", re.IGNORECASE)
-
-_MIN_PARA_TOKENS = 4
-_MIN_FRAGMENT_LEN = 12
-_PUNCT_RX = re.compile(r"[^\w\s]")
 
 # Markdown structural prefix: headings, list items, blockquotes, code-fences.
 # Only the first (outermost) structural token is stripped so that e.g.
@@ -78,7 +75,7 @@ class PlainTextVisualMarker(VisualMarker):
             raw = _SLIDE_PREFIX_RX.sub("", raw).strip()
             if not raw:
                 continue
-            snippet_tokens = _tokenize(raw)
+            snippet_tokens = tokenize(raw)
             if not snippet_tokens:
                 continue
             snippet_color = snippet.color if snippet.color else highlight_color
@@ -86,7 +83,7 @@ class PlainTextVisualMarker(VisualMarker):
                 content = line.rstrip("\r\n")
                 if not content.strip():
                     continue
-                if _para_matches(_tokenize(content), snippet_tokens, raw):
+                if para_matches(tokenize(content), snippet_tokens, raw):
                     # If line already marked, keep first color (yellow chunks before orange grounding)
                     if i not in to_highlight:
                         to_highlight[i] = snippet_color
@@ -156,52 +153,3 @@ def _eol(line: str) -> str:
     if line.endswith("\r"):
         return "\r"
     return ""
-
-
-# ---------------------------------------------------------------------------
-# Matching helpers (shared pattern with DocxVisualMarker / PptxVisualMarker)
-# ---------------------------------------------------------------------------
-
-
-def _para_matches(
-    para_tokens: list[str],
-    snippet_tokens: list[str],
-    snippet_text: str,
-) -> bool:
-    if len(para_tokens) >= _MIN_PARA_TOKENS and _contains_sequence(
-        snippet_tokens, para_tokens
-    ):
-        return True
-    for frag in _iter_fragments(snippet_text):
-        frag_tokens = _tokenize(frag)
-        if frag_tokens and _contains_sequence(para_tokens, frag_tokens):
-            return True
-    return False
-
-
-def _contains_sequence(haystack: list[str], needle: list[str]) -> bool:
-    n = len(needle)
-    if n == 0 or len(haystack) < n:
-        return False
-    for i in range(len(haystack) - n + 1):
-        if haystack[i : i + n] == needle:
-            return True
-    return False
-
-
-def _tokenize(text: str) -> list[str]:
-    return _PUNCT_RX.sub(" ", text.lower()).split()
-
-
-def _iter_fragments(text: str):
-    seen: set[str] = set()
-    for line in text.splitlines():
-        stripped = line.strip()
-        if len(stripped) >= _MIN_FRAGMENT_LEN and stripped not in seen:
-            seen.add(stripped)
-            yield stripped
-    for sent in re.split(r"(?<=[\.\!\?])\s+", text):
-        stripped = sent.strip()
-        if len(stripped) >= _MIN_FRAGMENT_LEN and stripped not in seen:
-            seen.add(stripped)
-            yield stripped

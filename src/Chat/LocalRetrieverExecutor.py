@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Any, cast
 
 from Algos.Synonyms import Synonyms
@@ -12,6 +13,8 @@ from Globals.Session import Session
 from Gui.Colors import YELLOW
 from Helpers.DebugHelper import DebugHelper
 from Orchestrator import FlowConfig
+from Orchestrator.FlowVisionalizer import FlowVisionalizer
+from Orchestrator.OrchestratorHelper import OrchestratorHelper
 from Orchestrator.OrchestratorMessages import OrchestratorMessages
 from Orchestrator.OrchestratorTypes import VectorStageResult
 from Retrievers.BM25Retriever import BM25Retriever
@@ -42,7 +45,7 @@ class LocalRetrieverExecutor(RagRetrievalContext):
         return kwargs
 
     @staticmethod
-    def _resolve_file_filter(mySession: Session) -> dict[str, Any] | None:
+    def resolve_file_filter(mySession: Session) -> dict[str, Any] | None:
         """Extract the shared metadata file/path filter from base_kwargs."""
         if mySession.base_kwargs and "filter" in mySession.base_kwargs:
             return mySession.base_kwargs["filter"]
@@ -60,7 +63,7 @@ class LocalRetrieverExecutor(RagRetrievalContext):
             if isinstance(language_value, dict):
                 language_dict = cast(dict[str, Any], language_value)
                 language_value = language_dict.get("$eq")
-            normalized = self._normalize_language_bucket(language_value)
+            normalized = self.normalize_language_bucket(language_value)
             if normalized:
                 return normalized
 
@@ -69,14 +72,18 @@ class LocalRetrieverExecutor(RagRetrievalContext):
             getattr(mySession, "current_query_lang", None),
             getattr(mySession, "user_language", None),
         ):
-            normalized = self._normalize_language_bucket(candidate)
+            normalized = self.normalize_language_bucket(candidate)
             if normalized:
                 return normalized
 
         return "default"
 
-    def _normalize_language_bucket(self, language: Any) -> str | None:
-        """Normalize language names/codes to lower-case ISO-ish bucket code."""
+    def normalize_language_bucket(self, language: Any) -> str | None:
+        """Normalize a language name or code for indexed retrieval.
+
+        Known names use the shared language mapping. Empty values return None;
+        other values are stripped and lowercased.
+        """
         text = str(language or "").strip().lower()
         if not text:
             return None
@@ -92,28 +99,28 @@ class LocalRetrieverExecutor(RagRetrievalContext):
 
         return text
 
-    def _shape_graph_regex_stage_queries(
+    def shape_indexed_stage_queries(
         self,
         mySession: Session,
         *,
         language_bucket: str | None,
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         enable_translation: bool = True,
         enable_synonym_expansion: bool = True,
     ) -> tuple[str, str]:
-        """Shape Graph/Regex stage queries for one language bucket.
+        """Shape shared BM25/Graph/Regex queries for one language bucket.
 
         Retrieval queries are normalized to English upstream, or kept in the
         user's language when the flow uses NATIVE retrieval. Translation runs
         source->bucket language; WordNet expansion only applies to English
         queries. Both are independently controlled by orchestration-flow toggles.
         """
-        target_language = self._normalize_language_bucket(language_bucket)
+        target_language = self.normalize_language_bucket(language_bucket)
         source_language = "en"
         if self._is_native_retrieval(mySession):
             source_language = (
-                self._normalize_language_bucket(
+                self.normalize_language_bucket(
                     getattr(mySession, "retrieval_language", None)
                 )
                 or "en"
@@ -142,40 +149,53 @@ class LocalRetrieverExecutor(RagRetrievalContext):
                 )
 
         def _shape_one_query(query: str) -> str:
+            """Expand and translate one indexed query for the selected stage."""
             stage_query = str(query or "").strip()
             if not stage_query:
                 return stage_query
-
+            # Synony expanstion
             if enable_synonym_expansion:
+                FlowVisionalizer.print_label(
+                    mySession, "F20", f"started Lang={target_language or 'unknown'}"
+                )
                 expanded = self._expand_indexed_query_with_synonyms(stage_query).strip()
                 stage_query = expanded or stage_query
 
             if should_translate and target_language is not None:
                 pair_key = f"{source_language}->{target_language or '?'}"
                 try:
+                    FlowVisionalizer.print_label(
+                        mySession, "F21", f"started Lang={target_language}"
+                    )
                     translated_obj = self._shared.translate_query_text(
                         stage_query, target_language, source_language
                     )
+                    translated = str(translated_obj or "").strip()
+                    if not translated:
+                        raise QueryTranslationError(
+                            f"Indexed translation {pair_key} returned empty text"
+                        )
                 except QueryTranslationError:
+                    FlowVisionalizer.print_label(
+                        mySession, "F21", f"failed Lang={target_language}"
+                    )
                     raise
                 except Exception as exc:
+                    FlowVisionalizer.print_label(
+                        mySession, "F21", f"failed Lang={target_language}"
+                    )
                     raise QueryTranslationError(
                         f"Indexed translation {pair_key} failed: {exc}"
                     ) from exc
-                translated = str(translated_obj or "").strip()
-                if not translated:
-                    raise QueryTranslationError(
-                        f"Indexed translation {pair_key} returned empty text"
-                    )
                 return translated
 
             return stage_query
 
-        primary = _shape_one_query(primary_query)
+        primary = _shape_one_query(main_retrieval_query)
         guardrail = (
             primary
-            if guardrail_query == primary_query
-            else _shape_one_query(guardrail_query)
+            if secondary_guardrail_query == main_retrieval_query
+            else _shape_one_query(secondary_guardrail_query)
         )
         return primary, guardrail
 
@@ -225,20 +245,20 @@ class LocalRetrieverExecutor(RagRetrievalContext):
         *,
         mySession: Session,
         retriever: Any,
+        directory_for_collection: Callable[[str], str],
         label: str,
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         use_guardrail: bool,
         file_filter: dict[str, Any] | None,
     ) -> tuple[list[Any], int, int]:
-        """Run one indexed retriever on final and optional guardrail query.
+        """Run one indexed retriever on main and optional guardrail queries.
 
-        The guardrail query is the pre-rewrite English seed retrieval query
-        (``orig_translated_query_en``), used as a second retrieval leg when it
-        differs from the final rewritten query.
+        The flow selects both query sources; the guardrail runs when enabled
+        and its query differs from the main query.
 
         Returns:
-            (docs, top_k_orig_query_en, top_k_post_rewrite_query_en)
+            (docs, guardrail_retrieval_hit_count, main_retrieval_hit_count)
         """
         assert self.collection is not None
 
@@ -260,47 +280,88 @@ class LocalRetrieverExecutor(RagRetrievalContext):
         )
         _t_block = time.perf_counter()
 
-        index_dir = retriever.get_index_dir(self.collection_name)
+        index_dir = directory_for_collection(self.collection_name)
         retriever.load_or_rebuild(
             index_dir,
             self.collection_name,
             self.collection,
         )
 
-        self.pretty.write("I", label, f"Query: {primary_query!r}", color=YELLOW)
-        docs_final = retriever.query(
-            primary_query,
-            k=mySession.retriever_k or 100,
-            file_filter=file_filter,
+        self.pretty.write("I", label, f"Query: {main_retrieval_query!r}", color=YELLOW)
+        language = file_filter.get("Language") if file_filter else None
+        language_label = language if isinstance(language, str) else "unknown"
+        marker = {"BM25": "F23", "Graph": "F24", "Regex": "F25"}.get(label)
+        FlowVisionalizer.print_label(
+            mySession, marker, f"started Lang={language_label}"
         )
-        OrchestratorMessages.record_retrieval_query(mySession, primary_query)
-        for doc in docs_final:
-            doc.metadata["retriever_sources"] = label
-
-        docs = docs_final
-        top_k_orig_query_en: int = 0
-        top_k_post_rewrite_query_en: int = len(docs_final)
-
-        if use_guardrail:
-            # Guardrail leg: query again with the pre-rewrite English seed
-            # retrieval query to recover when rewrite/post-rewrite translation
-            # drifts away from the user intent.
-            self.pretty.write(
-                "I", label, f"Guardrail query: {guardrail_query!r}", color=YELLOW
-            )
-            docs_seed = retriever.query(
-                guardrail_query,
+        try:
+            main_docs = retriever.query(
+                main_retrieval_query,
                 k=mySession.retriever_k or 100,
                 file_filter=file_filter,
             )
-            OrchestratorMessages.record_retrieval_query(mySession, guardrail_query)
-            for doc in docs_seed:
+        except Exception:
+            FlowVisionalizer.print_label(
+                mySession, marker, f"failed Lang={language_label}"
+            )
+            raise
+        FlowVisionalizer.print_label(
+            mySession, marker, f"completed Lang={language_label} hits={len(main_docs)}"
+        )
+        OrchestratorHelper.record_retriever_scores(mySession, label, main_docs)
+        OrchestratorMessages.record_retrieval_query(mySession, main_retrieval_query)
+        for doc in main_docs:
+            doc.metadata["retriever_sources"] = label
+
+        docs = main_docs
+        guardrail_retrieval_hit_count: int = 0
+        main_retrieval_hit_count: int = len(main_docs)
+
+        if use_guardrail:
+            # The optional second query can recover results missed by the main query.
+            self.pretty.write(
+                "I",
+                label,
+                f"Guardrail query: {secondary_guardrail_query!r}",
+                color=YELLOW,
+            )
+            FlowVisionalizer.print_label(
+                mySession, marker, f"started Lang={language_label}", variant="secondary"
+            )
+            try:
+                guardrail_docs = retriever.query(
+                    secondary_guardrail_query,
+                    k=mySession.retriever_k or 100,
+                    file_filter=file_filter,
+                )
+            except Exception:
+                FlowVisionalizer.print_label(
+                    mySession,
+                    marker,
+                    f"failed Lang={language_label}",
+                    variant="secondary",
+                )
+                raise
+            FlowVisionalizer.print_label(
+                mySession,
+                marker,
+                f"completed Lang={language_label} hits={len(guardrail_docs)}",
+                variant="secondary",
+            )
+            OrchestratorHelper.record_retriever_scores(mySession, label, guardrail_docs)
+            OrchestratorMessages.record_retrieval_query(
+                mySession, secondary_guardrail_query
+            )
+            for doc in guardrail_docs:
                 doc.metadata["retriever_sources"] = label
-            top_k_orig_query_en = len(docs_seed)
-            if docs_seed:
+            guardrail_retrieval_hit_count = len(guardrail_docs)
+            if guardrail_docs:
+                FlowVisionalizer.print_label(
+                    mySession, "F26", f"started Lang={language_label}", variant=label
+                )
                 docs = BM25Retriever.reciprocal_rank_fusion(
-                    docs_final,
-                    docs_seed,
+                    main_docs,
+                    guardrail_docs,
                     k=self.bm25_retriever.rrf_k,
                     labels=[label, label],
                     weights=[1.0, 1.0],
@@ -317,22 +378,21 @@ class LocalRetrieverExecutor(RagRetrievalContext):
             f"stop  {label_lower} block n={len(docs)} elapsed={time.perf_counter() - _t_block:.3f}s",
         )
 
-        return docs, top_k_orig_query_en, top_k_post_rewrite_query_en
+        return docs, guardrail_retrieval_hit_count, main_retrieval_hit_count
 
-    def _run_vector_retriever_with_guardrail(
+    def run_vector_retriever_with_guardrail(
         self,
         *,
         mySession: Session,
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         use_guardrail: bool,
         alternate_queries: list[str],
     ) -> VectorStageResult:
-        """Run vector retrieval on final and optional guardrail query.
+        """Run vector retrieval on main and optional guardrail queries.
 
-        The guardrail query is the pre-rewrite English seed retrieval query
-        (``orig_translated_query_en``), used as a second retrieval leg when it
-        differs from the final rewritten query.
+        The flow selects both query sources; the guardrail runs when enabled
+        and its query differs from the main query.
 
         Also runs alternate-query fanout and de-duplicates added chunks by id.
 
@@ -356,42 +416,80 @@ class LocalRetrieverExecutor(RagRetrievalContext):
         )
         _t_vec = time.perf_counter()
         vector_kwargs = self._vector_kwargs(mySession)
+        tracked_queries = getattr(mySession, "vector_hyde_search_queries", None)
 
-        self.pretty.write("I", "Chroma", f"Query: {primary_query!r}", color=YELLOW)
-        hits_final: list[Any] = self.vector_store.similarity_search_with_score(
-            primary_query,
-            **vector_kwargs,
+        self.pretty.write(
+            "I", "Chroma", f"Query: {main_retrieval_query!r}", color=YELLOW
         )
-        OrchestratorMessages.record_retrieval_query(mySession, primary_query)
-        vector_docs_final = self.chatContext.annotate_chunks(hits_final)
-        for doc in vector_docs_final:
+        FlowVisionalizer.print_label(mySession, "F22", "started")
+        try:
+            main_hits: list[Any] = self.vector_store.similarity_search_with_score(
+                main_retrieval_query,
+                **vector_kwargs,
+            )
+        except Exception:
+            FlowVisionalizer.print_label(mySession, "F22", "failed")
+            raise
+        FlowVisionalizer.print_label(
+            mySession, "F22", f"completed hits={len(main_hits)}"
+        )
+        if tracked_queries is not None:
+            tracked_queries.add(main_retrieval_query)
+        OrchestratorMessages.record_retrieval_query(mySession, main_retrieval_query)
+        main_vector_docs = self.chatContext.annotate_chunks(main_hits)
+        OrchestratorHelper.record_retriever_scores(
+            mySession, "Vector", main_vector_docs
+        )
+        for doc in main_vector_docs:
             doc.metadata["retriever_sources"] = "Vector"
 
-        vector_docs = vector_docs_final
-        top_k_orig_query_en: int = 0
-        top_k_post_rewrite_query_en: int = len(vector_docs_final)
+        vector_docs = main_vector_docs
+        guardrail_retrieval_hit_count: int = 0
+        main_retrieval_hit_count: int = len(main_vector_docs)
 
         if use_guardrail:
             self.pretty.write(
-                "I", "Chroma", f"Guardrail query: {guardrail_query!r}", color=YELLOW
+                "I",
+                "Chroma",
+                f"Guardrail query: {secondary_guardrail_query!r}",
+                color=YELLOW,
             )
             try:
-                # Guardrail leg mirrors indexed retrievers: fuse final-query and
-                # pre-rewrite English seed-retrieval-query hits so retrieval
-                # remains resilient to rewrite drift.
-                hits_seed: list[Any] = self.vector_store.similarity_search_with_score(
-                    guardrail_query,
-                    **vector_kwargs,
+                # Fuse the main and guardrail results, as for indexed retrievers.
+                FlowVisionalizer.print_label(
+                    mySession, "F22", "started", variant="secondary"
                 )
-                OrchestratorMessages.record_retrieval_query(mySession, guardrail_query)
-                vector_docs_seed = self.chatContext.annotate_chunks(hits_seed)
-                for doc in vector_docs_seed:
+                guardrail_hits: list[Any] = (
+                    self.vector_store.similarity_search_with_score(
+                        secondary_guardrail_query,
+                        **vector_kwargs,
+                    )
+                )
+                FlowVisionalizer.print_label(
+                    mySession,
+                    "F22",
+                    f"completed hits={len(guardrail_hits)}",
+                    variant="secondary",
+                )
+                if tracked_queries is not None:
+                    tracked_queries.add(secondary_guardrail_query)
+                OrchestratorMessages.record_retrieval_query(
+                    mySession, secondary_guardrail_query
+                )
+                guardrail_vector_docs = self.chatContext.annotate_chunks(guardrail_hits)
+                OrchestratorHelper.record_retriever_scores(
+                    mySession, "Vector", guardrail_vector_docs
+                )
+                for doc in guardrail_vector_docs:
                     doc.metadata["retriever_sources"] = "Vector"
-                top_k_orig_query_en = len(vector_docs_seed)
-                if vector_docs_seed:
+                guardrail_retrieval_hit_count = len(guardrail_vector_docs)
+                if guardrail_vector_docs:
+                    FlowVisionalizer.print_label(
+                        mySession, "F26", "started", variant="Vector"
+                    )
                     vector_docs = BM25Retriever.reciprocal_rank_fusion(
-                        vector_docs_final,
-                        vector_docs_seed,
+                        main_vector_docs,
+                        guardrail_vector_docs,
                         k=self.bm25_retriever.rrf_k,
                         labels=["Vector", "Vector"],
                         weights=[1.0, 1.0],
@@ -399,10 +497,13 @@ class LocalRetrieverExecutor(RagRetrievalContext):
             except Exception as seed_exc:
                 # Vector guardrail failures should not abort the whole turn.
                 # We keep the primary-query result set and continue.
+                FlowVisionalizer.print_label(
+                    mySession, "F22", "failed", variant="secondary"
+                )
                 self.pretty.write(
                     "W",
                     "MultiQuery",
-                    f"Seed-query vector search failed: {seed_exc}",
+                    f"Guardrail-query vector search failed: {seed_exc}",
                 )
 
         self.perf_logger.log(
@@ -424,15 +525,32 @@ class LocalRetrieverExecutor(RagRetrievalContext):
                     color=YELLOW,
                 )
                 try:
+                    FlowVisionalizer.print_label(
+                        mySession,
+                        "F22",
+                        f"started alternate={query_index}",
+                        variant="alternate",
+                    )
                     alt_hits: list[Any] = (
                         self.vector_store.similarity_search_with_score(
                             alt_query,
                             **vector_kwargs,
                         )
                     )
+                    FlowVisionalizer.print_label(
+                        mySession,
+                        "F22",
+                        f"completed alternate={query_index} hits={len(alt_hits)}",
+                        variant="alternate",
+                    )
+                    if tracked_queries is not None:
+                        tracked_queries.add(alt_query)
                     executed_alternates.append(alt_query)
                     OrchestratorMessages.record_retrieval_query(mySession, alt_query)
                     alt_docs = self.chatContext.annotate_chunks(alt_hits)
+                    OrchestratorHelper.record_retriever_scores(
+                        mySession, "Vector", alt_docs
+                    )
                     for doc in alt_docs:
                         doc_id = str(doc.metadata.get("id", doc.page_content))
                         if doc_id not in existing_ids:
@@ -440,6 +558,12 @@ class LocalRetrieverExecutor(RagRetrievalContext):
                             vector_docs.append(doc)
                             existing_ids.add(doc_id)
                 except Exception as alt_exc:
+                    FlowVisionalizer.print_label(
+                        mySession,
+                        "F22",
+                        f"failed alternate={query_index}",
+                        variant="alternate",
+                    )
                     self.pretty.write(
                         "W",
                         "MultiQuery",
@@ -456,63 +580,58 @@ class LocalRetrieverExecutor(RagRetrievalContext):
 
         return VectorStageResult(
             vector_docs=vector_docs,
-            top_k_orig_query_en=top_k_orig_query_en,
-            top_k_post_rewrite_query_en=top_k_post_rewrite_query_en,
+            guardrail_retrieval_hit_count=guardrail_retrieval_hit_count,
+            main_retrieval_hit_count=main_retrieval_hit_count,
             alternate_queries=executed_alternates,
         )
 
     @staticmethod
-    def _mode_flags_for_local_retrievers(
+    def mode_flags_for_local_retrievers(
         retrieve_mode: str,
     ) -> tuple[bool, bool, bool, bool]:
         """Return enabled flags for Vector/BM25/Graph/Regex local retrievers."""
         return FlowConfig.mode_flags_for_local_retrievers(retrieve_mode)
 
     @staticmethod
-    def _is_guardrail_query_active(primary_query: str, guardrail_query: str) -> bool:
-        """Return True when the pre-rewrite English seed query should run.
-
-        The second guardrail leg runs only when this seed retrieval query is
-        distinct from the final rewritten retrieval query.
-        """
+    def _is_guardrail_query_active(
+        main_retrieval_query: str, secondary_guardrail_query: str
+    ) -> bool:
+        """Return True when the secondary query differs from the main query."""
         return bool(
-            guardrail_query and guardrail_query.lower() != primary_query.strip().lower()
+            secondary_guardrail_query
+            and secondary_guardrail_query.lower()
+            != main_retrieval_query.strip().lower()
         )
 
     def _resolve_guardrail_queries(
         self,
         *,
-        bm25_query: str,
-        orig_translated_query_en: str,
+        main_retrieval_query: str,
+        flow_translation_source_query: str,
     ) -> tuple[str, str, bool]:
-        """Resolve primary and guardrail retrieval query forms.
-
-        ``primary_query`` is the final rewritten retrieval query.
-        ``guardrail_query`` is the pre-rewrite English seed retrieval query.
-        The guardrail leg is active only when both forms differ.
-        """
-        primary_query: str = bm25_query or ""
-        guardrail_query: str = (orig_translated_query_en or "").strip()
+        """Use the flow's translation-source query as the secondary query."""
+        main_retrieval_query = main_retrieval_query or ""
+        secondary_guardrail_query: str = (flow_translation_source_query or "").strip()
         use_guardrail: bool = self._is_guardrail_query_active(
-            primary_query,
-            guardrail_query,
+            main_retrieval_query,
+            secondary_guardrail_query,
         )
-        return primary_query, guardrail_query, use_guardrail
+        return main_retrieval_query, secondary_guardrail_query, use_guardrail
 
     @staticmethod
-    def _accumulate_topk_counts(
-        current_orig_query_en: int,
-        current_post_rewrite_query_en: int,
-        add_orig_query_en: int,
-        add_post_rewrite_query_en: int,
+    def accumulate_retrieval_hit_counts(
+        current_guardrail_hits: int,
+        current_main_hits: int,
+        additional_guardrail_hits: int,
+        additional_main_hits: int,
     ) -> tuple[int, int]:
         """Return updated guardrail counters after adding one retriever leg."""
         return (
-            current_orig_query_en + add_orig_query_en,
-            current_post_rewrite_query_en + add_post_rewrite_query_en,
+            current_guardrail_hits + additional_guardrail_hits,
+            current_main_hits + additional_main_hits,
         )
 
-    def _indexed_retriever_specs(
+    def indexed_retriever_specs(
         self,
         mySession: Session,
         *,
@@ -557,28 +676,27 @@ class LocalRetrieverExecutor(RagRetrievalContext):
             ),
         ]
 
-    def _run_indexed_local_retrievers(
+    def run_indexed_local_retrievers(
         self,
         mySession: Session,
         *,
         indexed_specs: list[tuple[str, bool, float, Any, int, Any]],
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
         use_guardrail: bool,
         file_filter: dict[str, Any] | None,
     ) -> tuple[dict[str, list[Any]], int, int]:
         """Run BM25/Graph/Regex retrieval specs and collect guardrail counters.
 
-        Guardrail counters compare hits from the pre-rewrite English seed
-        retrieval query versus the final rewritten retrieval query.
+        Counts reflect the queries actually dispatched, not their source forms.
         """
         indexed_docs: dict[str, list[Any]] = {
             "BM25": [],
             "Graph": [],
             "Regex": [],
         }
-        top_k_orig_query_en: int = 0
-        top_k_post_rewrite_query_en: int = 0
+        guardrail_retrieval_hit_count: int = 0
+        main_retrieval_hit_count: int = 0
 
         for (
             label,
@@ -592,68 +710,67 @@ class LocalRetrieverExecutor(RagRetrievalContext):
                 continue
             if label == "BM25":
                 assert self.persist_directory is not None
+                directory_for_collection = retriever.get_bm25_dir
+            elif label == "Graph":
+                directory_for_collection = retriever.get_graph_dir
+            elif label == "Regex":
+                directory_for_collection = retriever.get_regex_dir
+            else:
+                raise ValueError(f"Unknown indexed retriever: {label!r}")
 
             (
                 docs,
-                top_k_orig,
-                top_k_post,
+                guardrail_hits,
+                main_hits,
             ) = self._run_indexed_retriever_with_guardrail(
                 mySession=mySession,
                 retriever=retriever,
+                directory_for_collection=directory_for_collection,
                 label=label,
-                primary_query=primary_query,
-                guardrail_query=guardrail_query,
+                main_retrieval_query=main_retrieval_query,
+                secondary_guardrail_query=secondary_guardrail_query,
                 use_guardrail=use_guardrail,
                 file_filter=file_filter,
             )
             indexed_docs[label] = docs
-            top_k_orig_query_en += top_k_orig
-            top_k_post_rewrite_query_en += top_k_post
+            guardrail_retrieval_hit_count += guardrail_hits
+            main_retrieval_hit_count += main_hits
             if DebugHelper.check_session(mySession, debug_level):
                 debug_printer(docs)
 
-        return indexed_docs, top_k_orig_query_en, top_k_post_rewrite_query_en
+        return indexed_docs, guardrail_retrieval_hit_count, main_retrieval_hit_count
 
-    def _store_guardrail_retrieval_topk(
+    def store_guardrail_retrieval_hit_counts(
         self,
         mySession: Session,
         *,
-        top_k_orig_query_en: int,
-        top_k_post_rewrite_query_en: int,
+        guardrail_retrieval_hit_count: int,
+        main_retrieval_hit_count: int,
     ) -> None:
-        """Store guardrail dual-query retrieval counts on the session.
-
-        ``*_orig_query_en`` fields track the pre-rewrite English seed retrieval
-        query. ``*_post_rewrite_query_en`` fields track the final rewritten
-        retrieval query.
-        """
+        """Store summed main and guardrail search hits before fusion."""
         # These counters are only meaningful when the guardrail second leg ran.
-        mySession.retrieval_top_k_orig_query_en = top_k_orig_query_en
-        mySession.retrieval_top_k_post_rewrite_query_en = top_k_post_rewrite_query_en
-        mySession.retrieval_top_k_seed_query = top_k_orig_query_en
-        mySession.retrieval_top_k_final_query = top_k_post_rewrite_query_en
-        mySession.retrieval_top_k_before_t2 = top_k_orig_query_en
-        mySession.retrieval_top_k_after_t2 = top_k_post_rewrite_query_en
+        mySession.guardrail_retrieval_hit_count = guardrail_retrieval_hit_count
+        mySession.main_retrieval_hit_count = main_retrieval_hit_count
         self.pretty.write(
             "I",
             "LangDrift",
-            f"retrieval_top_k_orig_query_en={top_k_orig_query_en}  "
-            f"retrieval_top_k_post_rewrite_query_en={top_k_post_rewrite_query_en}",
+            f"guardrail_retrieval_hit_count={guardrail_retrieval_hit_count}  "
+            f"main_retrieval_hit_count={main_retrieval_hit_count}",
         )
 
     def _fetch_local_docs(
         self,
         mySession: Session,
         retrieve_mode: str,
-        bm25_query: str,
+        main_retrieval_query: str,
         alternate_queries: list[str],
-        orig_translated_query_en: str = "",
+        flow_translation_source_query: str = "",
     ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
         """Delegate local retrieval orchestration to Orchestrator."""
         return self.orchestrator.run_local_retrievers(
             mySession,
             retrieve_mode,
-            bm25_query,
+            main_retrieval_query,
             alternate_queries,
-            orig_translated_query_en,
+            flow_translation_source_query,
         )

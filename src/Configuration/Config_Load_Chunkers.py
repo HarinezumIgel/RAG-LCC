@@ -147,7 +147,7 @@ _METADATA_EXTRACTION: dict[str, Any] = {
     },
     # PDF page identity is always captured independently of this switch:
     # PageNumber is the physical 1-based index; PageLabel is the printed label.
-    # Append a "Document metadata" section (author/dates/pages per source
+    # Append a "Grounded docs, sources and metadata" section (author/dates/pages per source
     # file) to CLI and RAGChatService answers, built from the harvested fields.
     "SHOW_IN_ANSWER": True,
 }

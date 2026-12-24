@@ -109,8 +109,8 @@ class StubSession:
         self.turns = turns
         self.prune_batch = prune_batch
         self.debug_level = debug_level
-        self.orig_translated_query_en: str | None = None
-        self.post_rewrite_query_en: str | None = None
+        self.history_rewrite_input_query: str | None = None
+        self.final_retrieval_query: str | None = None
         self.effective_query: str | None = None
         self.effective_query_reason: str | None = None
 
@@ -221,6 +221,17 @@ class ContextShell:
             "No source section; sources are discussed in prose.\n",
         ),
         ("### Sources\n- Cats.md", ""),
+        (
+            "Answer.\n\n### Grounded docs, sources and metadata\n"
+            "| File/Path | Metadata |\n| --- | --- |\n| Source: doc.pdf | Author: A |\n"
+            "\n### Answer confidence\nHIGH",
+            "Answer.\n\n### Answer confidence\nHIGH",
+        ),
+        (
+            "Answer.\n\n### Sources and metadata\n"
+            "| File/Path | Metadata |\n| --- | --- |\n| Source: old.pdf | Author: A |",
+            "Answer.",
+        ),
     ],
 )
 def test_stored_history_omits_only_assistant_source_sections(answer, expected):
@@ -594,8 +605,8 @@ class TestAddChatTurnQueryLang:
     def test_stores_query_forms_in_metadata(self):
         ctx = ContextShell()
         session = StubSession(current_query_lang="german")
-        session.orig_translated_query_en = "what do hedgehogs eat"
-        session.post_rewrite_query_en = "what do hedgehogs eat in winter"
+        session.history_rewrite_input_query = "what do hedgehogs eat"
+        session.final_retrieval_query = "what do hedgehogs eat in winter"
         session.effective_query = "what do hedgehogs eat in winter"
         session.effective_query_reason = "translated+rewritten"
 
@@ -611,8 +622,8 @@ class TestAddChatTurnQueryLang:
     def test_history_text_keeps_original_user_query(self):
         ctx = ContextShell()
         session = StubSession(current_query_lang="german")
-        session.orig_translated_query_en = "what do hedgehogs eat"
-        session.post_rewrite_query_en = "what do hedgehogs eat in winter"
+        session.history_rewrite_input_query = "what do hedgehogs eat"
+        session.final_retrieval_query = "what do hedgehogs eat in winter"
 
         ctx.add_chat_turn(session, "was essen igel", "Sie essen ...")
 

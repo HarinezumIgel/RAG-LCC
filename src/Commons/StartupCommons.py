@@ -51,6 +51,7 @@ from Gui.PrettyWriter import PrettyWriter
 from Gui.Symbols import Symbols
 from Helpers.DebugHelper import DebugHelper
 from Helpers.Helpers import Helpers
+from Helpers.TLS import tls_diagnostics
 
 
 def suppress_argos_logging(debug_level: int = 0) -> None:
@@ -352,13 +353,6 @@ class StartupCommons:
                 color=RED,
             )
             StartupCommons._die()
-
-    @staticmethod
-    def _ensure_started_from_project_root(cfg: Config) -> None:
-        """Ensure cwd matches the configured project root path."""
-        StartupCommons._ensure_absolute_path_not_indirect(cfg)
-        project_root = StartupCommons._resolve_project_root(cfg)
-        StartupCommons._ensure_cwd_matches_project_root(project_root)
 
     @staticmethod
     def _ensure_safe_startup_root(cfg: Config) -> None:
@@ -758,7 +752,7 @@ class StartupCommons:
             if active_endpoint == "ollama":
                 probe_path = "/api/tags"
                 generate_path = "/api/generate"
-                default_port = 11434
+                default_port = 11444 if endpoint_args["TLS_ENABLED"] else 11434
             elif active_endpoint == "vllm":
                 path_suffix = (
                     base_url[len(configured_base) :]
@@ -767,7 +761,7 @@ class StartupCommons:
                 )
                 probe_path = "/v1/models"
                 generate_path = path_suffix
-                default_port = 8000
+                default_port = 4001 if endpoint_args["TLS_ENABLED"] else 4000
             else:
                 msg = (
                     f"Invalid _ACTIVE_ENDPOINT: {active_endpoint!r}. "
@@ -784,15 +778,23 @@ class StartupCommons:
                     default_port=default_port,
                     headers=probe_headers,
                     label=active_endpoint.upper(),
+                    verify=endpoint_args["VERIFY_TLS"],
                 )
                 reachable = effective_url is not None
             else:
                 probe_url = f"{configured_base}{probe_path}"
                 pretty.write("I", active_endpoint.upper(), f"Probing {probe_url}")
                 try:
-                    requests.get(
-                        probe_url, headers=probe_headers, timeout=2
-                    ).raise_for_status()
+                    with tls_diagnostics(
+                        cfg, pretty, probe_url, endpoint_args["VERIFY_TLS"]
+                    ):
+                        response = requests.get(
+                            probe_url,
+                            headers=probe_headers,
+                            timeout=2,
+                            verify=endpoint_args["VERIFY_TLS"],
+                        )
+                    response.raise_for_status()
                     pretty.write(
                         "I", active_endpoint.upper(), f"Probing {probe_url} → OK"
                     )

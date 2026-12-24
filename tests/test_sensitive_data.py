@@ -85,3 +85,15 @@ def test_ragload_default_width_keeps_index_message_on_one_line(
 
     assert "\n" in writer.write("I", "BM25", message, max_line_length=140)
     assert "\n" in writer.write("I", "BM25", message + " more words beyond the limit")
+
+
+def test_pretty_writer_can_skip_wrapping_without_skipping_redaction(capsys) -> None:
+    writer = PrettyWriter(logger=logging.getLogger("test_no_wrap"), always_on=True)
+    message = "example " * 20 + "api_key=private-value"
+
+    formatted = writer.write("I", "Table", message, max_line_length=60, wrap=False)
+
+    assert "\n" not in formatted
+    assert "private-value" not in formatted
+    assert "******" in formatted
+    assert capsys.readouterr().out.count("\n") == 1

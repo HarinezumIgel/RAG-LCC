@@ -4,6 +4,7 @@ import os
 import sys
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -11,6 +12,134 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from Chat.RAGChatImpl import RAGChatImpl
 from Gui.Colors import CYAN, GREEN, YELLOW
+
+
+@pytest.mark.parametrize("web", [False, True])
+def test_rerank_display_shows_longer_scored_text(web: bool, capsys) -> None:
+    from Chat.RetrievalReranker import RetrievalReranker
+    from Gui.PrettyWriter import PrettyWriter
+
+    text = "x" * 140
+    doc = _doc("example.pdf", text if not web else "page content", "en")
+    doc.metadata["chunk_id"] = "rerank-id"
+    if web:
+        doc.metadata.update(Source="Web", snippet=text)
+    writer = object.__new__(PrettyWriter)
+    writer.always_on = True
+    writer.logger = Mock()
+    writer.cfg = Mock()
+    writer.cfg.get.return_value = 100
+    pretty = SimpleNamespace(write=Mock(wraps=writer.write))
+    host = SimpleNamespace(
+        perf_logger=Mock(),
+        pretty=pretty,
+        cross_encoder_model_name="test",
+        cross_encoder_query_instruction="",
+        _predict_rerank_scores=Mock(return_value=[0.5]),
+        _select_best_rerank_language=Mock(
+            side_effect=lambda docs, scores: (docs, scores, "en")
+        ),
+    )
+    session = SimpleNamespace(
+        query="query",
+        web_weight=0.5,
+        final_chunks_to_llm=1,
+        debug_level=1000,
+        debug_mode="ge",
+    )
+
+    assert RetrievalReranker._rerank(host, session, [doc]) == [doc]
+    messages = [
+        call.args[2] for call in pretty.write.call_args_list if call.args[1] == "Rerank"
+    ]
+    rows = [message for message in messages if "example.pdf" in message]
+    expected = ("[S] " + text if web else text)[:60]
+    assert len(rows) == 1
+    assert expected in rows[0]
+    assert rows[0].endswith("rerank-id")
+    assert any("Chunk ID" in message for message in messages)
+    lines = capsys.readouterr().out.splitlines()
+    assert any(
+        "example.pdf" in line and expected in line and "rerank-id" in line
+        for line in lines
+    )
+    assert any("Text" in line and "Chunk ID" in line for line in lines)
+
+
+def test_reranker_summary_uses_scores_before_language_filtering() -> None:
+    from Chat.RetrievalReranker import RetrievalReranker
+
+    docs = [_doc(f"{index}.pdf", f"chunk {index}", "en") for index in range(4)]
+    host = SimpleNamespace(
+        perf_logger=Mock(),
+        pretty=_PrettyStub(),
+        cross_encoder_model_name="test",
+        cross_encoder_query_instruction="",
+        _predict_rerank_scores=Mock(return_value=[0.2, 0.9, -0.5, 0.6]),
+        _select_best_rerank_language=Mock(
+            side_effect=lambda candidates, scores: ([candidates[0]], [scores[0]], "en")
+        ),
+    )
+    session = SimpleNamespace(
+        query="query",
+        web_weight=0.5,
+        final_chunks_to_llm=1,
+        debug_level=0,
+        debug_mode="ge",
+    )
+
+    assert RetrievalReranker._rerank(host, session, docs) == [docs[0]]
+    assert session.reranker_summary.scored == 4
+    assert session.reranker_summary.best_logit == 0.9
+    assert session.reranker_summary.mean_top3 == pytest.approx((0.9 + 0.6 + 0.2) / 3)
+
+
+def test_reranker_summary_distinguishes_empty_and_nonfinite_results() -> None:
+    from Chat.RetrievalReranker import RetrievalReranker
+
+    host = SimpleNamespace(
+        perf_logger=Mock(),
+        pretty=_PrettyStub(),
+        cross_encoder_model_name="test",
+        cross_encoder_query_instruction="",
+        _predict_rerank_scores=Mock(return_value=[float("-inf"), 0.6]),
+        _select_best_rerank_language=Mock(return_value=([], [], None)),
+    )
+    session = SimpleNamespace(
+        query="query",
+        web_weight=0.5,
+        final_chunks_to_llm=1,
+        debug_level=0,
+        debug_mode="ge",
+    )
+    assert RetrievalReranker._rerank(host, session, []) == []
+    assert session.reranker_summary.scored == 0
+    assert session.reranker_summary.best_logit is None
+
+    docs = [_doc("a.pdf", "a", "en"), _doc("b.pdf", "b", "en")]
+    assert RetrievalReranker._rerank(host, session, docs) == []
+    assert session.reranker_summary.scored == 1
+    assert session.reranker_summary.nonfinite == 1
+    assert session.reranker_summary.best_logit == 0.6
+    assert session.reranker_summary.mean_top3 == 0.6
+
+
+def test_reranker_failure_does_not_report_scores() -> None:
+    from Chat.RetrievalReranker import RetrievalReranker
+    from Commons.Exceptions import RerankError
+
+    host = SimpleNamespace(
+        perf_logger=Mock(),
+        pretty=_PrettyStub(),
+        cross_encoder_model_name="test",
+        cross_encoder_query_instruction="",
+        _predict_rerank_scores=Mock(side_effect=RuntimeError("model failed")),
+    )
+    session = SimpleNamespace(query="query", reranker_summary=None)
+
+    with pytest.raises(RerankError):
+        RetrievalReranker._rerank(host, session, [_doc("a.pdf", "a", "en")])
+    assert session.reranker_summary is None
 
 
 class _PrettyStub:
@@ -48,7 +177,7 @@ def _doc(file_name: str, text: str, language: str) -> Any:
 def test_live_reranking_uses_language_queries_for_matching_candidates() -> None:
     impl: Any = object.__new__(RAGChatImpl)
     impl.orchestrator = SimpleNamespace(
-        _rerank_language_queries=[
+        rerank_language_queries=[
             {"language": "de", "query": "German query"},
             {"language": "fr", "query": "French query"},
         ]
@@ -125,7 +254,7 @@ def test_live_reranking_uses_language_queries_for_matching_candidates() -> None:
 def test_live_summary_uses_real_scores_and_logs_inputs_before_prediction() -> None:
     impl: Any = object.__new__(RAGChatImpl)
     impl.orchestrator = SimpleNamespace(
-        _rerank_language_queries=[{"language": "en", "query": "English query"}]
+        rerank_language_queries=[{"language": "en", "query": "English query"}]
     )
     impl._shared = SimpleNamespace(lang_name_to_code={})
     impl.pretty = _PrettyStub()
@@ -162,7 +291,7 @@ def test_live_summary_uses_real_scores_and_logs_inputs_before_prediction() -> No
 
 def test_live_reranking_preserves_legacy_query_without_language_queries() -> None:
     impl: Any = object.__new__(RAGChatImpl)
-    impl.orchestrator = SimpleNamespace(_rerank_language_queries=[])
+    impl.orchestrator = SimpleNamespace(rerank_language_queries=[])
     impl._shared = SimpleNamespace(lang_name_to_code={})
     impl.x_encoder = _EncoderStub()
     candidates = [
@@ -187,7 +316,7 @@ def test_candidate_fusion_is_language_scoped_before_the_pool_cap(
 ) -> None:
     impl: Any = object.__new__(RAGChatImpl)
     impl.orchestrator = SimpleNamespace(
-        _rerank_language_queries=[
+        rerank_language_queries=[
             {"language": "de", "query": "German query"},
             {"language": "en", "query": "English query"},
             {"language": "fr", "query": "French query"},
@@ -214,13 +343,17 @@ def test_candidate_fusion_is_language_scoped_before_the_pool_cap(
     )
 
     assert merged is not None
+    merged, candidates, best_rrf = merged
     expected_count = 4 if limit is None else max(0, min(limit, 4))
     assert len(merged) == expected_count
     assert [doc.metadata["Language"] for doc in merged] == ["de", "en", "fr", "de"][
         :expected_count
     ]
     if expected_count == 0:
+        assert candidates is None and best_rrf is None
         return
+    assert candidates == 4
+    assert best_rrf == pytest.approx(2 / 61)
     assert merged[0].metadata["retriever_sources"] == "Vector,BM25"
     assert vector_results[1].metadata["rrf_score"] == 1 / 61
     assert indexed_results[2].metadata["rrf_score"] == 1 / 61
@@ -232,7 +365,7 @@ def test_candidate_fusion_is_language_scoped_before_the_pool_cap(
 def test_best_language_selection_passes_only_that_language_to_chunk_selection() -> None:
     impl: Any = object.__new__(RAGChatImpl)
     impl.orchestrator = SimpleNamespace(
-        _rerank_language_queries=[
+        rerank_language_queries=[
             {"language": "de", "query": "German query"},
             {"language": "en", "query": "English query"},
         ]
@@ -260,7 +393,7 @@ def test_best_language_selection_passes_only_that_language_to_chunk_selection() 
 
 def test_best_language_selection_keeps_legacy_pool_without_language_queries() -> None:
     impl: Any = object.__new__(RAGChatImpl)
-    impl.orchestrator = SimpleNamespace(_rerank_language_queries=[])
+    impl.orchestrator = SimpleNamespace(rerank_language_queries=[])
     impl._shared = SimpleNamespace(lang_name_to_code={})
     candidates = [
         _doc("german.pdf", "German facts", "de"),
@@ -281,7 +414,7 @@ def test_best_language_selection_keeps_legacy_pool_without_language_queries() ->
 def test_web_results_keep_original_query_and_cannot_choose_local_language() -> None:
     impl: Any = object.__new__(RAGChatImpl)
     impl.orchestrator = SimpleNamespace(
-        _rerank_language_queries=[
+        rerank_language_queries=[
             {"language": "de", "query": "German query"},
             {"language": "en", "query": "English query"},
         ]
@@ -322,7 +455,7 @@ def test_web_results_keep_original_query_and_cannot_choose_local_language() -> N
 def test_web_only_pool_bypasses_local_language_selection() -> None:
     impl: Any = object.__new__(RAGChatImpl)
     impl.orchestrator = SimpleNamespace(
-        _rerank_language_queries=[{"language": "en", "query": "English query"}]
+        rerank_language_queries=[{"language": "en", "query": "English query"}]
     )
     impl._shared = SimpleNamespace(lang_name_to_code={})
     impl.pretty = _PrettyStub()

@@ -18,6 +18,7 @@ import re
 import sys
 import textwrap
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -28,9 +29,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from Orchestrator.Orchestrator import Orchestrator
 from Orchestrator.OrchestratorMessages import OrchestratorMessages
+from Orchestrator.OrchestratorHelper import OrchestratorHelper
 from Chat.Query.QueryNormalizer import QueryNormalizer
 from Chat.Query.SubjectQuery import analyze_subject_query
 from Commons.Exceptions import QueryTranslationError
+from Config.Config import Config
 from Orchestrator import FlowConfig
 
 _RAG_IMPL_SRC = os.path.join(
@@ -54,7 +57,10 @@ class StubPrettyWriter:
 
 class StubSession:
     def __init__(self, query: str) -> None:
+        self.cfg = Config()
         self.query = query
+        self.retriever_best_scores = {}
+        self.retriever_language_scores = {}
         self.use_chat_context = True
         self.force_skip_rewrite = False
         self.preferred_response_language: str | None = None
@@ -62,16 +68,12 @@ class StubSession:
         self.current_query_lang: str | None = None
         self.user_language: str | None = None
         self.retrieval_language: str | None = None
-        self.orig_translated_query_en: str | None = None
-        self.post_rewrite_query_en: str | None = None
-        self.retrieval_top_k_orig_query_en: int | None = None
-        self.retrieval_top_k_post_rewrite_query_en: int | None = None
-        self.t1_query: str | None = None
-        self.rewritten_query: str | None = None
+        self.history_rewrite_input_query: str | None = None
+        self.final_retrieval_query: str | None = None
+        self.guardrail_retrieval_hit_count: int | None = None
+        self.main_retrieval_hit_count: int | None = None
+        self.history_rewrite_output_query: str | None = None
         self.rewrite_language: str | None = None
-        self.t2_query: str | None = None
-        self.retrieval_top_k_before_t2: int | None = None
-        self.retrieval_top_k_after_t2: int | None = None
         self.effective_query: str | None = None
         self.effective_query_reason: str | None = None
 
@@ -196,6 +198,47 @@ def test_prompt_guard_refusal_has_red_exclamation_in_cli_and_service(
     assert "❗ **Guard:** unsafe" in host.print_llm_answer.call_args_list[0].args[0]
     if service:
         assert "".join(delivered) == message
+
+
+@pytest.mark.parametrize(
+    ("underspecified", "compliance_blocked", "query_check", "show_results"),
+    [
+        (True, False, "query compliance results", False),
+        (True, False, "", False),
+        (False, False, "query compliance results", True),
+        (True, True, "query compliance results", True),
+    ],
+)
+def test_reference_clarification_omits_cli_filter_results(
+    underspecified: bool,
+    compliance_blocked: bool,
+    query_check: str,
+    show_results: bool,
+) -> None:
+    from Chat.Chatter import Chatter
+
+    clarification = "Please clarify the reference in your question."
+    session = SimpleNamespace(
+        clarification_response=clarification,
+        rewrite_was_underspecified=underspecified,
+        final_query_compliance_blocked=compliance_blocked,
+        final_prompt_check_md=query_check,
+    )
+    host = SimpleNamespace(terminal_line_size=100, print_llm_answer=Mock())
+    success, message = Chatter._handle_no_results(
+        host,
+        session,
+        "Are they mammals?",
+        "",
+        None,
+        None,
+    )
+
+    assert success and message is not None and clarification in message
+    printed = [call.args[0] for call in host.print_llm_answer.call_args_list]
+    assert clarification in printed[0]
+    assert any("Filter chain algo results" in part for part in printed) is show_results
+    assert any("query compliance results" in part for part in printed) is show_results
 
 
 def test_final_guard_failure_is_not_treated_as_success() -> None:
@@ -401,9 +444,6 @@ class StubBM25Runtime:
     def get_bm25_dir(self, _collection_name: str) -> str:
         return "bm25"
 
-    def get_index_dir(self, collection_name: str) -> str:
-        return self.get_bm25_dir(collection_name)
-
     def load_or_rebuild(self, *a: Any, **k: Any) -> None:
         _ = a
         _ = k
@@ -421,9 +461,6 @@ class StubGraphRuntime:
     def get_graph_dir(self, _collection_name: str) -> str:
         return "graph"
 
-    def get_index_dir(self, collection_name: str) -> str:
-        return self.get_graph_dir(collection_name)
-
     def load_or_rebuild(self, *a: Any, **k: Any) -> None:
         _ = a
         _ = k
@@ -435,6 +472,11 @@ class StubGraphRuntime:
         _ = k
         _ = file_filter
         return []
+
+
+class StubRegexRuntime(StubGraphRuntime):
+    def get_regex_dir(self, _collection_name: str) -> str:
+        return "regex"
 
 
 class StubPerfLogger:
@@ -471,8 +513,12 @@ from Chat.Query.QueryRewriteMode import (  # noqa: E402
 
 
 def _load_method(name: str) -> Any:
+    from Orchestrator.FlowVisionalizer import FlowVisionalizer
+
     ns: dict[str, Any] = {
+        "FlowVisionalizer": FlowVisionalizer,
         "Any": Any,
+        "Callable": Callable,
         "cast": cast,
         "Session": StubSession,
         "CYAN": "CYAN",
@@ -485,6 +531,7 @@ def _load_method(name: str) -> Any:
         "QueryTranslationError": QueryTranslationError,
         "FlowConfig": FlowConfig,
         "OrchestratorMessages": OrchestratorMessages,
+        "OrchestratorHelper": OrchestratorHelper,
         "analyze_subject_query": analyze_subject_query,
         "RewriteFailureState": RewriteFailureState,
         "can_use_rewrite_history": can_use_rewrite_history,
@@ -498,26 +545,28 @@ _normalize_query = _load_method("_normalize_query")
 _resolve_turn_translation_backend = _load_method("_resolve_turn_translation_backend")
 _detect_raw_query_language = _load_method("_detect_raw_query_language")
 _fetch_local_docs = _load_method("_fetch_local_docs")
-_resolve_file_filter = _load_method("_resolve_file_filter")
-_normalize_language_bucket = _load_method("_normalize_language_bucket")
+resolve_file_filter = _load_method("resolve_file_filter")
+normalize_language_bucket = _load_method("normalize_language_bucket")
 _query_language_label = _load_method("_query_language_label")
 _run_indexed_retriever_with_guardrail = _load_method(
     "_run_indexed_retriever_with_guardrail"
 )
-_mode_flags_for_local_retrievers = _load_method("_mode_flags_for_local_retrievers")
+mode_flags_for_local_retrievers = _load_method("mode_flags_for_local_retrievers")
 _is_guardrail_query_active = _load_method("_is_guardrail_query_active")
 _resolve_guardrail_queries = _load_method("_resolve_guardrail_queries")
-_accumulate_topk_counts = _load_method("_accumulate_topk_counts")
-_indexed_retriever_specs = _load_method("_indexed_retriever_specs")
-_run_indexed_local_retrievers = _load_method("_run_indexed_local_retrievers")
-_store_guardrail_retrieval_topk = _load_method("_store_guardrail_retrieval_topk")
+accumulate_retrieval_hit_counts = _load_method("accumulate_retrieval_hit_counts")
+indexed_retriever_specs = _load_method("indexed_retriever_specs")
+run_indexed_local_retrievers = _load_method("run_indexed_local_retrievers")
+store_guardrail_retrieval_hit_counts = _load_method(
+    "store_guardrail_retrieval_hit_counts"
+)
 _apply_post_rewrite_translation = _load_method("_apply_post_rewrite_translation")
 _rewrite_query = _load_method("_rewrite_query")
 _retry_native_rewrite_language = _load_method("_retry_native_rewrite_language")
 _log_query_language_drift = _load_method("_log_query_language_drift")
 _set_effective_query_metadata = _load_method("_set_effective_query_metadata")
 _translate_query_to_english = _load_method("_translate_query_to_english")
-_shape_graph_regex_stage_queries = _load_method("_shape_graph_regex_stage_queries")
+shape_indexed_stage_queries = _load_method("shape_indexed_stage_queries")
 _is_native_retrieval = _load_method("_is_native_retrieval")
 
 
@@ -702,18 +751,18 @@ def test_self_contained_split_does_not_retry_history_for_native_language_drift()
 class FetchShell:
     _is_native_retrieval = staticmethod(_is_native_retrieval)
     _fetch_local_docs = _fetch_local_docs
-    _shape_graph_regex_stage_queries = _shape_graph_regex_stage_queries
-    _normalize_language_bucket = _normalize_language_bucket
+    shape_indexed_stage_queries = shape_indexed_stage_queries
+    normalize_language_bucket = normalize_language_bucket
     _query_language_label = _query_language_label
-    _resolve_file_filter = staticmethod(_resolve_file_filter)
+    resolve_file_filter = staticmethod(resolve_file_filter)
     _run_indexed_retriever_with_guardrail = _run_indexed_retriever_with_guardrail
-    _mode_flags_for_local_retrievers = staticmethod(_mode_flags_for_local_retrievers)
+    mode_flags_for_local_retrievers = staticmethod(mode_flags_for_local_retrievers)
     _is_guardrail_query_active = staticmethod(_is_guardrail_query_active)
     _resolve_guardrail_queries = _resolve_guardrail_queries
-    _accumulate_topk_counts = staticmethod(_accumulate_topk_counts)
-    _indexed_retriever_specs = _indexed_retriever_specs
-    _run_indexed_local_retrievers = _run_indexed_local_retrievers
-    _store_guardrail_retrieval_topk = _store_guardrail_retrieval_topk
+    accumulate_retrieval_hit_counts = staticmethod(accumulate_retrieval_hit_counts)
+    indexed_retriever_specs = indexed_retriever_specs
+    run_indexed_local_retrievers = run_indexed_local_retrievers
+    store_guardrail_retrieval_hit_counts = store_guardrail_retrieval_hit_counts
 
     def _expand_indexed_query_with_synonyms(self, query: str) -> str:
         return query
@@ -743,7 +792,7 @@ class FetchShell:
         self.perf_logger = StubPerfLogger()
         self.bm25_retriever = StubBM25Runtime(bm25_map)
         self.graph_retriever = StubGraphRuntime()
-        self.regex_retriever = StubGraphRuntime()
+        self.regex_retriever = StubRegexRuntime()
         self._translation_backend = "off"
         self._shared = StubSharedTranslate({})
         self.orchestrator = Orchestrator(self)
@@ -766,12 +815,13 @@ class TestNormalizeQueryContract:
     def test_native_rewrite_precedes_alternative_generation(
         self, monkeypatch, debug
     ) -> None:
+        def check_session(session: Any, level: int) -> bool:
+            return level == 3000 and session.debug_level == 3000
+
         monkeypatch.setattr(
             _DebugHelperStub,
             "check_session",
-            staticmethod(
-                lambda session, level: level == 3000 and session.debug_level == 3000
-            ),
+            staticmethod(check_session),
         )
         shell = NormalizeShell(
             language_map={"raw": "german", "resolved": "german"},
@@ -829,26 +879,25 @@ class TestNormalizeQueryContract:
 
         assert final_query == rewritten
         assert session.retrieval_language == "german"
-        assert session.orig_translated_query_en == raw
-        assert session.seed_retrieval_query == raw
+        assert session.history_rewrite_input_query == raw
         assert shell._translator.calls == []
         assert shell.promptRewrite.calls == [False]
 
     def test_tracks_user_and_retrieval_languages(self) -> None:
         raw = "was essen igel"
-        orig_translated_query_en = "what do hedgehogs eat"
+        history_rewrite_input_query = "what do hedgehogs eat"
         rewritten_non_en = "was essen igel im winter"
         rewritten_strict_en = "what do hedgehogs eat in winter?"
 
         shell = NormalizeShell(
             language_map={
                 raw: "german",
-                orig_translated_query_en: "english",
+                history_rewrite_input_query: "english",
                 rewritten_non_en: "german",
                 rewritten_strict_en: "english",
             },
             translations={
-                (raw, "german"): orig_translated_query_en,
+                (raw, "german"): history_rewrite_input_query,
                 (rewritten_non_en, "german"): rewritten_strict_en,
             },
             rewrite_normal=rewritten_non_en,
@@ -863,12 +912,11 @@ class TestNormalizeQueryContract:
         assert session.user_language == "german"
         assert session.current_query_lang == "german"
         assert session.retrieval_language == "english"
-        assert session.orig_translated_query_en == orig_translated_query_en
-        assert session.t1_query == orig_translated_query_en
-        assert session.rewritten_query == rewritten_non_en
+        assert session.history_rewrite_input_query == history_rewrite_input_query
+        assert session.history_rewrite_output_query == rewritten_non_en
         assert session.rewrite_language == "german"
-        assert session.post_rewrite_query_en == rewritten_strict_en
-        assert session.t2_query == rewritten_strict_en
+        assert session.final_retrieval_query == rewritten_strict_en
+        assert not hasattr(session, "t2_query")
         assert session.effective_query_reason == "translated+rewritten"
         assert shell.promptRewrite.calls == [False]
         assert shell._translator.calls == [
@@ -878,20 +926,20 @@ class TestNormalizeQueryContract:
 
     def test_translates_rewrite_without_retrying_resolution(self) -> None:
         raw = "was essen igel"
-        orig_translated_query_en = "what do hedgehogs eat"
+        history_rewrite_input_query = "what do hedgehogs eat"
         rewritten_non_en = "was essen igel im winter"
-        post_rewrite_query_en = "what do hedgehogs eat in winter"
+        final_retrieval_query = "what do hedgehogs eat in winter"
 
         shell = NormalizeShell(
             language_map={
                 raw: "german",
-                orig_translated_query_en: "english",
+                history_rewrite_input_query: "english",
                 rewritten_non_en: "german",
-                post_rewrite_query_en: "english",
+                final_retrieval_query: "english",
             },
             translations={
-                (raw, "german"): orig_translated_query_en,
-                (rewritten_non_en, "german"): post_rewrite_query_en,
+                (raw, "german"): history_rewrite_input_query,
+                (rewritten_non_en, "german"): final_retrieval_query,
             },
             rewrite_normal=rewritten_non_en,
             rewrite_strict=rewritten_non_en,
@@ -900,10 +948,9 @@ class TestNormalizeQueryContract:
 
         final_query, _ = shell._normalize_query(session, user_query_original=raw)
 
-        assert final_query == post_rewrite_query_en
+        assert final_query == final_retrieval_query
         assert session.rewrite_language == "german"
-        assert session.post_rewrite_query_en == post_rewrite_query_en
-        assert session.t2_query == post_rewrite_query_en
+        assert session.final_retrieval_query == final_retrieval_query
         assert shell.promptRewrite.calls == [False]
         assert shell._translator.calls == [
             (raw, "en", "german"),
@@ -926,7 +973,7 @@ class TestNormalizeQueryContract:
         final, _ = shell._normalize_query(session, raw)
 
         assert final == resolved
-        assert session.rewritten_query == resolved
+        assert session.history_rewrite_output_query == resolved
         assert session.rewrite_language == session.retrieval_language == "german"
         assert session.effective_query_reason == "rewritten"
         assert shell.promptRewrite.calls == [False, True]
@@ -978,36 +1025,41 @@ class TestDualQueryFusion:
     def test_runs_post_rewrite_and_orig_translated_bm25_legs_and_logs_topk(
         self,
     ) -> None:
-        post_rewrite_query_en = "what do hedgehogs eat in winter"
-        orig_translated_query_en = "what do hedgehogs eat"
+        final_retrieval_query = "what do hedgehogs eat in winter"
+        history_rewrite_input_query = "what do hedgehogs eat"
 
         shell = FetchShell(
             bm25_map={
-                post_rewrite_query_en: [StubDoc("A"), StubDoc("B")],
-                orig_translated_query_en: [StubDoc("B"), StubDoc("C")],
+                final_retrieval_query: [StubDoc("A"), StubDoc("B")],
+                history_rewrite_input_query: [StubDoc("B"), StubDoc("C")],
             }
         )
-        session = StubSession(query=post_rewrite_query_en)
+        session = StubSession(query=final_retrieval_query)
 
         vector_docs, bm25_docs, graph_docs, regex_docs = shell._fetch_local_docs(
             session,
             retrieve_mode="BM25",
-            bm25_query=post_rewrite_query_en,
+            main_retrieval_query=final_retrieval_query,
             alternate_queries=[],
-            orig_translated_query_en=orig_translated_query_en,
+            flow_translation_source_query=history_rewrite_input_query,
         )
 
         assert vector_docs == []
         assert graph_docs == []
         assert regex_docs == []
         assert shell.bm25_retriever.queries == [
-            post_rewrite_query_en,
-            orig_translated_query_en,
+            final_retrieval_query,
+            history_rewrite_input_query,
         ]
-        assert session.retrieval_top_k_orig_query_en == 2
-        assert session.retrieval_top_k_post_rewrite_query_en == 2
-        assert session.retrieval_top_k_after_t2 == 2
-        assert session.retrieval_top_k_before_t2 == 2
+        assert session.guardrail_retrieval_hit_count == 2
+        assert session.main_retrieval_hit_count == 2
+        for alias in (
+            "retrieval_top_k_seed_query",
+            "retrieval_top_k_final_query",
+            "retrieval_top_k_before_t2",
+            "retrieval_top_k_after_t2",
+        ):
+            assert not hasattr(session, alias)
         assert {d.metadata["id"] for d in bm25_docs} == {"A", "B", "C"}
 
     def test_skips_guardrail_leg_when_queries_match(self) -> None:
@@ -1018,21 +1070,19 @@ class TestDualQueryFusion:
         _, bm25_docs, _, regex_docs = shell._fetch_local_docs(
             session,
             retrieve_mode="BM25",
-            bm25_query=query,
+            main_retrieval_query=query,
             alternate_queries=[],
-            orig_translated_query_en=query,
+            flow_translation_source_query=query,
         )
 
         assert shell.bm25_retriever.queries == [query]
         assert len(bm25_docs) == 1
         assert regex_docs == []
-        assert session.retrieval_top_k_orig_query_en is None
-        assert session.retrieval_top_k_post_rewrite_query_en is None
-        assert session.retrieval_top_k_before_t2 is None
-        assert session.retrieval_top_k_after_t2 is None
+        assert session.guardrail_retrieval_hit_count is None
+        assert session.main_retrieval_hit_count is None
 
 
-class TestGraphRegexStageQueryShaping:
+class TestIndexedStageQueryShaping:
     def test_native_mode_translates_from_query_language_and_skips_same_bucket(
         self,
     ) -> None:
@@ -1046,17 +1096,17 @@ class TestGraphRegexStageQueryShaping:
         session.retrieval_language_mode = "NATIVE"
         session.retrieval_language = "german"
 
-        same_primary, _ = shell._shape_graph_regex_stage_queries(
+        same_primary, _ = shell.shape_indexed_stage_queries(
             session,
             language_bucket="german",
-            primary_query="Q2",
-            guardrail_query="Q2",
+            main_retrieval_query="Q2",
+            secondary_guardrail_query="Q2",
         )
-        en_primary, _ = shell._shape_graph_regex_stage_queries(
+        en_primary, _ = shell.shape_indexed_stage_queries(
             session,
             language_bucket="english",
-            primary_query="Q2",
-            guardrail_query="Q2",
+            main_retrieval_query="Q2",
+            secondary_guardrail_query="Q2",
         )
 
         assert same_primary == "Q2"
@@ -1075,15 +1125,17 @@ class TestGraphRegexStageQueryShaping:
         )
         shell._shared = shared
 
-        primary_query, guardrail_query = shell._shape_graph_regex_stage_queries(
-            StubSession(query="Q2"),
-            language_bucket="german",
-            primary_query="Q2",
-            guardrail_query="Q1",
+        main_retrieval_query, secondary_guardrail_query = (
+            shell.shape_indexed_stage_queries(
+                StubSession(query="Q2"),
+                language_bucket="german",
+                main_retrieval_query="Q2",
+                secondary_guardrail_query="Q1",
+            )
         )
 
-        assert primary_query == "Q2|de"
-        assert guardrail_query == "Q1|de"
+        assert main_retrieval_query == "Q2|de"
+        assert secondary_guardrail_query == "Q1|de"
         assert shared.calls == [
             ("Q2", "de", "en"),
             ("Q1", "de", "en"),
@@ -1100,15 +1152,17 @@ class TestGraphRegexStageQueryShaping:
         )
         shell._shared = shared
 
-        primary_query, guardrail_query = shell._shape_graph_regex_stage_queries(
-            StubSession(query="Q2"),
-            language_bucket="english",
-            primary_query="Q2",
-            guardrail_query="Q1",
+        main_retrieval_query, secondary_guardrail_query = (
+            shell.shape_indexed_stage_queries(
+                StubSession(query="Q2"),
+                language_bucket="english",
+                main_retrieval_query="Q2",
+                secondary_guardrail_query="Q1",
+            )
         )
 
-        assert primary_query == "Q2"
-        assert guardrail_query == "Q1"
+        assert main_retrieval_query == "Q2"
+        assert secondary_guardrail_query == "Q1"
         assert shared.calls == []
 
     def test_accepts_successful_unchanged_translation_for_identifiers(self) -> None:
@@ -1116,17 +1170,17 @@ class TestGraphRegexStageQueryShaping:
         shell._translation_backend = "argos"
         shell._shared = StubSharedTranslate({})
 
-        first_primary, first_guardrail = shell._shape_graph_regex_stage_queries(
+        first_primary, first_guardrail = shell.shape_indexed_stage_queries(
             StubSession(query="Q2"),
             language_bucket="german",
-            primary_query="Q2",
-            guardrail_query="Q1",
+            main_retrieval_query="Q2",
+            secondary_guardrail_query="Q1",
         )
-        second_primary, second_guardrail = shell._shape_graph_regex_stage_queries(
+        second_primary, second_guardrail = shell.shape_indexed_stage_queries(
             StubSession(query="Q2"),
             language_bucket="german",
-            primary_query="Q2",
-            guardrail_query="Q1",
+            main_retrieval_query="Q2",
+            secondary_guardrail_query="Q1",
         )
 
         assert first_primary == "Q2"
@@ -1166,11 +1220,11 @@ class TestGraphRegexStageQueryShaping:
         shell._shared = _FailingShared()
 
         with pytest.raises(QueryTranslationError, match="missing model files"):
-            shell._shape_graph_regex_stage_queries(
+            shell.shape_indexed_stage_queries(
                 StubSession(query="Q2"),
                 language_bucket="german",
-                primary_query="Q2",
-                guardrail_query="Q1",
+                main_retrieval_query="Q2",
+                secondary_guardrail_query="Q1",
             )
 
 
@@ -1188,7 +1242,7 @@ class TestLocalRetrieverModeFlags:
     def test_mode_flags(
         self, mode: str, expected: tuple[bool, bool, bool, bool]
     ) -> None:
-        assert FetchShell._mode_flags_for_local_retrievers(mode) == expected
+        assert FetchShell.mode_flags_for_local_retrievers(mode) == expected
 
 
 class TestGuardrailActivation:
@@ -1212,7 +1266,7 @@ class TestGuardrailActivation:
 
 class TestGuardrailQueryResolution:
     @pytest.mark.parametrize(
-        ("bm25_query", "orig_translated_query_en", "expected"),
+        ("main_retrieval_query", "history_rewrite_input_query", "expected"),
         [
             (
                 "what do hedgehogs eat",
@@ -1233,15 +1287,15 @@ class TestGuardrailQueryResolution:
     )
     def test_resolve_guardrail_queries(
         self,
-        bm25_query: str,
-        orig_translated_query_en: str,
+        main_retrieval_query: str,
+        history_rewrite_input_query: str,
         expected: tuple[str, str, bool],
     ) -> None:
         shell = FetchShell(bm25_map={})
         assert (
             shell._resolve_guardrail_queries(
-                bm25_query=bm25_query,
-                orig_translated_query_en=orig_translated_query_en,
+                main_retrieval_query=main_retrieval_query,
+                flow_translation_source_query=history_rewrite_input_query,
             )
             == expected
         )
@@ -1265,7 +1319,7 @@ class TestTopKAccumulator:
         expected: tuple[int, int],
     ) -> None:
         assert (
-            FetchShell._accumulate_topk_counts(
+            FetchShell.accumulate_retrieval_hit_counts(
                 start_orig,
                 start_post,
                 add_orig,

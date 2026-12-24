@@ -296,18 +296,6 @@ class SharedHelpers(SingletonMixin):
             )
         return None
 
-    def refresh_installed_languages(self) -> None:
-        """Re-scan installed Argos Translate packages and update the language map.
-
-        Called after ArgosDownloader installs new packages so that translation
-        is available immediately without requiring a restart.
-        """
-        try:
-            langs = translate.get_installed_languages()
-        except Exception:
-            langs = []
-        self.installed_langs = {getattr(l, "code", "").lower(): l for l in langs}
-
     @staticmethod
     def _is_spacy_package_installed(package_name: str) -> bool:
         """Return True if the given spaCy model package can be imported."""
@@ -435,7 +423,7 @@ class SharedHelpers(SingletonMixin):
     # Translation / banlist helpers (cached)
     # -------------------------
     def translate_query_text(
-        self, text: str, target_lang: str, source_lang: str
+        self, text: str, target_lang: str, source_lang: str, *, cache: bool = True
     ) -> str:
         """Translate an indexed query without the compliance API's text fallback."""
         source = self.lang_name_to_code.get(source_lang.lower(), source_lang.lower())
@@ -443,7 +431,7 @@ class SharedHelpers(SingletonMixin):
         if source == target:
             return text
         key = (text, target, source)
-        cached = self.query_translation_cache.get(key)
+        cached = self.query_translation_cache.get(key) if cache else None
         if cached is not None:
             return cached
         translator = self._get_translation(source, target, emit_warning=False)
@@ -461,7 +449,8 @@ class SharedHelpers(SingletonMixin):
             raise QueryTranslationError(
                 f"Argos translation {source}->{target} returned empty text"
             )
-        self.query_translation_cache[key] = translated.strip()
+        if cache:
+            self.query_translation_cache[key] = translated.strip()
         return translated.strip()
 
     def translate_text(

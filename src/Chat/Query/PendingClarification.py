@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from Gui.Colors import BROWN
 from Helpers.DebugHelper import DebugHelper
@@ -41,15 +41,18 @@ class PendingClarificationStore:
     KEY = "pending_clarification"
 
     def __init__(self, context: ChatContext) -> None:
+        """Bind the history store used to persist pending clarification state."""
         self.context = context
 
     def _debug(self, session: Session, message: str) -> None:
+        """Write a pending-clarification diagnostic when debug output is enabled."""
         if DebugHelper.check_session(session, 2900):
             self.context.pretty.write("D", "QueryRewrite", message, color=BROWN)
 
     def _debug_pending(
         self, session: Session, pending: PendingClarification, operation: str
     ) -> None:
+        """Log a pending clarification payload for high-level debugging."""
         if DebugHelper.check_session(session, 3000):
             self.context.pretty.write(
                 "D",
@@ -62,6 +65,7 @@ class PendingClarificationStore:
     def _latest(
         self, session: Session, *, include_disabled: bool = False
     ) -> tuple[Any, str, dict[str, Any]] | None:
+        """Locate the newest history entry for the current conversation."""
         if (
             not session.use_chat_context and not include_disabled
         ) or not self.context.conversation_id:
@@ -107,6 +111,7 @@ class PendingClarificationStore:
                 )
 
     def save(self, session: Session) -> list[str]:
+        """Persist a single unresolved referent choice on the latest history turn."""
         trace = session.referent_resolution
         if not isinstance(trace, dict) or trace.get("status") != "unresolved":
             return []
@@ -114,9 +119,10 @@ class PendingClarificationStore:
         if not isinstance(decisions, list):
             return []
         unresolved = [
-            item
-            for item in decisions
-            if isinstance(item, dict) and item.get("selected_referent") is None
+            cast(dict[str, Any], item)
+            for item in cast(list[object], decisions)
+            if isinstance(item, dict)
+            and cast(dict[str, Any], item).get("selected_referent") is None
         ]
         if len(unresolved) != 1:
             return []
@@ -131,7 +137,10 @@ class PendingClarificationStore:
         if (
             not isinstance(candidates, list)
             or not isinstance(query, str)
-            or any(not isinstance(item, str) or not item.strip() for item in candidates)
+            or any(
+                not isinstance(item, str) or not item.strip()
+                for item in cast(list[object], candidates)
+            )
             or not isinstance(reference, str)
             or type(start) is not int
             or type(end) is not int
@@ -139,6 +148,7 @@ class PendingClarificationStore:
             or query[start:end] != reference
         ):
             raise ValueError("Invalid pending clarification trace")
+        candidates = cast(list[str], candidates)
         if len(candidates) < 2:
             return []
         latest = self._latest(session)
@@ -179,6 +189,7 @@ class PendingClarificationStore:
 
     @staticmethod
     def _scope_matches(pending: PendingClarification, meta: dict[str, Any]) -> bool:
+        """Check that saved clarification state matches its history turn scope."""
         return (
             pending.file_tag == meta.get("file_tag")
             and pending.language == meta.get("query_lang")
@@ -187,6 +198,7 @@ class PendingClarificationStore:
         )
 
     def consume(self, session: Session, reply: str) -> ClarificationReply | None:
+        """Consume a matching pending choice once and expand the original query."""
         latest = self._latest(session)
         if latest is None:
             return None
@@ -202,18 +214,18 @@ class PendingClarificationStore:
             data: Any = json.loads(encoded)
             pending = PendingClarification(**data)
             if (
-                not isinstance(pending.query, str)
-                or not isinstance(pending.reference, str)
+                not isinstance(data["query"], str)
+                or not isinstance(data["reference"], str)
                 or type(pending.start) is not int
                 or type(pending.end) is not int
                 or not 0 <= pending.start < pending.end <= len(pending.query)
                 or pending.query[pending.start : pending.end] != pending.reference
-                or not isinstance(pending.candidates, list)
+                or not isinstance(data["candidates"], list)
                 or any(
-                    not isinstance(item, str) or not item for item in pending.candidates
+                    not isinstance(item, str) or not item for item in data["candidates"]
                 )
-                or not isinstance(pending.file_tag, str)
-                or not isinstance(pending.language, str)
+                or not isinstance(data["file_tag"], str)
+                or not isinstance(data["language"], str)
                 or type(pending.web_search) is not bool
                 or type(pending.fetch_page_content) is not bool
             ):

@@ -111,7 +111,7 @@ The presentation also highlights tabular answers, document summarization, and th
 
 ## What you get
 
-- [Hybrid retrieval pipeline](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#retrieval-chunk-selection) with Vector, BM25, Graph, and Regex retrieval
+- [Hybrid retrieval pipeline](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#retrieval-chunk-selection) with Vector, BM25, Graph, Regex, and optional HyDE retrieval with per-strategy/session weights
 - [OCR text extraction](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#️-picture-ocr) in .pdf and .md files
 - [Multi-turn chat support](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#-chat-context) with [query rewriting and topic switching](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#query-rewrite-coreference-resolution)
 - [Document summarization](https://github.com/HarinezumIgel/RAG-LCC/blob/main/HANDS_ON_TOUR.md#summarize-an-indexed-document) across all indexed chunks of a selected document
@@ -120,16 +120,16 @@ The presentation also highlights tabular answers, document summarization, and th
 - [Cross-encoder reranking and strategy-based context assembly](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#retrieval-chunk-selection)
 - Configurable [orchestration flows](https://github.com/HarinezumIgel/RAG-LCC/blob/main/CONFIGURATION_REFERENCE.md#-orchestration-flows-config_orchestratorpy) for per-turn pipeline control
 - [Confidence evaluation signals](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#confidence-evaluation-and-signals) for evidence-quality tuning
-- Optional [answer-quality judge](https://github.com/HarinezumIgel/RAG-LCC/blob/main/CONFIGURATION_REFERENCE.md#retrieval-diagnostics-and-answer-text-review) with named-model output and aligned scores;
+- Optional [answer-text review](https://github.com/HarinezumIgel/RAG-LCC/blob/main/CONFIGURATION_REFERENCE.md#retrieval-diagnostics) rates consistency and clarity, not factual accuracy or source support;
   flat CSV exports expose individual metrics and repeated pipeline steps
 - [Compliance filtering](https://github.com/HarinezumIgel/RAG-LCC/blob/main/LEGAL.md) during ingestion, query, and answer phases
 - [Grounding markers](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#-answer-grounding) to inspect matching evidence; overlap does not establish accuracy
 
 ## Application suite
 
-Confidence logging, quality-scoring switches, and the judge prompt are centralized
+Confidence logging, review settings, and the judge prompt are centralized
 in [Config_Confidence.py](https://github.com/HarinezumIgel/RAG-LCC/blob/main/src/Configuration/Config_Confidence.py). See the
-[configuration reference](https://github.com/HarinezumIgel/RAG-LCC/blob/main/CONFIGURATION_REFERENCE.md#answer-quality-confidence)
+[configuration reference](https://github.com/HarinezumIgel/RAG-LCC/blob/main/CONFIGURATION_REFERENCE.md#retrieval-diagnostics)
 for defaults, output sections, and the `CONFIDENCE_FLAT` CSV schema.
 
 | Application | Purpose | Typical output |
@@ -175,6 +175,12 @@ Most RAG stacks optimize only retrieval score. RAG-LCC also optimizes context qu
   plus an expert lane for orchestrator and query-rewrite tuning.
   Note: RAG-LCC is an experimental learning and tuning lab, not a production-ready deployment stack.
 
+### Orchestration flow example
+
+The flow display helps compare configurations, identify disabled or conditional stages, and trace unexpected behavior. See [Reading the flow display](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#reading-the-flow-display) for its benefits and limitations.
+
+![Retrieval orchestration flow](https://raw.githubusercontent.com/HarinezumIgel/RAG-LCC/main/Documentation/Pics/FlowChart.png)
+
 ### CLI grounding example: hedgehog query
 
 ![Hedgehog grounded CLI output](https://raw.githubusercontent.com/HarinezumIgel/RAG-LCC/main/Documentation/Pics/HedgehogQueryGrounded.png)
@@ -215,7 +221,7 @@ evidence links, not just CLI output; matching text is not proof of accuracy.
 - Architecture deep dive
   [ARCHITECTURE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md)
 - Retrieval orchestration guide
-  [ORCHESTRATOR.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ORCHESTRATOR.md)
+  [ORCHESTRATOR.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ORCHESTRATION_FLOWS.md)
 - Query output walkthrough
   [QUERY_OUTPUT_EXAMPLE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/QUERY_OUTPUT_EXAMPLE.md)
 - Hands-on tour

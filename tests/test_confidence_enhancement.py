@@ -211,24 +211,87 @@ def test_report_explains_limits_and_only_shows_requested_sections(mode, judge_bu
     summary = session.answer_confidence_result.summary
     assert "LOW" in summary
     assert "avg=" not in summary
-    assert ("Static retrieval diagnostics" in summary) == (mode != "llm")
-    assert ("LLM review - answer text only" in summary) == (mode != "heuristic")
+    assert ("Heuristic metric<br>(no answer quality verification)" in summary) == (
+        mode != "llm"
+    )
+    assert ("Judge: same-generation-model<br>(answer text only)" in summary) == (
+        mode != "heuristic"
+    )
     if mode != "llm":
-        for label, explanation in QualityDimensionEvaluator.HEURISTIC_METRICS.values():
+        for key, (
+            label,
+            explanation,
+        ) in QualityDimensionEvaluator.HEURISTIC_METRICS.items():
             assert label in summary
             assert explanation in summary
-        assert summary.index("C_final=") < summary.index("Static retrieval diagnostics")
+            value = session.answer_confidence_result.quality_dimensions[key][
+                "heuristic"
+            ]
+            assert f"| {label} | {value:.2f} |" in summary
+        assert summary.index("| C_heuristic |") < summary.index("Heuristic metric")
     if mode != "heuristic":
-        assert "judge model: same-generation-model" in summary
         assert "Subjective ratings, not probabilities" in summary
         assert "may share the generator's blind spots" in summary
         assert "Explanation clarity" in summary
+        assert "| Explanation clarity | not assessed |" in summary
+        assert "| Internal consistency | 0.90 |" in summary
         assert "not assessed" in summary
         assert "reasoning validity, and citation support: not assessed" in summary
         assert (
             "explanation_clarity"
             not in session.answer_confidence_result.quality_dimensions
         )
+
+
+def test_diagnostic_tables_preserve_zero_and_unassessed_values():
+    evaluator = ConfidenceEvaluator(confidence_logger=Mock(), pretty=Mock())
+    session = _quality_session()
+    result = session.answer_confidence_result
+    result.judge_model = "judge-model"
+    evaluator.add_quality_dimensions(
+        result,
+        {
+            "evidence_relevance": {"heuristic": 0.0},
+            "internal_consistency": {"llm": 0.0},
+        },
+    )
+
+    assert "| Evidence relevance | 0.00 |" in result.summary
+    assert "| Retrieval capacity utilization | not assessed |" in result.summary
+    assert "| Evidence availability | not assessed |" in result.summary
+    assert "| Internal consistency | 0.00 |" in result.summary
+    assert "| Explanation clarity | not assessed |" in result.summary
+    assert "Judge: judge-model<br>(answer text only)" in result.summary
+
+
+def test_judge_model_cannot_break_diagnostic_markdown_table():
+    from markdown_it import MarkdownIt
+
+    evaluator = ConfidenceEvaluator(confidence_logger=Mock(), pretty=Mock())
+    result = _quality_session().answer_confidence_result
+    result.judge_model = 'model|<script>alert("x")</script>\n_*\\'
+    evaluator.add_quality_dimensions(
+        result,
+        {
+            "evidence_relevance": {"heuristic": 0.74},
+            "internal_consistency": {"llm": 0.9},
+        },
+    )
+    tokens = MarkdownIt("commonmark").enable("table").parse(result.summary)
+    starts = [i for i, token in enumerate(tokens) if token.type == "table_open"]
+    table_end = next(
+        i for i in range(starts[-1], len(tokens)) if tokens[i].type == "table_close"
+    )
+    table = tokens[starts[-1] : table_end]
+    assert sum(token.type == "th_open" for token in table) == 6
+    assert sum(token.type == "td_open" for token in table) == 18
+    html = [
+        child.content
+        for token in table
+        for child in (token.children or [])
+        if child.type == "html_inline"
+    ]
+    assert html == ["<br>", "<br>"]
 
 
 def test_flow_defaults_and_session_overrides():
@@ -318,6 +381,203 @@ def test_retrieval_confidence_replaces_entire_previous_result():
     assert current.score == 0.0
     assert current.quality_dimensions == {}
     assert current.judge_model is None
+
+
+def test_confidence_display_is_delegated_to_score_digest():
+    evaluator = ConfidenceEvaluator(confidence_logger=Mock(), pretty=Mock())
+    builder = Mock(wraps=evaluator.score_digest.build_confidence_summary)
+    evaluator.score_digest.build_confidence_summary = builder
+    session = SimpleNamespace(final_chunks_to_llm=1)
+    chunk = SimpleNamespace(metadata={"rerank_score": 0.8})
+
+    result = evaluator.store_answer_confidence(session, [chunk], emit=False)
+    assert builder.call_count == 1
+    assert builder.call_args.kwargs["score"] == result.score
+
+    dimensions = {"internal_consistency": {"llm": 0.9}}
+    evaluator.add_quality_dimensions(result, dimensions)
+    assert builder.call_count == 2
+    assert builder.call_args.kwargs["quality_dimensions"] == dimensions
+    assert "internal consistency" in result.summary.lower()
+
+
+@pytest.mark.parametrize("with_chunks", [False, True])
+def test_retriever_scores_survive_confidence_rebuild(with_chunks):
+    from Orchestrator.OrchestratorTypes import (
+        FusionSummary,
+        RerankerSummary,
+        RetrieverScoreSummary,
+    )
+
+    evaluator = ConfidenceEvaluator(confidence_logger=Mock(), pretty=Mock())
+    session = SimpleNamespace(
+        final_chunks_to_llm=1,
+        retriever_best_scores={
+            "Vector": RetrieverScoreSummary(best=0.12, hits=1),
+            "BM25": RetrieverScoreSummary(best=8.5, hits=2, missing_scores=1),
+            "Graph": RetrieverScoreSummary(hits=0),
+            "Regex": RetrieverScoreSummary(hits=1, missing_scores=1),
+        },
+        retriever_language_scores={
+            "Vector": {
+                "de": RetrieverScoreSummary(best=0.3, hits=1),
+                "en": RetrieverScoreSummary(best=0.12, hits=1),
+            },
+            "BM25": {"en": RetrieverScoreSummary(best=8.5, hits=2, missing_scores=1)},
+            "Graph": {"": RetrieverScoreSummary(hits=0)},
+            "Regex": {"unknown": RetrieverScoreSummary(hits=1, missing_scores=1)},
+        },
+        fusion_summary=FusionSummary("RRF", 120, 100, 0.0482),
+        reranker_requested=True,
+        reranker_summary=RerankerSummary(100, 1.8, 1.25, 1),
+    )
+    chunks = [SimpleNamespace(metadata={"rerank_score": 0.8})] if with_chunks else []
+    result = evaluator.store_answer_confidence(session, chunks, emit=False)
+    session.retriever_language_scores["Vector"]["de"] = RetrieverScoreSummary(
+        best=0.01, hits=5
+    )
+    evaluator.add_quality_dimensions(result, {"internal_consistency": {"llm": 0.9}})
+
+    assert (
+        "| Retriever → | Lang | Hits | Best | Fusion → | Result | Reranker → | Result | Heuristic | Value | Meaning |"
+        in result.summary
+    )
+    assert (
+        "| Vector | de | 1 | 0.300 | Mode | RRF | Status | executed | C_heuristic |"
+        in result.summary
+    )
+    assert "| Vector | en | 1 | 0.120 | Candidates | 120 |" in result.summary
+    expected_score = "0.84" if with_chunks else "0.00"
+    assert (
+        f"| C_heuristic | {expected_score} | uncalibrated retrieval heuristic in [0,1], not a probability. |"
+        in result.summary
+    )
+    assert (
+        "| C_top_score |" in result.summary
+        and "weighted best-chunk signal (0.50 x top_score)." in result.summary
+    )
+    assert "Heuristic definitions:" not in result.summary
+    assert "| BM25 | en | 2 | 8.500 (partial) | After cap | 100 |" in result.summary
+    assert "| Graph | n/a | 0 | no hits | Best RRF | 0.0482 |" in result.summary
+    assert "| Regex | ? | 1 | unavailable |" in result.summary
+    assert "Lang: ? = unknown language." in result.summary
+    assert "| Best logit | 1.800 |" in result.summary
+    assert "| Mean top 3 | 1.250 |" in result.summary
+    assert "| Selected | " + ("1" if with_chunks else "0") + " |" in result.summary
+    assert "1 non-finite score(s)" in result.summary
+    assert "Language is from retrieved document metadata" not in result.summary
+    assert "Scales differ and are not comparable" not in result.summary
+    assert "Fusion counts are local candidates" not in result.summary
+    assert "Internal consistency" in result.summary
+
+
+def test_language_labels_cannot_break_digest_markdown_table():
+    from markdown_it import MarkdownIt
+    from Orchestrator.OrchestratorTypes import RetrieverScoreSummary
+
+    evaluator = ConfidenceEvaluator(confidence_logger=Mock(), pretty=Mock())
+    session = SimpleNamespace(
+        final_chunks_to_llm=1,
+        retriever_language_scores={
+            "Vector": {
+                'xx|<script>alert("x")</script>\n_*\\': RetrieverScoreSummary(
+                    best=0.1, hits=1
+                )
+            },
+        },
+    )
+    result = evaluator.store_answer_confidence(session, [], emit=False)
+    tokens = MarkdownIt("commonmark").enable("table").parse(result.summary)
+    table_start = next(
+        i for i, token in enumerate(tokens) if token.type == "table_open"
+    )
+    table_end = next(
+        i
+        for i, token in enumerate(tokens[table_start:], table_start)
+        if token.type == "table_close"
+    )
+    table = tokens[table_start:table_end]
+    assert sum(token.type == "th_open" for token in table) == 11
+    assert sum(token.type == "td_open" for token in table) == 12 * 11
+    assert not any(
+        child.type == "html_inline"
+        for token in table
+        for child in (token.children or [])
+    )
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [(False, "skipped"), (True, "unavailable")],
+)
+def test_digest_distinguishes_skipped_from_unavailable_reranking(requested, expected):
+    from Orchestrator.OrchestratorTypes import FusionSummary
+
+    evaluator = ConfidenceEvaluator(confidence_logger=Mock(), pretty=Mock())
+    session = SimpleNamespace(
+        final_chunks_to_llm=1,
+        fusion_summary=FusionSummary("single source", 1, 1),
+        reranker_requested=requested,
+        reranker_summary=None,
+    )
+    result = evaluator.store_answer_confidence(session, [], emit=False)
+    assert f"| Status | {expected} |" in result.summary
+    assert "| Best RRF | n/a |" in result.summary
+
+
+@pytest.mark.parametrize("grounding_failed", [False, True])
+def test_renamed_metrics_preserve_formula_and_legacy_components(grounding_failed: bool):
+    evaluator = ConfidenceEvaluator(confidence_logger=Mock(), pretty=Mock())
+    session = SimpleNamespace(
+        final_chunks_to_llm=4,
+        rerank_low_confidence_fallback_triggered=True,
+    )
+    chunks = [
+        SimpleNamespace(metadata={"rerank_score": 0.8, "Source": "Local"}),
+        SimpleNamespace(metadata={"rerank_score": 0.7, "Source": "Web"}),
+    ]
+
+    result = evaluator.store_answer_confidence(
+        session,
+        chunks,
+        emit=False,
+        grounding_failed=grounding_failed,
+    )
+
+    assert result.score == pytest.approx(0.0 if grounding_failed else 0.575)
+    assert result.level == ("LOW" if grounding_failed else "MEDIUM")
+    for new, old, expected in (
+        ("c_heuristic", "c_final", result.score),
+        ("c_top_score", "c_top", 0.4),
+        ("c_slot_utilization", "c_coverage", 0.075),
+        ("c_local_share", "c_local", 0.025),
+        ("slot_utilization", "coverage", 0.5),
+        ("selected_chunks", "evidence_chunks", 2),
+    ):
+        assert result.components[new] == pytest.approx(expected)
+        assert result.components[old] == pytest.approx(expected)
+    for name in (
+        "C_heuristic",
+        "C_top_score",
+        "C_mean_top3",
+        "C_slot_utilization",
+        "C_local_share",
+        "C_fallback_penalty",
+        "slot_utilization",
+        "selected_chunks",
+    ):
+        assert f"| {name} |" in result.summary
+    assert "| Metric | Value | Meaning |" in result.summary
+    assert "not a probability" in result.summary
+
+
+def test_empty_evidence_exposes_renamed_metrics():
+    evaluator = ConfidenceEvaluator(confidence_logger=Mock(), pretty=Mock())
+    result = evaluator.store_answer_confidence(SimpleNamespace(), [], emit=False)
+    assert result.score == 0.0
+    assert result.components["c_heuristic"] == 0.0
+    assert result.components["slot_utilization"] == 0.0
+    assert result.components["selected_chunks"] == 0.0
 
 
 def test_confidence_evaluator_reads_config_values():

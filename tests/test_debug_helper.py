@@ -6,8 +6,155 @@ import pytest
 from Config.Config import Config
 from Globals.Session import Session
 from Gui.Informer import Informer
+from Gui.PrettyWriter import PrettyWriter
 from Helpers.ChromaDBHelper import ChromaDBHelper
 from Helpers.DebugHelper import DebugHelper
+
+
+@pytest.mark.parametrize("default", [3000, "3000"])
+def test_cli_accepts_exact_debug_level_with_numeric_or_string_default(
+    monkeypatch: pytest.MonkeyPatch,
+    default: int | str,
+) -> None:
+    from Config.AddConstantsFromConfigFile import AddConstantsFromConfigFile
+    from Configuration import Config_Global
+
+    monkeypatch.setattr(Config_Global, "DEBUG_LEVEL", default)
+    parser = AddConstantsFromConfigFile()
+    args = parser.parse_args(["--debug-level", "is 8100"])
+    assert args.debug_level == "is 8100"
+    assert DebugHelper.parse(args.debug_level) == (8100, "is")
+
+
+@pytest.mark.parametrize(
+    ("level", "mode", "visible"),
+    [
+        (None, "le", False),
+        (0, "ge", False),
+        (3000, "le", False),
+        (3000, "ge", True),
+        (3320, "is", True),
+        (3400, "is", False),
+        (3400, "le", True),
+    ],
+)
+def test_session_debug_respects_session_level(
+    level: int | None,
+    mode: str,
+    visible: bool,
+) -> None:
+    session = Session()
+    session.pretty = Mock(spec=PrettyWriter)
+    session.debug_level = level
+    session.debug_mode = mode
+    session.query = "question"
+
+    session.debug(["query"], context="test")
+
+    if visible:
+        session.pretty.write.assert_called_once_with(
+            "D", "Session (test)", "query = 'question'", force=True
+        )
+    else:
+        session.pretty.write.assert_not_called()
+
+
+def test_session_debug_resolves_paths_and_reports_missing_values() -> None:
+    from Chat.Query.KeywordActionSplitter import KeywordActionSplit
+
+    session = Session()
+    session.pretty = Mock(spec=PrettyWriter)
+    session.debug_level = 3320
+    session.debug_mode = "is"
+    session.keyword_action_split = KeywordActionSplit(
+        ["first", "second"], None, "", [], []
+    )
+    session.keyword_action_language_queries = {0: {"en": "question"}}
+    session.referent_resolution = {"keys": {"0": "string key", 0: "integer key"}}
+    setattr(session, "debug_tuple", ("first", "second"))
+    session.debug(
+        [
+            "keyword_action_split.retrieval_queries.1",
+            "keyword_action_language_queries.0.en",
+            "referent_resolution.keys.0",
+            "keyword_action_split.retrieval_queries.2",
+            "referent_resolution.absent",
+            "debug_tuple.1",
+            "debug_tuple.2",
+        ]
+    )
+
+    assert [call.args[2] for call in session.pretty.write.call_args_list] == [
+        "keyword_action_split.retrieval_queries.1 = 'second'",
+        "keyword_action_language_queries.0.en = 'question'",
+        "referent_resolution.keys.0 = 'string key'",
+        "keyword_action_split.retrieval_queries.2 = <not found>",
+        "referent_resolution.absent = <not found>",
+        "debug_tuple.1 = 'second'",
+        "debug_tuple.2 = <not found>",
+    ]
+
+
+def test_session_debug_show_all_includes_dynamic_state_and_rejects_bad_paths() -> None:
+    session = Session()
+    session.pretty = Mock(spec=PrettyWriter)
+    session.debug_level = 3320
+    session.query = "question"
+    setattr(session, "dynamic_state", {"value": 7})
+    setattr(session, "dynamic.state", 8)
+
+    session.debug(show_all=True)
+
+    messages = [call.args[2] for call in session.pretty.write.call_args_list]
+    assert "query = 'question'" in messages
+    assert "dynamic_state = {'value': 7}" in messages
+    assert "dynamic.state = 8" in messages
+    with pytest.raises(ValueError, match="requires paths or show_all=True"):
+        session.debug()
+    with pytest.raises(ValueError, match="paths or show_all, not both"):
+        session.debug(["query"], show_all=True)
+    with pytest.raises(ValueError, match="Invalid session debug path"):
+        session.debug(["query..value"])
+    with pytest.raises(TypeError, match="must be a list"):
+        session.debug("query")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid session debug path"):
+        session.debug([None])  # type: ignore[list-item]
+
+
+def test_session_debug_prints_when_global_debug_is_off_and_masks_secrets(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session = Session()
+    session.debug_level = 3320
+    session.debug_mode = "is"
+    writer = PrettyWriter(logger=Mock())
+    writer.cfg = Mock(spec=Config)
+    writer.cfg.get_str.return_value = "none"
+    writer.cfg.get.return_value = 160
+    session.pretty = writer
+    session.base_kwargs = {"api_key": "do-not-log"}
+
+    session.debug(["base_kwargs.api_key"])
+    session.debug(["base_kwargs"])
+
+    output = capsys.readouterr().out
+    assert "base_kwargs.api_key" in output
+    assert "do-not-log" not in output
+    assert "******" in output
+
+
+def test_reset_turn_state_emits_only_the_relevant_session_fields() -> None:
+    session = Session()
+    session.pretty = Mock(spec=PrettyWriter)
+    session.debug_level = 3320
+    session.query = "new turn"
+
+    session.reset_turn_state()
+
+    calls = session.pretty.write.call_args_list
+    assert len(calls) == 5
+    assert all(call.args[1] == "Session (turn reset)" for call in calls)
+    assert "query = 'new turn'" in [call.args[2] for call in calls]
 
 
 class TestDebugHelperCheckSession:
@@ -43,6 +190,7 @@ def test_scaled_levels_allow_intermediate_values() -> None:
     assert _ALLOWED_DEBUG_LEVELS["Query Rewrite"] == 2900
     assert _ALLOWED_DEBUG_LEVELS["Standard"] == 3000
     assert _ALLOWED_DEBUG_LEVELS["Prompt Check Input"] == 3100
+    assert _ALLOWED_DEBUG_LEVELS["Session"] == 3320
     assert _ALLOWED_DEBUG_LEVELS["Markdown"] == 15000
     assert DebugHelper.parse("is 3050") == (3050, "is")
     session = SimpleNamespace(debug_level=3050, debug_mode="le")

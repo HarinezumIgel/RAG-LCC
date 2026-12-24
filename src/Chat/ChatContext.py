@@ -35,6 +35,7 @@ class ChatContext(SingletonMixin):
     def __init__(
         self, *, cfg: "Config | None" = None, pretty: "PrettyWriter | None" = None
     ) -> None:
+        """Initialize conversation-history storage and its model dependencies."""
         if self._initialized:
             return
 
@@ -144,7 +145,12 @@ class ChatContext(SingletonMixin):
         lines = answer.splitlines(keepends=True)
         excluded: set[int] = set()
         for index, (start, level, title) in enumerate(headings):
-            if title != "sources":
+            if title not in {
+                "sources",
+                "document metadata",
+                "sources and metadata",
+                "grounded docs, sources and metadata",
+            }:
                 continue
             end = next(
                 (line for line, depth, _ in headings[index + 1 :] if depth <= level),
@@ -211,11 +217,17 @@ class ChatContext(SingletonMixin):
         else:
             combined = f"[No file filter]\nUSER: {chat_message}\nASSISTANT: {assistant_response}"
         query_lang: str = getattr(session, "current_query_lang", None) or "english"
-        orig_translated_query_en: str = str(
-            getattr(session, "orig_translated_query_en", None) or ""
+        history_rewrite_input_query: str = str(
+            getattr(session, "history_rewrite_input_query", None)
+            or (
+                getattr(session, "final_retrieval_query", None)
+                if getattr(session, "keyword_action_split", None) is not None
+                else ""
+            )
+            or ""
         ).strip()
-        post_rewrite_query_en: str = str(
-            getattr(session, "post_rewrite_query_en", None) or ""
+        final_retrieval_query: str = str(
+            getattr(session, "final_retrieval_query", None) or ""
         ).strip()
         effective_query: str = str(
             getattr(session, "effective_query", None) or ""
@@ -223,7 +235,9 @@ class ChatContext(SingletonMixin):
         effective_query_reason: str = str(
             getattr(session, "effective_query_reason", None) or ""
         ).strip()
-        resolution = getattr(session, "referent_resolution", None)
+        resolution: dict[str, Any] | None = getattr(
+            session, "referent_resolution", None
+        )
         expanded = (
             resolution.get("expanded_query") if isinstance(resolution, dict) else None
         )
@@ -240,8 +254,8 @@ class ChatContext(SingletonMixin):
             "file_tag": file_tag,
             "query_lang": query_lang,
             "query_user_original": chat_message,
-            "query_orig_translated_en": orig_translated_query_en,
-            "query_post_rewrite_en": post_rewrite_query_en,
+            "query_orig_translated_en": history_rewrite_input_query,
+            "query_post_rewrite_en": final_retrieval_query,
             "query_effective": effective_query,
             "query_effective_reason": effective_query_reason,
             # Empty marks a successful turn without a validated subject.
@@ -294,8 +308,8 @@ class ChatContext(SingletonMixin):
                 "Retrieval Orchestration",
                 "Stored query history forms "
                 f"orig={chat_message!r} "
-                f"t1={orig_translated_query_en!r} "
-                f"t2={post_rewrite_query_en!r} "
+                f"flow_translation_source={history_rewrite_input_query!r} "
+                f"final_retrieval_query={final_retrieval_query!r} "
                 f"effective_reason={effective_query_reason!r}",
                 color=BRIGHT_MAGENTA,
             )
@@ -325,7 +339,7 @@ class ChatContext(SingletonMixin):
             include=["documents", "metadatas"] if include_document else ["metadatas"],
         )
         metadatas = cast(list[dict[str, Any]], result.get("metadatas") or [])
-        documents = cast(list[str], result.get("documents") or [])
+        documents = result.get("documents") or []
         if include_document and len(metadatas) != len(documents):
             raise ValueError("Chat history documents and metadata are misaligned")
         if not metadatas:
@@ -492,6 +506,7 @@ class ChatContext(SingletonMixin):
         )
 
     def annotate_chunks(self, hits: Any) -> list[Any]:
+        """Attach vector similarity scores to retrieved chunk documents."""
         chunk_docs: list[Any] = []
         for doc, sim in hits:
             score = 1.0 - sim

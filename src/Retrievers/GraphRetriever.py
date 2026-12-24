@@ -2,8 +2,7 @@
 
 Builds an entity co-occurrence graph over chunk texts stored in a ChromaDB
 collection using spaCy NER.  The graph can be:
-  - Persisted to disk during RAGLoad   (``build_and_persist``)
-  - Loaded from disk during RAGChat    (``load_or_rebuild``)
+  - Loaded from disk or rebuilt and persisted (``load_or_rebuild``)
   - Updated incrementally per file     (``remove_by_filepath`` / ``add_chunks``)
 
 Scoring at query time: NER the query → BFS hop traversal → score candidate
@@ -152,10 +151,6 @@ class GraphRetriever(SingletonMixin, RetrieverBase):
             self.cfg.get_str("_GRAPH_INDEX.GRAPH_INDEX_DIR"), collection_name
         )
 
-    def get_index_dir(self, collection_name: str) -> str:
-        """Protocol alias for ``get_graph_dir``."""
-        return self.get_graph_dir(collection_name)
-
     # ------------------------------------------------------------------
     # Public API — index state queries
     # ------------------------------------------------------------------
@@ -212,16 +207,6 @@ class GraphRetriever(SingletonMixin, RetrieverBase):
         # not see a stale file and repeat the rebuild.
         self._rebuild_from_collection(collection_name, collection)
         self._persist(idx_path)
-
-    def build_and_persist(
-        self,
-        graph_directory: str,
-        collection_name: str,
-        collection: Any,
-    ) -> None:
-        """Full rebuild from collection + write to disk.  Called from RAGLoad."""
-        self._rebuild_from_collection(collection_name, collection)
-        self._persist(self._index_path(graph_directory))
 
     def _can_remove_filepath(self, file_path: str) -> bool:
         """Guard remove_by_filepath with the shared jailbreak-safe path check."""

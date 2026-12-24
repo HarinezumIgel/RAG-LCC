@@ -17,6 +17,7 @@ from Commons.Exceptions import (LLMComplianceCheckError, OllamaNotRunning,
 from Globals.Session import Session
 from Gui.Colors import CYAN, YELLOW
 from Gui.PrettyWriter import PrettyWriter
+from Gui.RichAnswerRenderer import format_compliance_checks
 from Helpers.SourcePathLinkifier import SourcePathLinkifier
 
 
@@ -193,9 +194,9 @@ class ChatResponseStreamer:
                         else getattr(session, "final_answer_check_md", "")
                     )
                     algo_suffix = "\n\n---\n### Filter chain algo results\n\n"
-                    if prompt_check_md:
-                        algo_suffix += prompt_check_md + "\n\n"
-                    algo_suffix += answer_check_md
+                    algo_suffix += format_compliance_checks(
+                        prompt_check_md, answer_check_md
+                    )
                 error_content = "[Answer blocked by compliance check]" + algo_suffix
                 error_chunk = (
                     f'{{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
@@ -225,7 +226,23 @@ class ChatResponseStreamer:
                         chatter.print_llm_answer(
                             grounded_answer_block, chatter.terminal_line_size
                         )
-                if marked_block:
+                metadata_helper = getattr(chatter, "helpers", None)
+                metadata_block = (
+                    metadata_helper.build_document_metadata_md(
+                        getattr(session, "last_chosen_chunks", []),
+                        session=session,
+                        allow_local_file_uri=False,
+                    )
+                    if metadata_helper is not None
+                    else ""
+                )
+                marked_urls = list(
+                    (getattr(session, "marked_docs_url_map", {}) or {}).values()
+                )
+                marked_block_in_metadata = bool(marked_urls) and all(
+                    str(url) in metadata_block for url in marked_urls
+                )
+                if marked_block and not marked_block_in_metadata:
                     marked_chunk = (
                         f'{{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
                         f'"model":"{model}","choices":[{{"index":0,"delta":{{"content":{_json_str(marked_block)}}},'
@@ -236,14 +253,6 @@ class ChatResponseStreamer:
                         chatter.print_llm_answer(
                             marked_block, chatter.terminal_line_size
                         )
-                metadata_helper = getattr(chatter, "helpers", None)
-                metadata_block = (
-                    metadata_helper.build_document_metadata_md(
-                        getattr(session, "last_chosen_chunks", [])
-                    )
-                    if metadata_helper is not None
-                    else ""
-                )
                 if metadata_block:
                     metadata_chunk = (
                         f'{{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
@@ -258,9 +267,9 @@ class ChatResponseStreamer:
                 if show_algo_results:
                     answer_check_md = getattr(session, "final_answer_check_md", "")
                     algo_block = "\n\n---\n### Filter chain algo results\n\n"
-                    if prompt_check_md:
-                        algo_block += prompt_check_md + "\n\n"
-                    algo_block += answer_check_md
+                    algo_block += format_compliance_checks(
+                        prompt_check_md, answer_check_md
+                    )
                     yield (
                         f'data: {{"id":"{req_id}","object":"chat.completion.chunk","created":{created},'
                         f'"model":"{model}","choices":[{{"index":0,"delta":{{"content":{_json_str(algo_block)}}},'
@@ -271,7 +280,7 @@ class ChatResponseStreamer:
                 confidence = getattr(session, "answer_confidence_result", None)
                 if isinstance(confidence, AnswerConfidenceResult):
                     confidence_block = Chatter._build_answer_confidence_notice(
-                        confidence, monospace=True
+                        confidence
                     )
                     if confidence_block:
                         yield (

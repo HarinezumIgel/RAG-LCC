@@ -135,6 +135,7 @@ _RERANK_LOW_SCORE_FALLBACK: dict[str, Any] = {
     # When enabled and no local chunk clears `threshold`, skip strict rerank
     # filtering and keep all chunks, ordered by retrieval (RRF) score.
     # This preserves the existing fallback behavior.
+    # Session override: rerank_low_score_fallback; flow and rerank gates still apply.
     "enabled": True,
 }
 

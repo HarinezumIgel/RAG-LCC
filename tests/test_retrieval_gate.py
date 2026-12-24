@@ -261,7 +261,7 @@ class TestCheck:
         session.rewrite_was_underspecified = underspecified
         gate = _make_gate()
         host = MagicMock()
-        host._check_gates.side_effect = (
+        host.check_gates.side_effect = (
             lambda current, _query: gate.check_pronouns_resolved(current)
         )
         host.cfg.get_int.return_value = 5

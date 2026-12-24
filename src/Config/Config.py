@@ -16,6 +16,7 @@ import Configuration.Config_ContextSummarizer as Config_ContextSummarizer
 import Configuration.Config_DocClassify as Config_DocClassify
 import Configuration.Config_Global as Config_Global
 import Configuration.Config_Grounder as Config_Grounder
+import Configuration.Config_HyDE as Config_HyDE
 import Configuration.Config_KeywordActionSplitter as Config_KeywordActionSplitter
 import Configuration.Config_Languages as Config_Languages
 import Configuration.Config_Load_Chunkers as Config_Load_Chunkers
@@ -216,6 +217,7 @@ class Config(SingletonMixin):
                     ("Config_RAGChat_Prompts", self.cfgRagchatPrompts),
                     ("Config_RAGChat_Rewrite", self.cfgRagchatRewrite),
                     ("Config_KeywordActionSplitter", Config_KeywordActionSplitter),
+                    ("Config_HyDE", Config_HyDE),
                     ("Config_RAGChat_Display", self.cfgRagchatDisplay),
                 ]
             )

@@ -63,12 +63,13 @@ Direct vLLM normally serves one model per server process, for example::
 
 Server settings come from ``_MODELS.vllm._VLLM`` (API_KEY, REQUEST_TIMEOUT,
 ...), superseded by the ``"VLLM"`` slot of the active embedder / cross-encoder
-in ``Config_Models.py``. Without an own ``BASE_URL`` in that slot the client
-uses the ``_VLLM`` server root (its chat URL without ``/chat/completions``).
-For separate servers set the base URL per model, for example
-``"VLLM": {"MODEL": "BAAI/bge-m3", "BASE_URL": "http://host:8001/v1"}``;
-this client appends ``/embeddings``, ``/score``, or ``/rerank``.
-Do not put the full chat-completions URL into a model's ``BASE_URL``.
+in ``Config_Models.py``. Without an own ``CONNECTION`` block in that slot the
+client uses the selected ``_VLLM`` server root (its chat URL without
+``/chat/completions``). For a separate server, set the model's complete
+``CONNECTION`` block; its selected HTTP or HTTPS URL should be the API root
+(for example ``http://host:8001/v1``), because this client appends
+``/embeddings``, ``/score``, or ``/rerank``. Do not put the full
+chat-completions URL in the embedder or cross-encoder connection URL.
 
 Through LiteLLM, both can instead point to the proxy base URL, for example
 ``http://host:4000/v1``. The request model name is then the configured
@@ -87,6 +88,9 @@ from keybert.backend import \
 from numpy.typing import NDArray
 
 from Commons.Exceptions import ModelLoadError
+from Config.Config import Config
+from Gui.PrettyWriter import PrettyWriter
+from Helpers.TLS import tls_diagnostics
 
 # (stage, purpose, model) -> None; used to emit "Call LLM"-style trace lines.
 CallLogger = Callable[[str, str, str], None]
@@ -99,12 +103,18 @@ class _VllmClient:
         model: str,
         api_key: str = "",
         timeout: float = 120.0,
+        verify_tls: bool | str = True,
         call_logger: CallLogger | None = None,
+        cfg: Config | None = None,
+        pretty: PrettyWriter | None = None,
     ) -> None:
         self.base_url: str = base_url.rstrip("/")
         self.model: str = model
         self.timeout: float = timeout
+        self.verify_tls: bool | str = verify_tls
         self._call_logger: CallLogger | None = call_logger
+        self.cfg = cfg or Config()
+        self.pretty = pretty or PrettyWriter()
         self._headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key:
             self._headers["Authorization"] = f"Bearer {api_key}"
@@ -119,9 +129,14 @@ class _VllmClient:
     def _post(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}/{endpoint}"
         try:
-            resp = requests.post(
-                url, json=payload, headers=self._headers, timeout=self.timeout
-            )
+            with tls_diagnostics(self.cfg, self.pretty, url, self.verify_tls):
+                resp = requests.post(
+                    url,
+                    json=payload,
+                    headers=self._headers,
+                    timeout=self.timeout,
+                    verify=self.verify_tls,
+                )
             resp.raise_for_status()
             data: Any = resp.json()
         except (requests.RequestException, ValueError) as exc:

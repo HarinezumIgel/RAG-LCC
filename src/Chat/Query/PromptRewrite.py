@@ -41,6 +41,7 @@ class PromptRewrite(SingletonMixin, RewritePrompt):
         helpers: "Helpers | None" = None,
         nlp: Any = None,  # injectable spaCy model for tests
     ) -> None:
+        """Initialize query-rewrite configuration, history, and model helpers."""
         if self._initialized:
             return
         self._initialized = True
@@ -196,6 +197,7 @@ class PromptRewrite(SingletonMixin, RewritePrompt):
         )
 
     def _log_no_history_skip(self) -> None:
+        """Report that history-dependent rewriting was skipped without context."""
         self.pretty.write(
             "I",
             "QueryRewrite",
@@ -205,6 +207,7 @@ class PromptRewrite(SingletonMixin, RewritePrompt):
 
     @staticmethod
     def _extract_previous_user_utterance(last_doc_content: str) -> str:
+        """Return the last user utterance recorded in a history document."""
         previous_user_utterance = ""
         for line in last_doc_content.splitlines():
             if line.startswith("USER:"):
@@ -239,6 +242,7 @@ class PromptRewrite(SingletonMixin, RewritePrompt):
 
     @staticmethod
     def _strip_context_tag(text: str) -> str:
+        """Remove a leading file or no-file marker from a history snippet."""
         stripped = text.strip()
         if stripped.startswith("[File:") or stripped.startswith("[No file"):
             idx = stripped.find("]")
@@ -247,6 +251,7 @@ class PromptRewrite(SingletonMixin, RewritePrompt):
         return stripped
 
     def _build_rewrite_options(self, session: Session) -> dict[str, Any]:
+        """Build sampling options within the model's available context budget."""
         return build_sampling_options(
             temperature=self.temperature,
             top_k=self.top_k,
@@ -266,6 +271,7 @@ class PromptRewrite(SingletonMixin, RewritePrompt):
         *,
         failure_kind: str = "failed_rewrite",
     ) -> str:
+        """Record a rejected rewrite and retain the original query."""
         mark_rewrite_failure(session, reason, failure_kind)
         if DebugHelper.check_session(session, 2900):
             self.pretty.write(
@@ -643,6 +649,7 @@ class PromptRewrite(SingletonMixin, RewritePrompt):
                         )
 
                         def explicit_group_rewrite(rewrite: str | None) -> str:
+                            """Keep a rewrite only if it preserves every group member."""
                             # Keep the model's rewrite only if it names every candidate;
                             # otherwise use the original query with the group inserted.
                             if rewrite and all(

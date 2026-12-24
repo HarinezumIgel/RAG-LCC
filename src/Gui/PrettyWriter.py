@@ -2,7 +2,7 @@ import logging
 import re
 import textwrap
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -106,10 +106,16 @@ class PrettyWriter:
         sleep_time: int = 0,
         color: str | None = None,
         icon_severity: str | None = None,
+        force: bool = False,
+        display_formatter: Callable[[str], str] | None = None,
+        wrap: bool = True,
     ) -> str:
         """
         Print a formatted message to terminal and optionally to logger.
-        Handles icons, colors, wrapping, and severity mapping.
+        Handles icons, colors, wrapping, and severity mapping. ``force``
+        bypasses the global debug-level guard for an already-approved message.
+        ``display_formatter`` styles the wrapped terminal output, not the log.
+        ``wrap=False`` leaves line wrapping to the terminal.
         """
         if severity in ("D", "DEBUG"):
             indent_level = 3
@@ -118,7 +124,7 @@ class PrettyWriter:
         is_error_or_warning = sev_upper in {"E", "ERROR", "W", "WARNING"}
         if _SUPPRESS_INFO.get() and not is_error_or_warning:
             return ""
-        if not self.always_on and not is_error_or_warning:
+        if not (self.always_on or force) and not is_error_or_warning:
             from Helpers.DebugHelper import \
                 DebugHelper  # lazy — avoids circular import
 
@@ -165,14 +171,17 @@ class PrettyWriter:
 
         # Honour explicit \n in the message by wrapping each segment separately.
         wrapped: list[str] = []
-        for segment in stripped_message.split("\n"):
-            seg_lines = textwrap.wrap(
-                segment,
-                width=available,
-                break_long_words=False,
-                break_on_hyphens=False,
-            )
-            wrapped.extend(seg_lines if seg_lines else [""])
+        if wrap:
+            for segment in stripped_message.split("\n"):
+                seg_lines = textwrap.wrap(
+                    segment,
+                    width=available,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+                wrapped.extend(seg_lines if seg_lines else [""])
+        else:
+            wrapped.append(stripped_message)
 
         if len(wrapped) <= 1:
             # No wrapping needed — keep original message with ANSI codes
@@ -184,6 +193,8 @@ class PrettyWriter:
                 parts.append(subsequent_indent + wl)
             formatted = "\n".join(parts)
 
+        if display_formatter is not None:
+            formatted = display_formatter(formatted)
         if sleep_time:
             time.sleep(sleep_time)
         if color is None:

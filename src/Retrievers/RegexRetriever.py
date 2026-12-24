@@ -2,8 +2,7 @@
 
 Builds a persisted per-chunk lemma index over content verbs (excluding
 auxiliaries by default) and noun tokens. The index can be:
-  - Persisted to disk during RAGLoad (``build_and_persist``)
-  - Loaded from disk during RAGChat  (``load_or_rebuild``)
+  - Loaded from disk or rebuilt and persisted (``load_or_rebuild``)
   - Updated incrementally per file   (``remove_by_filepath`` / ``add_chunks``)
 
 Scoring at query time uses soft coverage over query verbs and nouns with a
@@ -164,10 +163,6 @@ class RegexRetriever(SingletonMixin, RetrieverBase):
         """Return the regex index directory for *collection_name*."""
         return os.path.join(self._regex_index_dir, collection_name)
 
-    def get_index_dir(self, collection_name: str) -> str:
-        """Protocol alias for ``get_regex_dir``."""
-        return self.get_regex_dir(collection_name)
-
     # ------------------------------------------------------------------
     # Public API -- index state queries
     # ------------------------------------------------------------------
@@ -220,16 +215,6 @@ class RegexRetriever(SingletonMixin, RetrieverBase):
 
         self._rebuild_from_collection(collection_name, collection)
         self._persist(idx_path)
-
-    def build_and_persist(
-        self,
-        regex_directory: str,
-        collection_name: str,
-        collection: Any,
-    ) -> None:
-        """Full rebuild from collection + write to disk. Called from RAGLoad."""
-        self._rebuild_from_collection(collection_name, collection)
-        self._persist(self._index_path(regex_directory))
 
     def _can_remove_filepath(self, file_path: str) -> bool:
         """Guard remove_by_filepath with the shared jailbreak-safe path check."""

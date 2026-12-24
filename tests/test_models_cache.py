@@ -136,7 +136,7 @@ def test_remote_keybert_serializes_candidate_batches(monkeypatch, model_name):
 
     batches = []
 
-    def post(url, json, headers, timeout):
+    def post(url, json, headers, timeout, verify=True):
         requests.Request("POST", url, json=json, headers=headers).prepare()
         batches.append(json["input"])
         response = MagicMock()
@@ -187,6 +187,56 @@ def test_remote_keybert_propagates_request_failure(monkeypatch):
     remote = VllmEmbeddings("http://localhost:8001/v1", "remote-model")
     with pytest.raises(ModelLoadError, match="server unavailable"):
         remote.embed(np.array(["hedgehog", "garden"]))
+
+
+@pytest.mark.parametrize("verify", [False, "C:/certs/ca-bundle.pem"])
+def test_remote_client_passes_tls_certificate_setting(monkeypatch, verify):
+    import requests
+    from AI.VllmClients import VllmEmbeddings
+
+    captured = []
+    response = MagicMock()
+    response.json.return_value = {"data": []}
+
+    def post(url, **kwargs):
+        captured.append((url, kwargs))
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    remote = VllmEmbeddings(
+        "https://models.example/v1", "remote-model", verify_tls=verify
+    )
+
+    remote._post("embeddings", {"model": "remote-model", "input": []})
+
+    assert captured[0][1]["verify"] == verify
+
+
+def test_remote_client_logs_tls_failure_at_level_8100(monkeypatch):
+    import requests
+    from AI.VllmClients import VllmEmbeddings
+    from Commons.Exceptions import ModelLoadError
+
+    cfg = StubConfig({"DEBUG_LEVEL": "is 8100"})
+    pretty = MagicMock()
+    failure = requests.exceptions.SSLError("handshake failed")
+    post = MagicMock(side_effect=failure)
+    monkeypatch.setattr(requests, "post", post)
+    remote = VllmEmbeddings(
+        "https://models.example/v1",
+        "remote-model",
+        api_key="secret",
+        cfg=cfg,
+        pretty=pretty,
+    )
+    with pytest.raises(ModelLoadError) as caught:
+        remote._post("embeddings", {"input": ["private text"]})
+    assert caught.value.__cause__ is failure
+    output = str(pretty.write.call_args_list)
+    assert "requests.exceptions.SSLError" in output
+    assert "secret" not in output
+    assert "private text" not in output
+    assert post.call_count == 1
 
 
 class StubConfig:
@@ -1089,9 +1139,15 @@ def test_vllm_client_uses_server_root(server_url, expected):
             return {"MODEL": "m-embed", "model_name": "m-embed"}
 
         def get_active_endpoint_args(self, model_role=None):
-            return {"BASE_URL": server_url, "API_KEY": "k", "BATCH_SIZE": 8}
+            return {
+                "BASE_URL": server_url,
+                "API_KEY": "k",
+                "BATCH_SIZE": 8,
+                "VERIFY_TLS": "C:/certs/ca-bundle.pem",
+            }
 
     mc.helpers = Helpers()
     kwargs = mc._vllm_client_kwargs("_ACTIVE_EMBED")
     assert kwargs["base_url"] == expected
     assert kwargs["model"] == "m-embed" and kwargs["batch_size"] == 8
+    assert kwargs["verify_tls"] == "C:/certs/ca-bundle.pem"

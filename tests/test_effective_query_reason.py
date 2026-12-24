@@ -133,14 +133,23 @@ class TestNoticeLabelMapping:
 
 
 class _StubConfig:
+    def __init__(self, friendly_name: str = "RAGChatService") -> None:
+        self.friendly_name = friendly_name
+
     def get_str(self, key: str, default: str = "") -> str:
-        return default
+        return self.friendly_name if key == "_FRIENDLY_NAME" else default
 
     def get(self, key: str, default: Any = None) -> Any:
         return default
 
     def get_bool(self, key: str, default: bool = False) -> bool:
         return default
+
+    def get_list(self, key: str, default: list | None = None) -> list:
+        return default or []
+
+    def get_dict(self, key: str, default: dict | None = None) -> dict:
+        return default or {}
 
 
 class _StubPretty:
@@ -179,16 +188,20 @@ class _StubSession:
         self.effective_query_reason: str | None = None
         self.keyword_action_split: KeywordActionSplit | None = None
         self.user_query_input: str | None = None
-        self.rewritten_query: str | None = None
-        self.orig_translated_query_en: str | None = None
+        self.history_rewrite_output_query: str | None = None
+        self.history_rewrite_input_query: str | None = None
         self.final_retrieval_query: str | None = None
         self.retrieval_queries_used: list[str] = []
+        self.indexed_query_notices: list[str] = []
+        self.indexed_query_error: str | None = None
         self.clarification_response: str | None = None
         self.web_search = False
+        self.retrieve_mode = "ALL"
         self.debug_level = 0
         self.debug_mode = "ge"
         self.is_service = False
         self.ollamaTopLevelParams: dict | None = None
+        self._flow_visualizer: Any = None
 
 
 class _RagStub:
@@ -221,7 +234,7 @@ def _make_chatter(rag_stub: _RagStub) -> Any:
     """Build an uninitialised Chatter instance with only the fields run() needs."""
     from Chat.Chatter import Chatter
 
-    chatter = object.__new__(Chatter)
+    chatter: Any = object.__new__(Chatter)
     chatter.is_streaming = False
     chatter.llm_model = "stub-model"
     chatter.prompt = "{input}"
@@ -241,6 +254,101 @@ def _make_chatter(rag_stub: _RagStub) -> Any:
 
 
 class TestChatterClarificationNotice:
+    def test_flow_list_finishes_before_clarification_is_rendered(self):
+        from Orchestrator.FlowVisionalizer import FlowVisionalizer
+
+        events: list[str] = []
+        writer = Mock()
+
+        def record_flow(*_args: Any, **_kwargs: Any) -> None:
+            events.append(f"flow:{_args!r}:{_kwargs!r}")
+
+        writer.write.side_effect = record_flow
+        tracker = FlowVisionalizer(writer, include_answer=True)
+        tracker.rendered = True
+        chatter = _make_chatter(_RagStub(None, None, "Please clarify."))
+
+        def record_answer(*_args: Any, **_kwargs: Any) -> None:
+            events.append(f"answer:{_args!r}:{_kwargs!r}")
+
+        chatter.print_llm_answer = Mock(side_effect=record_answer)
+        session = _StubSession("question")
+        session.clarification_response = "Please clarify."
+        session._flow_visualizer = tracker
+
+        chatter._handle_no_results(session, "question", "", None, None)
+
+        assert events[-1].startswith("answer:")
+        assert any(event.startswith("flow:") for event in events[:-1])
+        assert tracker.finished
+        finish_count = sum(event.startswith("flow:") for event in events)
+        tracker.finish()
+        assert sum(event.startswith("flow:") for event in events) == finish_count
+
+    @pytest.mark.parametrize(
+        ("web_mode", "expected"),
+        [
+            ("1", "Local-only search"),
+            ("0", "Web search unavailable"),
+        ],
+    )
+    def test_cli_no_results_includes_web_status_in_answer(
+        self,
+        monkeypatch,
+        web_mode,
+        expected,
+    ):
+        monkeypatch.setenv("WEB_SEARCH_MODE", web_mode)
+        chatter = _make_chatter(_RagStub(None, None, "Please clarify."))
+        chatter.cfg = _StubConfig("RAGChat")
+        chatter.print_llm_answer = Mock()
+        session = _StubSession("question")
+
+        success, answer = chatter.run(session)
+
+        assert success and answer
+        assert answer.count(expected) == 1
+        assert expected in chatter.print_llm_answer.call_args.args[0]
+        assert "Please clarify." in answer
+
+    @pytest.mark.parametrize("friendly_name", ["RAGChat", "RAGChatService"])
+    @pytest.mark.parametrize("is_service", [False, True])
+    @pytest.mark.parametrize("with_callback", [False, True])
+    @pytest.mark.parametrize(
+        ("web_mode", "expected"),
+        [
+            ("1", "Local-only search"),
+            ("0", "Web search unavailable"),
+        ],
+    )
+    def test_web_notice_depends_on_application_name(
+        self,
+        monkeypatch,
+        friendly_name,
+        is_service,
+        with_callback,
+        web_mode,
+        expected,
+    ):
+        monkeypatch.setenv("WEB_SEARCH_MODE", web_mode)
+        chatter = _make_chatter(_RagStub(None, None, "Please clarify."))
+        chatter.cfg = _StubConfig(friendly_name)
+        chatter.print_llm_answer = Mock()
+        session = _StubSession("question")
+        session.is_service = is_service
+        chunks = []
+
+        success, answer = chatter.run(
+            session,
+            apiChunkHandler=chunks.append if with_callback else None,
+        )
+
+        assert success and answer
+        assert answer.count(expected) == (1 if friendly_name == "RAGChat" else 0)
+        assert "Please clarify." in answer
+        if with_callback:
+            assert "".join(chunks) == "❔  Please clarify."
+
     def test_clarification_does_not_emit_splitter_turn_summary(self):
         chatter = _make_chatter(_RagStub(None, None, "Please clarify."))
         chatter.pretty_always = Mock()
@@ -258,6 +366,7 @@ class TestChatterClarificationNotice:
         ]
         success, message, chunks = self._call(session, _RagStub(None, None, "Clarify?"))
         assert success is True
+        assert message is not None
         assert "Retrieval coverage notice" in message
         assert "French indexed searches skipped" in message
         assert "French indexed searches skipped" in chunks[0]
@@ -499,8 +608,8 @@ class TestChatterClarificationNotice:
 
     def test_notice_includes_all_distinct_normalized_and_dispatched_query_forms(self):
         session = _StubSession("Fressen sie Fleisch?")
-        session.orig_translated_query_en = "Do they eat meat?"
-        session.rewritten_query = "Fressen Katzen und Igel Fleisch?"
+        session.history_rewrite_input_query = "Do they eat meat?"
+        session.history_rewrite_output_query = "Fressen Katzen und Igel Fleisch?"
         session.final_retrieval_query = "Do cats and hedgehogs eat meat?"
         session.retrieval_queries_used = [
             session.final_retrieval_query,
@@ -527,7 +636,7 @@ class TestChatterClarificationNotice:
         assert success and message is not None
         assert 'Original query: "Fressen sie Fleisch?"' in message
         assert 'Translated query: "Do they eat meat?"' in message
-        assert f'Rewritten query: "{session.rewritten_query}"' in message
+        assert f'Rewritten query: "{session.history_rewrite_output_query}"' in message
         assert f'Retrieval query: "{session.final_retrieval_query}"' in message
         assert "Expanded / alternate retrieval queries (executed):" in message
         assert message.count("cats hedgehogs meat carnivore diet") == 1

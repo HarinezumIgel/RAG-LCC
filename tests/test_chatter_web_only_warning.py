@@ -5,15 +5,19 @@ from __future__ import annotations
 
 import os
 import sys
+import io
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from rich.console import Console
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from Chat.Chatter import Chatter
+from Helpers.Helpers import Helpers
 from Gui.Colors import ORANGE
+from Gui.RichAnswerRenderer import RichAnswerRenderer
 
 
 def _make_chatter(friendly_name: str) -> Chatter:
@@ -34,6 +38,71 @@ def _make_session(retrieve_mode: str) -> SimpleNamespace:
         retrieve_mode=retrieve_mode,
         strategy="DEFAULT",
     )
+
+
+@pytest.mark.parametrize("clarification", [False, True])
+@pytest.mark.parametrize("service", [False, True])
+def test_no_results_terminal_displays_query_before_answer_notice(
+    clarification: bool,
+    service: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WEB_SEARCH_MODE", "1")
+    chatter = _make_chatter("RAGChatService" if service else "RAGChat")
+    output = io.StringIO()
+    chatter.answer_renderer = RichAnswerRenderer(Console(file=output, width=160))
+    chatter.print_llm_answer = Chatter.print_llm_answer.__get__(chatter)
+    session = _make_session("VECTOR")
+    session.clarification_response = "Please clarify." if clarification else None
+    query = '🔍 *Query: "animals"*\n\n---\n\n'
+    notice = "📚 **Local-only search** — web search is off; only local sources are searched.\n\n---\n\n"
+    chunks: list[str] = []
+
+    success, response = (
+        chatter._handle_no_results(  # pyright: ignore[reportPrivateUsage]
+            session,
+            "animals",
+            query,
+            chunks.append if service else None,
+            None,
+            "" if service else notice,
+        )
+    )
+
+    assert success and response is not None
+    lines = output.getvalue().splitlines()
+    query_index = next(i for i, line in enumerate(lines) if 'Query: "animals"' in line)
+    answer_index = next(i for i, line in enumerate(lines) if "Answer:" in line)
+    assert answer_index == query_index + 2
+    assert not lines[query_index + 1].strip()
+    if not service:
+        assert "Local-only search" in lines[answer_index]
+        assert response.startswith(notice + query)
+    else:
+        assert "".join(chunks) == response
+    expected = "Please clarify." if clarification else "couldn't find"
+    assert expected in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("mode", "local_notice"),
+    [
+        ("WEB", False),
+        ("VECTOR", True),
+    ],
+)
+def test_notice_uses_session_retrieval_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    local_notice: bool,
+) -> None:
+    monkeypatch.setenv("WEB_SEARCH_MODE", "1")
+    session = SimpleNamespace(
+        web_search=False,
+        retrieve_mode=mode,
+    )
+    notice = Helpers.web_search_notice(session)
+    assert ("Local-only search" in notice) is local_notice
 
 
 def test_web_only_no_results_warns_in_service_response(

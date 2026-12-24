@@ -1,4 +1,4 @@
-﻿# Helpers/ModelsCache.py
+# Helpers/ModelsCache.py
 """
 Centralised model cache for HuggingFace embeddings, quantized
 SentenceTransformers, and CrossEncoder models.
@@ -263,8 +263,8 @@ class ModelsCache(SingletonMixin):
         model_args: Dict[str, Any] = self.helpers.get_model_args(active)
         # Generic _VLLM server entry, superseded by the model's "VLLM" slot.
         server: Dict[str, Any] = self.helpers.get_active_endpoint_args(active)
-        # Without an own BASE_URL the model shares the chat server; the client
-        # needs its root because it appends /embeddings, /rerank or /score.
+        # Without an own CONNECTION block the model shares the chat server; the
+        # client needs its root because it appends /embeddings, /rerank or /score.
         base_url = str(server.get("BASE_URL", "")).rstrip("/")
         base_url = base_url.removesuffix("/chat/completions")
         return {
@@ -272,8 +272,11 @@ class ModelsCache(SingletonMixin):
             "model": str(model_args.get("MODEL") or model_args["model_name"]),
             "api_key": str(server.get("API_KEY", "")),
             "timeout": float(server.get("REQUEST_TIMEOUT", 120.0)),
+            "verify_tls": server.get("VERIFY_TLS", True),
             "batch_size": int(server.get("BATCH_SIZE", 64)),
             "call_logger": self._log_vllm_call,
+            "cfg": self.cfg,
+            "pretty": self.pretty,
         }
 
     def _log_vllm_call(self, stage: str, purpose: str, model: str) -> None:

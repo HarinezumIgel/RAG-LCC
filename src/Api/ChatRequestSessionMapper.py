@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import math
 import ntpath
 import os
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, List, Optional
 
 from fastapi import HTTPException
 
@@ -11,6 +12,7 @@ from Chat.QueryParts import QueryParts
 from Chat.RAGChatImpl import RAGChatImpl
 from Config.Config import Config
 from Globals.Session import Session
+from Helpers.Helpers import Helpers
 from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
 from Orchestrator import FlowConfig
 
@@ -139,6 +141,25 @@ class RequestSessionMapper:
         """Apply validated request overrides after strategy/flow defaults."""
         queryParts = self.query_parts
         cfg = self.cfg
+
+        model_extra = req.model_extra or {}
+        for field_name in ("enable_rerank", "rerank_stage"):
+            if field_name in model_extra:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported parameter {field_name!r}. Use rerank instead.",
+                )
+        if "force_retrieve_mode" in model_extra:
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported parameter 'force_retrieve_mode'. Use flow retriever switches or web_search='web_only'.",
+            )
+        if req.hyde_weight is not None and (
+            not math.isfinite(req.hyde_weight) or req.hyde_weight < 0
+        ):
+            raise HTTPException(
+                status_code=400, detail="hyde_weight must be finite and nonnegative."
+            )
 
         # Switch collection if needed.
         # Option 1 semantics: preserve user overrides on collection change,
@@ -288,7 +309,6 @@ class RequestSessionMapper:
         if req.enable_keyword_action_splitter is not None:
             session.enable_keyword_action_splitter = req.enable_keyword_action_splitter
 
-        model_extra = req.model_extra or {}
         for key, raw_value in model_extra.items():
             field_name = str(key)
             if not field_name.startswith("enable_"):
@@ -299,29 +319,14 @@ class RequestSessionMapper:
             if parsed_bool is None:
                 continue
             setattr(session, field_name, parsed_bool)
-            if field_name == "enable_rerank" and req.rerank is None:
-                session.rerank = parsed_bool
 
-        if req.force_retrieve_mode is not None and req.force_retrieve_mode.strip():
-            requested_mode = req.force_retrieve_mode.strip().upper()
-            allowed_modes = {
-                str(item).strip().upper()
-                for item in cfg.get_list("_ALLOWED_RETRIEVE_MODES")
-                if str(item).strip()
-            }
-            if allowed_modes and requested_mode not in allowed_modes:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Invalid force_retrieve_mode {req.force_retrieve_mode!r}. "
-                        f"Allowed: {sorted(allowed_modes)}"
-                    ),
-                )
-            session.force_retrieve_mode = requested_mode
-
-        _apply_query_source(req.main_query_source, "main_query_source")
-        _apply_query_source(req.secondary_query_source, "secondary_query_source")
-        _apply_query_source(req.rerank_query_source, "rerank_query_source")
+        _apply_query_source(
+            req.main_retrieval_query_source, "main_retrieval_query_source"
+        )
+        _apply_query_source(
+            req.secondary_guardrail_query_source, "secondary_guardrail_query_source"
+        )
+        _apply_query_source(req.reranking_query_source, "reranking_query_source")
 
         if req.retrieval_language is not None and req.retrieval_language.strip():
             language_mode = FlowConfig.normalize_retrieval_language(
@@ -351,6 +356,7 @@ class RequestSessionMapper:
 
         weight_overrides: dict[str, float | None] = {
             "vector_weight": req.vector_weight,
+            "hyde_weight": req.hyde_weight,
             "bm25_weight": req.bm25_weight,
             "graph_weight": req.graph_weight,
             "regex_weight": req.regex_weight,
@@ -377,12 +383,6 @@ class RequestSessionMapper:
             if web_search_mode in ("local_and_web", "web_only"):
                 web_mode = str(os.environ.get("WEB_SEARCH_MODE", "0")).strip().lower()
                 if web_mode != "1":
-                    request_notices.append(
-                        "\U0001f6ab **Web search unavailable** \u2014 "
-                        "disabled by the administrator "
-                        '(`WEB_SEARCH_MODE != "1"` in `Config_Internet_Env.py`). '
-                        "Answering from the local knowledge base only.\n\n---\n\n"
-                    )
                     session.web_search = False
                 else:
                     session.web_search = True
@@ -403,6 +403,8 @@ class RequestSessionMapper:
         ):
             # No explicit per-request value — apply the service-level default.
             session.web_search = True
+
+        request_notices.append(Helpers.web_search_notice(session))
 
         if req.web_weight is not None:
             session.web_weight = max(0.0, req.web_weight)

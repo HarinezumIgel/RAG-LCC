@@ -1,5 +1,6 @@
 """Session-setting validation, mutation, and default application."""
 
+import math
 import os
 from typing import Any, Optional
 
@@ -10,7 +11,7 @@ from Chat.ContextSummarizer import ContextSummarizer
 from Chat.Query.QueryRewriteMode import (resolve_rewrite_mode,
                                          validate_rewrite_mode)
 from Chat.Query.ReferentResolver import ReferentResolver
-from Chat.QueryPartsProtocol import QueryPartsContext
+from Commons.Exceptions import ConfigurationError
 from Config.Config import Config
 from Globals.Session import Session
 from Gui.Colors import ORANGE, RESET, YELLOW
@@ -29,7 +30,7 @@ class SessionSettingsApplier:
     tokenBudget: TokenBudget
     allowed_orchestration_flows: list[str]
 
-    def _cast_value(self: QueryPartsContext, tok: str, raw: str) -> Any:
+    def _cast_value(self: Any, tok: str, raw: str) -> Any:
         spec: dict[str, Any] | None = self.COMMAND_SPECS.get(tok)
         if not spec or "type" not in spec:
             return raw
@@ -43,13 +44,13 @@ class SessionSettingsApplier:
         # default: string
         return str(raw)
 
-    def _get_attr_name(self: QueryPartsContext, tok: str) -> Optional[str]:
+    def _get_attr_name(self: Any, tok: str) -> Optional[str]:
         spec: dict[str, Any] | None = self.COMMAND_SPECS.get(tok)
         if not spec:
             return None
         return spec.get("attr")
 
-    def _set_debug(self: QueryPartsContext, level: int, mode: str) -> None:
+    def _set_debug(self: Any, level: int, mode: str) -> None:
         self.session.debug_level = level
         self.session.debug_mode = mode
         combined = "none" if level == 0 else f"{mode} {level}"
@@ -62,7 +63,7 @@ class SessionSettingsApplier:
             DebugHelper.check_session(self.session, 15000)
         )
 
-    def _set(self: QueryPartsContext, tok: str, p: str):
+    def _set(self: Any, tok: str, p: str):
         if p is None:  # type: ignore[reportUnnecessaryComparison]
             print("No value specified\n")
             return
@@ -126,8 +127,6 @@ class SessionSettingsApplier:
                 return
             bool_value = self.to_bool(p)
             setattr(self.session, tok, bool_value)
-            if tok == "enable_rerank":
-                self.session.rerank = bool_value
             return
 
         if tok == "strategy":
@@ -206,6 +205,9 @@ class SessionSettingsApplier:
                     "chunk_overlap",
                     "referent_confidence_threshold",
                     "referent_ambiguity_margin",
+                    "indexed_queries_alternatives",
+                    "rerank_low_score_fallback",
+                    "hyde_weight",
                 ):
                     print(f"\u26a0 {exc}")
                     return
@@ -213,14 +215,19 @@ class SessionSettingsApplier:
                 self.help()
             return
 
-    def _clear(self: QueryPartsContext, tok: str):
+    def _clear(self: Any, tok: str):
         s = self.session
-        if tok in (
+        if tok == "flow_visualizer":
+            s.flow_visualizer = False
+            print("[flow_visualizer] disabled")
+        elif tok in (
             "summary_length",
             "summary_temperature",
             "chunk_overlap",
             "referent_confidence_threshold",
             "referent_ambiguity_margin",
+            "indexed_queries_alternatives",
+            "rerank_low_score_fallback",
         ):
             setattr(s, self._get_attr_name(tok) or tok, None)
             print(f"[{tok}] override cleared (configuration default will be used)")
@@ -251,11 +258,11 @@ class SessionSettingsApplier:
             print(f"[orchestrator_flow] reset to {resolved}")
         elif tok in (
             "confidence_evaluation",
-            "force_retrieve_mode",
-            "main_query_source",
-            "secondary_query_source",
-            "rerank_query_source",
+            "main_retrieval_query_source",
+            "secondary_guardrail_query_source",
+            "reranking_query_source",
             "retrieval_language",
+            "rerank",
         ):
             setattr(s, self._get_attr_name(tok) or tok, None)
             print(f"[{tok}] cleared (flow baseline will be used)")
@@ -267,19 +274,15 @@ class SessionSettingsApplier:
             )
         elif tok.startswith("enable_") and hasattr(s, tok):
             setattr(s, tok, None)
-            if tok == "enable_rerank":
-                s.rerank = None
             print(f"[{tok}] cleared (flow baseline will be used)")
 
     def applyStrategyDefaults(
-        self: QueryPartsContext, strategy: str, session: "Session | None" = None
+        self: Any, strategy: str, session: "Session | None" = None
     ) -> str:
         """Public entry point for loading strategy defaults into Session. Returns the collection name."""
         return self._base_defaults(strategy, session=session)
 
-    def strategy_context_warning(
-        self: QueryPartsContext, session: Session
-    ) -> str | None:
+    def strategy_context_warning(self: Any, session: Session) -> str | None:
         """Estimate selection-time overflow risk, not the fit of a future prompt."""
         chunks = session.final_chunks_to_llm
         if chunks is None or chunks <= 0:
@@ -314,13 +317,13 @@ class SessionSettingsApplier:
             "LLM context window if supported by your model and available hardware."
         )
 
-    def _warn_strategy_context(self: QueryPartsContext) -> None:
+    def _warn_strategy_context(self: Any) -> None:
         warning = self.strategy_context_warning(self.session)
         if warning:
             self.pretty.write("W", "Strategy context", warning)
 
     def applyOrchestrationFlowDefaults(
-        self: QueryPartsContext,
+        self: Any,
         orchestrator_flow: str,
         session: "Session | None" = None,
     ) -> str:
@@ -343,50 +346,46 @@ class SessionSettingsApplier:
         return resolved
 
     def _resolve_flow_profile_defaults(
-        self: QueryPartsContext,
+        self: Any,
         flow_name: str,
     ) -> dict[str, Any]:
         """Return the raw config dictionary for one orchestration flow."""
         return FlowConfig.flow_profile_raw(self.cfg, flow_name)
 
     def _apply_flow_switch_defaults(
-        self: QueryPartsContext,
+        self: Any,
         session: Session,
         profile_raw: dict[str, Any],
     ) -> None:
         """Persist orchestration-flow switch defaults on the session object."""
         for flow_switch, session_attr in self._FLOW_SWITCH_TO_SESSION_ATTR.items():
-            setattr(session, session_attr, bool(profile_raw.get(flow_switch, True)))
+            setattr(
+                session,
+                session_attr,
+                bool(
+                    profile_raw.get(
+                        flow_switch, FlowConfig.flow_switch_default(flow_switch)
+                    )
+                ),
+            )
         if session.query_rewrite_mode is not None:
             session.enable_query_rewrite = session.query_rewrite_mode != "off"
 
-        allowed_modes = {
-            str(item).strip().upper()
-            for item in self.cfg.get_list("_ALLOWED_RETRIEVE_MODES")
-            if str(item).strip()
-        }
-        force_mode = (
-            str(profile_raw.get("force_retrieve_mode", "") or "").strip().upper()
-        )
-        if force_mode and allowed_modes and force_mode not in allowed_modes:
-            force_mode = ""
-        session.force_retrieve_mode = force_mode or None
-
         allowed_sources = FlowConfig.allowed_query_sources(self.cfg)
-        session.main_query_source = FlowConfig.normalize_query_source(
-            profile_raw.get("main_query_source"),
+        session.main_retrieval_query_source = FlowConfig.normalize_query_source(
+            profile_raw.get("main_retrieval_query_source"),
             allowed_sources,
-            FlowConfig.DEFAULT_MAIN_QUERY_SOURCE,
+            FlowConfig.DEFAULT_MAIN_RETRIEVAL_QUERY_SOURCE,
         )
-        session.secondary_query_source = FlowConfig.normalize_query_source(
-            profile_raw.get("secondary_query_source"),
+        session.secondary_guardrail_query_source = FlowConfig.normalize_query_source(
+            profile_raw.get("secondary_guardrail_query_source"),
             allowed_sources,
-            FlowConfig.DEFAULT_SECONDARY_QUERY_SOURCE,
+            FlowConfig.DEFAULT_SECONDARY_GUARDRAIL_QUERY_SOURCE,
         )
-        session.rerank_query_source = FlowConfig.normalize_query_source(
-            profile_raw.get("rerank_query_source"),
+        session.reranking_query_source = FlowConfig.normalize_query_source(
+            profile_raw.get("reranking_query_source"),
             allowed_sources,
-            FlowConfig.DEFAULT_RERANK_QUERY_SOURCE,
+            FlowConfig.DEFAULT_RERANKING_QUERY_SOURCE,
         )
         session.retrieval_language_override = (
             FlowConfig.normalize_retrieval_language(
@@ -395,11 +394,8 @@ class SessionSettingsApplier:
             or FlowConfig.DEFAULT_RETRIEVAL_LANGUAGE_MODE
         )
 
-        # Flow owns rerank baseline; explicit session/API overrides still apply later.
-        session.rerank = bool(getattr(session, "enable_rerank", True))
-
     def _base_defaults(
-        self: QueryPartsContext, strategy: str, *, session: "Session | None" = None
+        self: Any, strategy: str, *, session: "Session | None" = None
     ) -> str:
         """Read strategy config values and apply them to the session. Returns the collection name."""
         s = session or self.session
@@ -413,6 +409,11 @@ class SessionSettingsApplier:
         top_p = self.cfg.get_float(f"_STRATEGIES.{key}.top_p")
         top_k = self.cfg.get_int(f"_STRATEGIES.{key}.top_k")
         vw = self.cfg.get_float(f"_STRATEGIES.{key}.vector_weight")
+        hw = self.cfg.get_float(f"_STRATEGIES.{key}.hyde_weight", 1.0)
+        if not math.isfinite(hw) or hw < 0:
+            raise ConfigurationError(
+                f"_STRATEGIES.{key}.hyde_weight must be finite and nonnegative"
+            )
         bw = self.cfg.get_float(f"_STRATEGIES.{key}.bm25_weight")
         gw = self.cfg.get_float(f"_STRATEGIES.{key}.graph_weight")
         rw = self.cfg.get_float(f"_STRATEGIES.{key}.regex_weight")
@@ -435,6 +436,7 @@ class SessionSettingsApplier:
         s.top_p = top_p
         s.top_k = top_k
         s.vector_weight = vw
+        s.hyde_weight = hw
         s.bm25_weight = bw
         s.graph_weight = gw
         s.regex_weight = rw
@@ -456,9 +458,7 @@ class SessionSettingsApplier:
 
         return cn
 
-    def _validate_raw_for_type(
-        self: QueryPartsContext, raw: str, type_name: str
-    ) -> None:
+    def _validate_raw_for_type(self: Any, raw: str, type_name: str) -> None:
         t = type_name or "str"
         v = raw.strip()
         if t == "int":
@@ -486,7 +486,7 @@ class SessionSettingsApplier:
             raise ValueError("Value cannot be empty")
 
     def _read_and_apply_value(
-        self: QueryPartsContext, tok: str, raw: str, *, from_interactive: bool = False
+        self: Any, tok: str, raw: str, *, from_interactive: bool = False
     ):
         """
         Validate, cast and set the session attribute for tok.
@@ -547,6 +547,11 @@ class SessionSettingsApplier:
 
         # Cast and set
         val_cast = self._cast_value(tok, raw.strip())
+        if tok == "hyde_weight" and (not math.isfinite(val_cast) or val_cast < 0):
+            msg = "hyde_weight must be a finite nonnegative number."
+            if from_interactive:
+                raise ValidationError(message=msg)
+            raise ValueError(msg)
         if tok == "web_fetch_k" and int(val_cast) < 1:
             msg = "web_fetch_k must be an integer >= 1."
             if from_interactive:
@@ -582,28 +587,10 @@ class SessionSettingsApplier:
                     print(f"⚠ {msg}")
                     return
                 self.applyOrchestrationFlowDefaults(requested_flow)
-            if tok == "force_retrieve_mode":
-                mode_text = str(val_cast or "").strip().upper()
-                allowed_modes = [
-                    str(item).strip().upper()
-                    for item in self.cfg.get_list("_ALLOWED_RETRIEVE_MODES")
-                    if str(item).strip()
-                ]
-                if mode_text not in allowed_modes:
-                    msg = (
-                        f"Invalid force_retrieve_mode '{val_cast}'. "
-                        f"Allowed: {', '.join(allowed_modes)}"
-                    )
-                    setattr(self.session, attr, previous_value)
-                    if from_interactive:
-                        raise ValidationError(message=msg)
-                    print(f"⚠ {msg}")
-                    return
-                setattr(self.session, attr, mode_text)
             if tok in (
-                "main_query_source",
-                "secondary_query_source",
-                "rerank_query_source",
+                "main_retrieval_query_source",
+                "secondary_guardrail_query_source",
+                "reranking_query_source",
             ):
                 source_text = str(val_cast or "").strip().upper()
                 allowed_sources = FlowConfig.allowed_query_sources(self.cfg)
@@ -683,7 +670,7 @@ class SessionSettingsApplier:
         else:
             raise ValueError(f"Invalid command: {tok}")
 
-    def to_bool(self: QueryPartsContext, value: int | str | bool) -> bool:
+    def to_bool(self: Any, value: int | str | bool) -> bool:
         if isinstance(value, (bool, int)):
             return bool(value)
         return str(value).strip().lower() in ("true", "1", "yes", "y")

@@ -2,7 +2,8 @@
 
 from typing import Any
 
-from Orchestrator import FlowConfig
+# Query settings reuse this flow-profile switch mapping when applying flow defaults.
+from Orchestrator.FlowConfig import FLOW_SWITCH_KEY_TO_FIELD
 
 COMMAND_SPECS: dict[str, dict[str, Any]] = {
     "referent_confidence_threshold": {
@@ -85,6 +86,27 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
         "type": "string",
         "attr": "orchestrator_flow",
     },
+    "flow_visualizer": {
+        "section": "Retrieval",
+        "prompt": "Show the planned flow and searchable execution markers at debug level 3000.",
+        "mode": "normal",
+        "type": "bool",
+        "attr": "flow_visualizer",
+    },
+    "indexed_queries_alternatives": {
+        "section": "Retrieval",
+        "prompt": "Allow indexed retrievers to search generated query alternatives; unset inherits _INDEXED_QUERY.use_alternates.",
+        "mode": "normal",
+        "type": "bool",
+        "attr": "indexed_queries_alternatives",
+    },
+    "rerank_low_score_fallback": {
+        "section": "Retrieval",
+        "prompt": "Allow low-score rerank fallback; unset inherits _RERANK_LOW_SCORE_FALLBACK.enabled. The flow and rerank gates also apply.",
+        "mode": "normal",
+        "type": "bool",
+        "attr": "rerank_low_score_fallback",
+    },
     "confidence_evaluation": {
         "section": "Confidence",
         "prompt": (
@@ -97,19 +119,7 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
         "type": "str",
         "attr": "confidence_evaluation",
     },
-    "force_retrieve_mode": {
-        "section": "Retrieval",
-        "prompt": (
-            "Optional retriever-mode override (VECTOR/BM25/GRAPH/REGEX/VECTOR_BM25/.../ALL/WEB). "
-            "Overrides the flow's force_retrieve_mode for this session. A local mode such as "
-            "BM25 or VECTOR_BM25 limits the local retrievers to that mode (on top of the "
-            "flow's run_* switches); ALL keeps the flow's retrievers; WEB skips local retrieval."
-        ),
-        "mode": "normal",
-        "type": "str",
-        "attr": "force_retrieve_mode",
-    },
-    "main_query_source": {
+    "main_retrieval_query_source": {
         "section": "Retrieval",
         "prompt": (
             "Primary retrieval query source selector. "
@@ -117,9 +127,9 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
         ),
         "mode": "normal",
         "type": "str",
-        "attr": "main_query_source",
+        "attr": "main_retrieval_query_source",
     },
-    "secondary_query_source": {
+    "secondary_guardrail_query_source": {
         "section": "Retrieval",
         "prompt": (
             "Secondary retrieval query source selector. "
@@ -127,9 +137,9 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
         ),
         "mode": "normal",
         "type": "str",
-        "attr": "secondary_query_source",
+        "attr": "secondary_guardrail_query_source",
     },
-    "rerank_query_source": {
+    "reranking_query_source": {
         "section": "Retrieval",
         "prompt": (
             "Query version the cross-encoder reranker scores against. "
@@ -138,7 +148,7 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
         ),
         "mode": "normal",
         "type": "str",
-        "attr": "rerank_query_source",
+        "attr": "reranking_query_source",
     },
     "retrieval_language": {
         "section": "Retrieval",
@@ -154,13 +164,14 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
     "rerank": {
         "section": "Retrieval",
         "prompt": (
-            "Enables or disables the reranker (0 = off, 1 = on). "
+            "Enables or disables the reranker (true/false or 1/0). "
             "Flow profile run_rerank provides the baseline; this session switch overrides it. "
+            "Use rerank- to inherit the flow. "
             "When enabled, retrieved chunks are re\u2011scored using a more accurate cross\u2011encoder. "
             "This improves relevance at the cost of additional computation."
         ),
         "mode": "normal",
-        "type": "int",
+        "type": "bool",
         "attr": "rerank",
     },
     "vector_weight": {
@@ -173,6 +184,13 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
         "mode": "normal",
         "type": "float",
         "attr": "vector_weight",
+    },
+    "hyde_weight": {
+        "section": "Retrieval",
+        "prompt": "HyDE RRF weight; 0 skips hypothetical passage generation and search.",
+        "mode": "normal",
+        "type": "float",
+        "attr": "hyde_weight",
     },
     "bm25_weight": {
         "section": "Retrieval",
@@ -507,9 +525,12 @@ COMMAND_SPECS: dict[str, dict[str, Any]] = {
     },
 }
 
-_FLOW_SWITCH_TO_SESSION_ATTR: dict[str, str] = dict(FlowConfig.FLOW_SWITCH_KEY_TO_FIELD)
+FLOW_SWITCH_TO_SESSION_ATTR: dict[str, str] = {
+    **FLOW_SWITCH_KEY_TO_FIELD,
+    "run_rerank": "rerank",
+}
 
-_FRIENDLY_TOKEN_MAP: dict[str, str] = {
+FRIENDLY_TOKEN_MAP: dict[str, str] = {
     "treshold": "threshold",
     "flow_name": "orchestrator_flow",
     "secondary_query": "enable_guardrail_leg",
@@ -520,23 +541,24 @@ _FRIENDLY_TOKEN_MAP: dict[str, str] = {
     "orig_lang_vector": "enable_original_language_vector_leg",
     "vector_alternates": "enable_vector_alternate_queries",
     "vector": "enable_vector_retriever",
+    "hyde": "enable_hyde_retriever",
     "bm25": "enable_bm25_retriever",
     "graph": "enable_graph_retriever",
     "regex": "enable_regex_retriever",
     "query_rewrite": "enable_query_rewrite",
     "keyword_action_splitter": "enable_keyword_action_splitter",
     "pronoun_subst": "enable_pronoun_substitution",
-    "rerank_stage": "enable_rerank",
     "low_score_fallback": "enable_low_score_fallback",
     "low_recall_rescue": "enable_low_recall_rescue",
     "grounding": "enable_grounding",
 }
 
-_PARSER_ONLY_TOKENS: list[str] = ["show"]
+PARSER_ONLY_TOKENS: list[str] = ["show"]
 
 EXTRA_TOKENS: list[str] = ["context"]
 
-_ASK_DIRECT_VALUE_TOKENS: set[str] = {
+ASK_DIRECT_VALUE_TOKENS: set[str] = {
+    "flow_visualizer",
     "referent_confidence_threshold",
     "referent_ambiguity_margin",
     "summary_temperature",
@@ -553,6 +575,7 @@ _ASK_DIRECT_VALUE_TOKENS: set[str] = {
     "file_cap",
     "rerank",
     "vector_weight",
+    "hyde_weight",
     "bm25_weight",
     "graph_weight",
     "regex_weight",
@@ -563,15 +586,17 @@ _ASK_DIRECT_VALUE_TOKENS: set[str] = {
     "history_keep",
     "history_prune",
     "rewrite_context",
-    "force_retrieve_mode",
-    "main_query_source",
-    "secondary_query_source",
-    "rerank_query_source",
+    "main_retrieval_query_source",
+    "secondary_guardrail_query_source",
+    "reranking_query_source",
     "retrieval_language",
     "mark_text",
 }
 
-_SET_DIRECT_VALUE_TOKENS: set[str] = {
+SET_DIRECT_VALUE_TOKENS: set[str] = {
+    "flow_visualizer",
+    "indexed_queries_alternatives",
+    "rerank_low_score_fallback",
     "referent_confidence_threshold",
     "referent_ambiguity_margin",
     "summary_length",
@@ -590,6 +615,7 @@ _SET_DIRECT_VALUE_TOKENS: set[str] = {
     "file_cap",
     "rerank",
     "vector_weight",
+    "hyde_weight",
     "bm25_weight",
     "graph_weight",
     "regex_weight",
@@ -603,15 +629,14 @@ _SET_DIRECT_VALUE_TOKENS: set[str] = {
     "history_prune",
     "rewrite_context",
     "orchestrator_flow",
-    "force_retrieve_mode",
-    "main_query_source",
-    "secondary_query_source",
-    "rerank_query_source",
+    "main_retrieval_query_source",
+    "secondary_guardrail_query_source",
+    "reranking_query_source",
     "retrieval_language",
     "mark_text",
 }
 
-_SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
+SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
     "Chat settings": {
         "Debug": ("debug_level", "debug_mode"),
         "Chat Context": (
@@ -643,6 +668,7 @@ _SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
         "Retriever tuning": ("fetch_k", "context_chunks", "threshold"),
         "Retriever weights": (
             "vector_weight",
+            "hyde_weight",
             "bm25_weight",
             "graph_weight",
             "regex_weight",
@@ -667,14 +693,13 @@ _SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
         ),
     },
     "Orchestration settings": {
-        "Orchestration strategy": ("orchestrator_flow",),
+        "Orchestration strategy": ("orchestrator_flow", "flow_visualizer"),
         "Orchestrator overrides": (),
         "Confidence": ("confidence_evaluation",),
         "Flow selectors": (
-            "force_retrieve_mode",
-            "main_query_source",
-            "secondary_query_source",
-            "rerank_query_source",
+            "main_retrieval_query_source",
+            "secondary_guardrail_query_source",
+            "reranking_query_source",
             "retrieval_language",
             "rerank",
         ),
@@ -685,14 +710,15 @@ _SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
             "indexed_wordnet",
             "orig_lang_vector",
             "vector_alternates",
+            "indexed_queries_alternatives",
         ),
-        "Flow retrievers": ("vector", "bm25", "graph", "regex"),
+        "Flow retrievers": ("vector", "hyde", "bm25", "graph", "regex"),
         "Flow runtime": (
             "query_rewrite",
             "keyword_action_splitter",
             "pronoun_subst",
-            "rerank_stage",
             "low_score_fallback",
+            "rerank_low_score_fallback",
             "low_recall_rescue",
             "grounding",
         ),

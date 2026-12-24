@@ -40,6 +40,7 @@ from Config.Config import Config
 from Globals.Session import Session
 from Gui.Colors import CYAN, GREEN, MAGENTA, YELLOW
 from Gui.PrettyWriter import PrettyWriter
+from Gui.RichAnswerRenderer import format_compliance_checks
 from Helpers.DebugHelper import DebugHelper
 from Helpers.PerfLogger import PerfLogger
 from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
@@ -101,10 +102,9 @@ class ChatCompletionRequest(BaseModel):
     chunk_overlap: Optional[int] = None
     file: Optional[str] = None
     path: Optional[str] = None
-    force_retrieve_mode: Optional[str] = None
-    main_query_source: Optional[str] = None
-    secondary_query_source: Optional[str] = None
-    rerank_query_source: Optional[str] = None
+    main_retrieval_query_source: Optional[str] = None
+    secondary_guardrail_query_source: Optional[str] = None
+    reranking_query_source: Optional[str] = None
     retrieval_language: Optional[str] = None  # english | native
     retriever_k: Optional[int] = None
     fetch_k: Optional[int] = None  # CLI alias for retriever_k
@@ -115,6 +115,7 @@ class ChatCompletionRequest(BaseModel):
     final_chunks_to_llm: Optional[int] = None
     context_chunks: Optional[int] = None  # CLI alias for final_chunks_to_llm
     vector_weight: Optional[float] = None
+    hyde_weight: Optional[float] = None
     bm25_weight: Optional[float] = None
     graph_weight: Optional[float] = None
     regex_weight: Optional[float] = None
@@ -177,6 +178,14 @@ class ChatCompletionRequest(BaseModel):
             return values
 
         data: dict[str, Any] = cast(dict[str, Any], values)
+        renamed_query_sources = {
+            "main_query_source": "main_retrieval_query_source",
+            "secondary_query_source": "secondary_guardrail_query_source",
+            "rerank_query_source": "reranking_query_source",
+        }
+        for old_name, new_name in renamed_query_sources.items():
+            if old_name in data:
+                raise ValueError(f"{old_name} was renamed to {new_name}")
         bool_strings: dict[str, bool] = {
             "true": True,
             "false": False,
@@ -618,6 +627,17 @@ async def handleRequest(
 
         req_id = f"ragchat-{uuid.uuid4().hex}"
 
+        flow_command, flow_argument = RAGChatImpl.parse_chat_command(
+            _getLastUserText(req) or ""
+        )
+        if flow_command == "flow":
+            message = (
+                "flow: does not accept arguments."
+                if flow_argument
+                else chatter.show_flow(session, as_text=True)
+            )
+            return _complianceResponse(req_id, req.model, message, stream=req.stream)
+
         try:
             rag.set_vector_store(session)
         except EmbedModelMismatch as exc:
@@ -631,7 +651,8 @@ async def handleRequest(
                 req_id,
                 req.model,
                 (
-                    f"\u26a0\ufe0f Collection **{req.model}** is incompatible with the "
+                    request_notice
+                    + f"\u26a0\ufe0f Collection **{req.model}** is incompatible with the "
                     "active embedding model. In Open WebUI, select a collection built "
                     "with the active embedder from the model list, then retry. "
                     f"Reference: {req_id}"
@@ -648,7 +669,8 @@ async def handleRequest(
             return _complianceResponse(
                 req_id,
                 req.model,
-                "\u26a0\ufe0f Collection unavailable. Select an existing collection "
+                request_notice
+                + "\u26a0\ufe0f Collection unavailable. Select an existing collection "
                 f"from the model list and retry. Reference: {req_id}",
                 stream=req.stream,
             )
@@ -770,7 +792,8 @@ async def handleRequest(
             return _complianceResponse(
                 req_id,
                 req.model,
-                f"\u26a0\ufe0f Request could not be completed. Reference: {req_id}",
+                request_notice
+                + f"\u26a0\ufe0f Request could not be completed. Reference: {req_id}",
                 stream=effective_stream,
             )
 
@@ -797,14 +820,12 @@ async def handleRequest(
                     else getattr(session, "final_answer_check_md", "")
                 )
                 algo_block = "\n\n---\n### Filter chain algo results\n\n"
-                if prompt_check_md:
-                    algo_block += prompt_check_md + "\n\n"
-                algo_block += answer_check_md
+                algo_block += format_compliance_checks(prompt_check_md, answer_check_md)
                 compliance_msg += algo_block
             return _complianceResponse(
                 req_id,
                 req.model,
-                compliance_msg,
+                request_notice + compliance_msg,
                 stream=False,
             )
 
@@ -822,9 +843,7 @@ async def handleRequest(
                 else getattr(session, "final_answer_check_md", "")
             )
             algo_block = "\n\n---\n### Filter chain algo results\n\n"
-            if prompt_check_md:
-                algo_block += prompt_check_md + "\n\n"
-            algo_block += answer_check_md
+            algo_block += format_compliance_checks(prompt_check_md, answer_check_md)
 
         # Marked documents are prepared in Chatter.run() via shared RAGChatImpl logic.
 
@@ -846,21 +865,31 @@ async def handleRequest(
         answer_out = request_notice + answer_body
         if emit_cli_blocks and grounded_answer_block:
             chatter.print_llm_answer(grounded_answer_block, chatter.terminal_line_size)
-        if emit_cli_blocks and marked_block:
-            chatter.print_llm_answer(marked_block, chatter.terminal_line_size)
-
         metadata_helper = getattr(rag, "helperInstance", None)
         metadata_block = (
             metadata_helper.build_document_metadata_md(
-                getattr(session, "last_chosen_chunks", [])
+                getattr(session, "last_chosen_chunks", []),
+                session=session,
+                allow_local_file_uri=False,
             )
             if metadata_helper is not None
             else ""
         )
+        marked_urls = list((getattr(session, "marked_docs_url_map", {}) or {}).values())
+        marked_block_in_metadata = bool(marked_urls) and all(
+            str(url) in metadata_block for url in marked_urls
+        )
         if metadata_block:
             if emit_cli_blocks:
                 chatter.print_llm_answer(metadata_block, chatter.terminal_line_size)
-        answer_out += grounded_answer_block + marked_block + metadata_block
+        if marked_block and not marked_block_in_metadata:
+            if emit_cli_blocks:
+                chatter.print_llm_answer(marked_block, chatter.terminal_line_size)
+        answer_out += (
+            grounded_answer_block
+            + (marked_block if not marked_block_in_metadata else "")
+            + metadata_block
+        )
         answer_out += algo_block + confidence_block
         if emit_cli_blocks and algo_block:
             chatter.print_llm_answer(algo_block, chatter.terminal_line_size)

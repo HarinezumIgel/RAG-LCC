@@ -76,7 +76,7 @@ src/
 ├── Configuration/                 Config files read at startup
 │   ├── Config_Global.py           Shared defaults (paths, hardware, debug)
 │   ├── Config_Confidence.py       Confidence logging, quality evaluation, judge prompt
-│   ├── Config_ConfidenceEvaluator.py  C_final weights, fallback penalty, band thresholds
+│   ├── Config_ConfidenceEvaluator.py  C_heuristic weights, fallback penalty, band thresholds
 │   ├── Config_ContextSummarizer.py    Document-summary length, prompts, temperature
 │   ├── Config_Grounder.py         Grounding sensitivity, source marking, summary word limits
 │   ├── Config_Load_Retrievers.py  Collection/store lifecycle and HNSW retrieval params
@@ -134,6 +134,7 @@ src/
 │
 ├── Retrievers/                    Retrieval engines and web-leg filters
 │   ├── BM25Retriever.py           Okapi BM25 keyword retrieval
+│   ├── HyDE.py                    Optional hypothetical-passage vector retrieval
 │   ├── GraphRetriever.py          Entity co-occurrence graph retrieval (spaCy NER + BFS)
 │   ├── RegexRetriever.py          Verb/noun lemma retrieval with strict + fallback gates
 │   ├── RetrieverProtocol.py       Structural protocol for persistent local retrievers
@@ -164,24 +165,23 @@ src/
 │   ├── DocumentMarkingService.py  Highlighted local source generation
 │   ├── RagRetrievalContext.py     Typed shared-state contract for retrieval responsibilities
 │   ├── Chatter.py                 Session shell and turn management
-│   ├── CommandProcessor.py        In-chat command dispatch (strategy!, mode!, debug!, …)
+│   ├── CommandProcessor.py        In-chat command dispatch (strategy!, orchestrator_flow!, debug!, …)
 │   ├── ChatContext.py             Multi-turn context storage and pruning
 │   ├── QueryParts.py              CLI command coordinator and concrete settings picker
 │   ├── QuerySettingsPresenter.py  Settings help and current-value presentation
 │   ├── SessionSettingsApplier.py  Session changes, flow defaults, and context-window warnings
-│   ├── QueryPartsProtocol.py     Typed shared-state contract for CLI settings responsibilities
 │   ├── RetrievalGate.py           Blocks under-specified queries; returns ❔ clarification
-│   ├── ConfidenceEvaluator.py     Final answer confidence (C_final, HIGH/MEDIUM/LOW band)
+│   ├── ConfidenceEvaluator.py     Retrieval heuristic (C_heuristic, HIGH/MEDIUM/LOW band)
 │   ├── ContextSummarizer.py       Context-budgeted map/reduce document summarization
 │   └── MarkedDocsViewer.py        CLI picker for highlighted source documents
 │
 ├── Orchestrator/                  Retrieval pipeline control
 │   ├── Orchestrator.py            Stage sequencing, gates, retrieval, and context assembly
-│   ├── IndexedRetrievalPlanner.py  Indexed language buckets, shaping, and iteration planning
-│   ├── IndexedRetrievalExecutor.py  Indexed stage dispatch and variant merging
-│   ├── OriginalQueryLegExecutor.py  Original-language retrieval and rank fusion
-│   ├── LocalRetrievalPipeline.py  Local stage inputs, pipeline execution, and split-query legs
-│   ├── OrchestrationStageContext.py  Typed shared-state contract for orchestration stages
+│   ├── IndexedRetrievalPlanner.py  Shared BM25/Graph/Regex language and query planner
+│   ├── IndexedRetrievalExecutor.py  Composed indexed-stage coordinator with per-orchestrator state
+│   ├── IndexedStageDispatcher.py  Per-group indexed dispatch and result fusion
+│   ├── OriginalQueryLegHelper.py    Original-language result merging and diagnostics
+│   ├── LocalRetrievalPipeline.py  Composed local stage pipeline and split-query legs
 │   ├── FlowConfig.py              Flow names, aliases, default flow, and startup validation
 │   ├── OrchestratorHelper.py      Candidate identity, native-leg merging, and variant ranking
 │   ├── OrchestratorMessages.py    Traces, confidence events, notices, and buffered reports
@@ -262,6 +262,7 @@ src/
 │
 ├── Gui/                           Terminal UI components
 │   ├── PrettyWriter.py            Word-wrapped, coloured terminal output
+│   ├── ScoreDigest.py             Confidence summary and notice presentation
 │   ├── Informer.py                System-status reporter (startup banner, index stats)
 │   ├── Banner.py                  Application header / logo display
 │   ├── Colors.py                  ANSI colour constants (truecolor + 256-color fallback)
@@ -320,6 +321,19 @@ copying mutable session/store state, adding singleton instances, or injecting
 callbacks. The concrete CLI picker remains in `QueryParts.py` so its existing
 `inquirer` and `pick_value` integration points remain unchanged.
 
+`IndexedRetrievalPlanner.indexed_stage_iterations` builds one shared
+language/query plan for BM25, Graph, and Regex. Each `IndexedStageIteration`
+contains the language, file filter, primary query, guardrail query, and alternate
+flag. `IndexedRetrievalExecutor` passes the same iterations to both dispatch
+groups; BM25 no longer copies them into a separate invocation record.
+Translation, synonym expansion, and translation-failure policy are resolved
+before dispatch, while retriever-specific execution and result merging remain
+separate.
+
+`LocalRetrievalPipeline` calls public `LocalRetrieverExecutor` operations for
+mode/filter resolution, vector retrieval, indexed retriever specifications, and
+guardrail statistics. Underscore-prefixed executor helpers remain internal.
+
 `ChatCompletionHandler.handleRequest` coordinates HTTP handling and
 request-scoped state. `RequestSessionMapper` applies request overrides,
 `OpenWebUIHousekeeping` recognizes synthetic prompts, and
@@ -374,7 +388,7 @@ history, validation, and retrieved evidence.
 | Stage | What happens | Fallback / consequence | Hedgehog example |
 | --- | --- | --- | --- |
 | Select rewrite mode | The orchestrator selects `salient`, `salient_fallback`, `last_answer`, or `off`. `salient` modes inspect the original-language query and compatible conversation history before splitting or translation. | `off` disables resolution and rewriting. History, `new:`, and pronoun-substitution controls gate context use in every mode. | “What do they eat?” enters salient resolution first in the default `salient_fallback` mode. |
-| Limit the history window | `max_history_turns` limits the history inspected by salient resolution (and by the legacy rolling-history rewrite, which orchestrated turns do not reach); `1` means the newest turn, while `0` adds no rewrite-specific limit (the chat-context retention limit still applies). | `last_answer` and `salient_fallback` fetch the newest compatible answer directly, regardless of this window. In `salient_fallback`, extra history annotations remain window-limited. | With `max_history_turns=1`, the window contains “Tell me about hedgehogs” and the assistant's information about hedgehogs. |
+| Limit the history window | `max_history_turns` limits the history inspected by salient resolution (and by the rolling-history rewrite path, which orchestrated turns do not reach); `1` means the newest turn, while `0` adds no rewrite-specific limit (the chat-context retention limit still applies). | `last_answer` and `salient_fallback` fetch the newest compatible answer directly, regardless of this window. In `salient_fallback`, extra history annotations remain window-limited. | With `max_history_turns=1`, the window contains “Tell me about hedgehogs” and the assistant's information about hedgehogs. |
 | Resolve salient referents | In `salient` modes, the deterministic resolver extracts references and noun-phrase candidates from eligible user/assistant history, scores candidates, and expands the query only when the confidence threshold and ambiguity margin are met. Multiple references are replaced together or not at all. | Missing or ambiguous candidates leave the query unexpanded and mark it underspecified; the ordinary retrieval gates still apply. | “What do they eat?” becomes “What do hedgehogs eat?” if *they* resolves confidently to hedgehogs. |
 | Try the salient fallback | Only `salient_fallback` may ask the rewrite LLM to resolve an underspecified query, using the newest compatible answer. The candidate must remove unresolved references and preserve selected referents and original query content. | No eligible answer or a failed validation rejects the candidate and leads to clarification. `salient` does not call this fallback. `last_answer` uses the one-turn LLM route instead of deterministic resolution. | If salient resolution abstains, the LLM uses the preceding information about hedgehogs to propose “What do hedgehogs eat?”; the proposal must pass validation. |
 | Split the request | When keyword/action splitting is enabled, the splitter separates local evidence-retrieval questions from the answer operation. It receives the expanded query when salient resolution ran, otherwise the original query. The answer instruction remains a context-only instruction. | A decomposition that invents entities or drops unresolved references is retried once. Only after a second such failure may a narrow, explicit standalone question be retained, and only when it has no action or history dependency; other failures are clarified rather than guessed. | The resolved question produces one retrieval need: “What do hedgehogs eat?” There is no additional formatting operation; the answer instruction asks for a context-only answer. |
@@ -533,7 +547,7 @@ the following is an abbreviated trace (the real trace includes all mentions):
 ```
 
 These traces contain conversation text; handle logs accordingly.
-Query Rewrite debug also reports whether each applicable legacy rewrite-grounding
+Query Rewrite debug also reports whether each applicable rewrite-grounding
 check accepted or rejected its candidate, or why that check was not evaluated.
 When the latest-answer fallback is attempted, debug output identifies the attempt,
 its outcome and reason, and any model proposal rejected before grounding.
@@ -655,8 +669,9 @@ warning and stops retrieval with a clarification request.
 The successful split path is:
 
 1. [`LocalRetrievalPipeline`](src/Orchestrator/LocalRetrievalPipeline.py) runs the
-   enabled local retrievers for each information need. BM25 also searches the
-   combined keywords when enabled with nonzero weight. Existing indexed-language
+   enabled standard local retrievers for each information need. BM25 also searches the
+   combined keywords when enabled with nonzero weight. Optional HyDE runs once on
+   the resolved main query and associates its hits with the split needs. Existing indexed-language
    shaping and file/metadata filters apply. Guardrail and original-language legs
    run at most once per turn; successful splitting does not add MultiQuery
    paraphrases.
@@ -745,9 +760,82 @@ security restrictions**, not defects.
 
 [`Orchestrator`](src/Orchestrator/Orchestrator.py) coordinates each retrieval turn. Its `self.orchestratorOverrides` helper ([OrchestratorOverrides.py](src/Orchestrator/OrchestratorOverrides.py)) resolves one flow profile per turn from `Config_Orchestrator.py` and applies session overrides. Its `self.orchestratorMessages` helper ([OrchestratorMessages.py](src/Orchestrator/OrchestratorMessages.py)) owns message formatting, deferred indexed-query reports, corpus-language status caching, and confidence-event emission. The helpers share pipeline records from [OrchestratorTypes.py](src/Orchestrator/OrchestratorTypes.py), without depending on the orchestration execution class.
 
-`self.orchestratorHelper` ([OrchestratorHelper.py](src/Orchestrator/OrchestratorHelper.py)) contains state-independent candidate identity and merging policies. Query variants use the best weighted reciprocal rank per candidate rather than summing repeated alternate hits. The orchestrator's stage methods separately handle required-query failure policy, optional-query failures, native indexed retrieval, flow-control setup, local retrieval, and web retrieval.
+`self.orchestratorHelper` ([OrchestratorHelper.py](src/Orchestrator/OrchestratorHelper.py)) contains state-independent candidate identity and merging policies. Query variants use the best weighted reciprocal rank per candidate rather than summing repeated alternate hits. The orchestrator composes these additional helpers:
+
+- [`LocalRetrievalPipeline`](src/Orchestrator/LocalRetrievalPipeline.py) resolves and runs the local stages, including split-query and native-language legs.
+- [`IndexedRetrievalPlanner`](src/Orchestrator/IndexedRetrievalPlanner.py) builds language-specific query iterations and applies required/optional query failure policies.
+- [`IndexedRetrievalExecutor`](src/Orchestrator/IndexedRetrievalExecutor.py) coordinates indexed stages; [`IndexedStageDispatcher`](src/Orchestrator/IndexedStageDispatcher.py) dispatches each retriever group.
+- [`OriginalQueryLegHelper`](src/Orchestrator/OriginalQueryLegHelper.py) merges native-language results and records their contribution.
+
+The planner, executor, and local pipeline share `IndexedStageState`, owned by
+the orchestrator rather than a session or singleton helper. Temporary prepared
+and active iterations, shaping mode, and dispatch-trace settings are restored
+when their stages exit, including on failure. The normal `RAGChatImpl.retrieve`
+entry point holds its retrieval lock; store setup inside that path uses
+`set_vector_store_for_retrieval` to avoid reacquiring the non-reentrant lock.
+This shared state is not a per-turn scratchpad for concurrent calls.
+
+The orchestrator's former shared-state protocol has been removed. The separate
+[`RagRetrievalContext`](src/Chat/RagRetrievalContext.py) protocol still supplies
+the contract for inherited RAGChat retrieval responsibility classes, including
+query normalization, local retrievers, reranking, context building, and document
+marking.
 
 For a user-oriented explanation of the shipped flows, query versions and legs, see [ORCHESTRATION_FLOWS.md](ORCHESTRATION_FLOWS.md).
+
+#### Reading the flow display
+
+The flow display shows the resolved plan for a retrieval turn, including
+configuration and session controls. It helps users:
+
+- See the order of query preparation, retrieval, fusion, and answer stages.
+- Compare flows or session settings to understand which stages and retrieval
+  legs are enabled, conditional, or disabled and which controls affect them.
+- Investigate unexpected behavior by finding a stage's `F` marker in later
+  execution messages and checking its reported outcome.
+
+In the plan, **scheduled** means the stage is scheduled *if reached*;
+**conditional** depends on runtime conditions; and **off** identifies a
+disabled stage and usually its reason. The control column shows related
+settings: `=` reuses controls from the referenced row and `+` adds controls.
+Indented and repeated rows show nested or iterative work, such as per-language
+searches and per-question reranking for split requests. Runtime reranking
+markers identify each question actually scored; web candidates use the full
+query separately. A plan is not proof of execution: a gate, error, or runtime condition
+can change what happens. Consult the corresponding execution messages for
+started, completed, skipped, or failed stages.
+
+The display is controlled by the `flow_visualizer` session setting and the
+debug-level 3000 check. See
+[`FlowVisionalizer.py`](src/Orchestrator/FlowVisionalizer.py) for the stage
+markers and control mapping.
+
+#### Query names and flow roles
+
+Query **forms** describe a normalization stage; flow **roles** describe how a
+selected form is used. Neither implies a fixed language.
+
+| Name | Function |
+| --- | --- |
+| `user_query_original` | Query entering orchestration before translation and normalization; the separately retained user input may include a command prefix. |
+| `referent_expanded_query` | Original-language query after optional deterministic history-based reference resolution. |
+| `history_rewrite_input_query` | Input to contextual history rewriting after optional initial translation. It can already contain resolved references; input and output may be equal when rewriting is skipped. |
+| `history_rewrite_output_query` | Result of that stage before any subsequent translation to the retrieval language. |
+| `history_rewrite_query_pairs` | For split requests, ordered input/output pairs for each information need; the single-query input/output fields are then unset. |
+| `final_retrieval_query` | Final normalized query after any post-rewrite translation; split requests join their normalized needs with newlines. |
+| `flow_translation_source_query` | Plan's `TRANSLATED_QUERY` source: the rewrite input for a non-split turn, or the combined resolved query for a split turn so safety-net paths do not restore unresolved references. It need not actually be translated. |
+| `main_retrieval_query` | Query selected for a retrieval invocation; a flow's main search normally uses `main_retrieval_query_source`, while split needs and other legs have their own invocation queries. |
+| `secondary_guardrail_query` | Optional additional retrieval query selected by `secondary_guardrail_query_source`; normally run only when distinct from the main query. |
+| `original_language_retrieval_leg` | Optional separate search using the original or resolved subject in the user's language; distinct from the guardrail. |
+| `reranking_query` | Optional session override for cross-encoder scoring; `None` uses the normal query fallback. Local language-specific queries and split needs can take precedence. |
+| `main_retrieval_hit_count`, `guardrail_retrieval_hit_count` | Sums of returned hits across dispatched searches before fusion, not unique chunks. Recorded only when the guardrail is enabled; indexed alternates and split/keyword searches can contribute to the main count. Vector alternate and original-language hits are recorded separately. |
+
+`REWRITTEN_QUERY`, `TRANSLATED_QUERY`, and `ORIGINAL_QUERY` remain the flow
+source **values**; the three source selector keys are
+`main_retrieval_query_source`, `secondary_guardrail_query_source`, and
+`reranking_query_source`. In split mode, `TRANSLATED_QUERY` uses the combined
+resolved query rather than a single need's rewrite input. See
+[query sources](ORCHESTRATION_FLOWS.md#three-versions-of-the-question) for their selection rules.
 
 This flow resolution defines the per-turn pipeline path and is also the control point for the additional confidence step (stage confidence signals plus downstream final-confidence evaluation).
 
@@ -761,32 +849,50 @@ Each profile in `_ORCHESTRATION_FLOWS` controls stage switches such as:
 
 - query processing (`use_query_rewrite`, `use_pronoun_substitution`, `use_keyword_action_splitter`, `use_vector_alternates`)
 - guardrail and language legs (`use_secondary_query`, `use_original_language_vector`, `shape_indexed_queries`, `translate_indexed_queries`, `expand_indexed_queries_with_synonyms`)
-- retriever gates (`run_vector`, `run_bm25`, `run_graph`, `run_regex`)
+- retriever gates (`run_vector`, optional `run_hyde`, `run_bm25`, `run_graph`, `run_regex`)
 - post-retrieval/answer stages (`run_rerank`, `run_grounding`)
 - rerank fallback controls (`run_low_score_fallback`, `run_low_recall_rescue`)
 
 Flow configuration is the baseline, but effective execution can still be changed by session CLI knobs:
 
 - `web_search` (`local_only` / `local_and_web` / `web_only`) plus `retrieve_mode=WEB` decides local/web stage execution.
-- `retrieve_mode` can disable individual retrievers (Vector/BM25/Graph/Regex) despite `run_*` being enabled in flow.
-- `force_retrieve_mode=<local mode>` (flow or session) switches off the local retrievers that the mode does not name for that turn; `ALL`/`WEB` do not narrow.
-- `main_query_source`, `secondary_query_source`, `rerank_query_source`, `retrieval_language` and `confidence_evaluation` override the corresponding flow values.
+- Individual retriever switches and weights control local retrieval; a zero HyDE weight skips generation and search.
+- `main_retrieval_query_source`, `secondary_guardrail_query_source`, `reranking_query_source`, `retrieval_language` and `confidence_evaluation` override the corresponding flow values.
 - `keyword_action_splitter` (alias `enable_keyword_action_splitter`; API field `enable_keyword_action_splitter`) overrides `use_keyword_action_splitter`. Shipped flow profiles set it to `True`; choosing another flow reapplies its defaults, so set session switches afterwards.
 - `mark_text=false` can deactivate grounding even when `run_grounding=true` in flow.
 - `rerank=0` can deactivate reranking even when `run_rerank=true` in flow.
 - when rerank is effectively off, `run_low_score_fallback` and `run_low_recall_rescue` are auto-deactivated for that turn.
 
+Explicit `query_rewrite` modes survive flow selection and reassert their
+rewrite switch; clear them with `query_rewrite-` before selecting a flow to
+restore its baseline. `rerank` is the single rerank control: the flow supplies
+`run_rerank` and a session override replaces it in either direction.
+`rerank-` restores inheritance. The old `rerank_stage` / `enable_rerank` names
+are removed; API requests containing either name return HTTP 400.
+The profile's internal `enable_rerank` is resolved into `Session.rerank`;
+there is no separate `Session.enable_rerank` gate.
+
+Local reranking uses prepared document-language queries even without splitting;
+split candidates use associated language-shaped needs (all needs for keyword-only
+hits). Web/unmatched local candidates retain `reranking_query_source`. When local
+candidates match available language queries, the winning language is chosen
+by its highest raw score, retaining web candidates.
+Disabling rerank also disables language-scoped pre-cap fusion and this
+best-language pruning, not just cross-encoder ordering. Fallback/rescue eligibility
+uses the same resolved control without overwriting their independent preferences.
+
 When these mismatches occur, orchestration status lines emit contradiction context with explicit `cli_knob=...` attribution so operators can see exactly which session knob overrode the flow intent.
 
 Fallback precedence inside chunk selection is deterministic:
 
-- low-score fallback (`run_low_score_fallback`) is evaluated first.
-- if it triggers, rerank filtering is skipped and retrieval-order ranking is used immediately.
+- low-score fallback (`run_low_score_fallback`) is evaluated first, using the best raw local rerank score mapped through sigmoid against the local threshold; web scores do not determine its trigger.
+- if it triggers, threshold filtering of the current pool is skipped and retrieval-score ranking is used before strategy caps.
 - low-recall rescue (`run_low_recall_rescue`) runs only when low-score fallback did not short-circuit the turn.
 
 Low-recall rescue operates on large local candidate pools with sparse threshold
-hits. It scopes rejected candidates to files already represented among the local
-hits, ranks lexical candidates by query-term overlap with retrieval score as the
+hits. It searches no new evidence: rejected candidates are scoped to files
+already represented among the local hits when paths exist. It ranks lexical
+candidates by query-term overlap with retrieval score as the
 tie-breaker, and adds a bounded number of candidates. If no table is represented
 among the threshold hits, it reserves one of those slots for the highest
 retrieval-scored table fragment in the scoped rejected pool, even when that
@@ -805,7 +911,7 @@ Source Mermaid diagram: [Documentation/FlowCharts/THOROUGH_QUERY_REWRITE.md](Doc
 ### Confidence Evaluation and Signals
 
 Confidence is tracked at three levels: stage signals, final-answer evidence
-confidence, and answer quality dimensions. These are diagnostic signals, not
+confidence, retrieval diagnostics and answer-text ratings. These are diagnostic signals, not
 calibrated probabilities that an answer is correct.
 
 1. Stage signals
@@ -814,26 +920,26 @@ calibrated probabilities that an answer is correct.
 - Execution stages then emit events (`executed`, `skipped`, `fallback`, etc.) with confidence labels (`HIGH`, `MEDIUM`, `LOW`, `N/A`) and optional scores.
 - Language detection confidence events are normalized into the same event stream.
 
-2. Final answer confidence
+2. Retrieval heuristic
 
-Final confidence is computed from selected evidence chunks in `Chat/ConfidenceEvaluator.py`.
+The uncalibrated heuristic is computed from selected evidence chunks in `Chat/ConfidenceEvaluator.py`; it is not a probability of answer correctness.
 Weights, penalty and band thresholds are configured in `_CONFIDENCE_EVALUATOR`
 (`Configuration/Config_ConfidenceEvaluator.py`); defaults shown:
 
 ```text
-score = 0.50 * top_score
+C_heuristic = 0.50 * top_score
   + 0.30 * mean_top3
-  + 0.15 * coverage
-  + 0.05 * local_ratio
+  + 0.15 * slot_utilization
+  + 0.05 * local_share
   - 0.15 (only when rerank low-confidence fallback triggered)
 ```
 
 Where:
 
-- `top_score`: best chunk confidence after rerank/chroma normalization
-- `mean_top3`: mean confidence of up to the first three selected chunks
-- `coverage`: selected chunk count relative to strategy target
-- `local_ratio`: share of selected chunks from local stores (non-web)
+- `top_score`: maximum selected-chunk score: sigmoid of raw reranker logit, or clamped reranker/Chroma score; unknown score scales use the configured default.
+- `mean_top3`: mean normalized score of up to the first three selected chunks
+- `slot_utilization`: selected chunk count relative to the configured target, capped at one
+- `local_share`: share of selected chunks whose source is not marked as web
 
 Score bands:
 
@@ -843,11 +949,11 @@ Score bands:
 
 Persistence and output:
 
-- A confidence notice can be appended to answers as a multi-line block with aligned per-metric explanations under `Heuristic Confidence:`.
-- Final components include both weighted terms (`C_top`, `C_mean_top3`, `C_coverage`, `C_local`, `C_fallback_penalty`) and supporting raw signals (`top_score`, `mean_top3`, `coverage`, `local_share`, `evidence_chunks`, `rerank_fallback`).
+- `Gui/ScoreDigest.py` formats the confidence notice and metrics under `Retrieval and heuristic confidence:` when retrieval details are available, or `Heuristic Confidence:` otherwise. Scoring remains in `Chat/ConfidenceEvaluator.py`.
+- Components include weighted terms (`C_top_score`, `C_mean_top3`, `C_slot_utilization`, `C_local_share`, `C_fallback_penalty`) and raw signals (`top_score`, `mean_top3`, `slot_utilization`, `local_share`, `selected_chunks`, `rerank_fallback`). Legacy component keys are retained as aliases.
 - `Session.answer_confidence_result` owns the `AnswerConfidenceResult` dataclass.
-  Retrieval creates it; no-evidence grounding replaces it with a zero-confidence
-  result. Quality evaluation and rendering receive the object explicitly.
+  Retrieval creates it; a completely ungrounded answer with no web leg replaces
+  it with a zero-score result. Quality evaluation and rendering receive the object explicitly.
   There are no parallel session score/summary/quality fields; turn reset clears
   the entire object.
 - Turn signals are written to `..._CONFIDENCE_FLAT_...csv`: one row per turn,
@@ -858,7 +964,7 @@ Persistence and output:
 
 3. Retrieval diagnostics and answer-text review
 
-- The static diagnostics describe evidence relevance, retrieval coverage and
+- The static diagnostics describe evidence relevance, retrieval capacity utilization and
   evidence availability, not answer accuracy, completeness or reasoning.
 - The optional judge uses the dedicated `_ACTIVE_LLM_JUDGE` model to assess
   internal consistency and explanation clarity. Its prompt and settings come
@@ -867,7 +973,7 @@ Persistence and output:
 - Flow/session `confidence_evaluation` selects `off`, `heuristic`, `llm` or
   `both`. Diagnostics and judge ratings are separate and are not averaged.
   Judge errors are logged and stored on the result.
-- These values do not modify retrieval `C_final` or its confidence band.
+- These values do not modify retrieval `C_heuristic` or its confidence band.
   The judge receives the answer, not the question or source evidence; its
   ratings do not establish factual accuracy or grounding.
 
@@ -875,9 +981,9 @@ See [confidence settings and CSV schema](CONFIGURATION_REFERENCE.md#retrieval-di
 
 Using the metrics to tune ingestion and retrieval:
 
-- Persistently low `C_coverage` usually points to recall or context-assembly pressure (chunking boundaries, retriever breadth, strategy caps, or threshold settings).
-- Low `C_top` and low `mean_top3` together usually indicate weak candidate quality (query rewrite quality, retrieval mode mix, reranker behavior, or source quality at ingestion).
-- Low `C_local` when local evidence is expected can indicate over-reliance on web retrieval or insufficient local corpus coverage.
+- Low `C_slot_utilization` indicates fewer selected chunks than the configured target, not semantic coverage.
+- Low `C_top_score` and `mean_top3` indicate low normalized retrieval scores, not necessarily incorrect answers.
+- Low `C_local_share` indicates a higher share of chunks marked as web.
 - Frequent non-zero `C_fallback_penalty` indicates rerank low-confidence fallback is often needed, which is a signal to review thresholds, retriever quality, and chunking/metadata quality.
 
 ### 🏷️ DocClassify Pipeline
@@ -915,7 +1021,9 @@ Each application loads from:
 - `Config_Banned_Prompts.py` - Prompt-check templates
 - `Config_WebSearch.py` - Web search settings
 - `Config_Orchestrator.py` - Orchestrator flows
-- `Config_RAGChat_Strategies.py`, `Config_RAGChat_Prompts.py`, `Config_RAGChat_Rewrite.py`, `Config_KeywordActionSplitter.py`, `Config_RAGChat_Display.py` - RAGChat split modules (RAGChat/RAGChatService only)
+- `Config_RAGChat.py`, `Config_RAGChat_Strategies.py`, `Config_RAGChat_Prompts.py`, `Config_RAGChat_Rewrite.py`, `Config_KeywordActionSplitter.py` - Chat defaults and split modules (RAGChat/RAGChatService only)
+- `Config_HyDE.py` - Hypothetical passage retrieval settings and prompt (RAGChat/RAGChatService only)
+- `Config_RAGChat_Display.py` - Chat display settings (RAGChat/RAGChatService only)
 - Application-specific `Config_*.py` (loaded last, highest priority)
 
 The authoritative order is `Config._load_from_constants()`; see [Lookup order](CONFIGURATION_REFERENCE.md#-lookup-order).
@@ -927,7 +1035,7 @@ Parameters are accessible via `Config().get(key_path)` using dot notation.
 **Notes:**
 
 - CLI overrides apply **only** to `Config_Global.py`, the app-specific config files (`Config_RAGChat.py`, `Config_RAGLoad.py`, `Config_DocClassify.py`, `Config_RAGChatService.py`), and `Config_Load_Retrievers.py` for RAGLoad/RAGChat/RAGChatService (`src/Config/CliOverridePolicy.py`). Dict-valued keys are never exposed.
-- Keys in `Config_Confidence.py`, `Config_Load_Chunkers.py`, `Config_ContextSummarizer.py`, `Config_Grounder.py`, `Config_ConfidenceEvaluator.py`, the language child modules, `Config_Orchestrator.py`, `Config_KeywordActionSplitter.py`, `Config_RAGChat_*.py`, `Config_Models.py`, `Config_Banned_*.py`, `Config_WebSearch.py`, and `Config_Internet_Env.py` are **not** exposed as CLI arguments. Edit the owning files identified in the [field inventory](#configuration-field-inventory). Interactive session settings such as `keyword_action_splitter` are a separate interface.
+- Keys in `Config_Confidence.py`, `Config_Load_Chunkers.py`, `Config_ContextSummarizer.py`, `Config_Grounder.py`, `Config_ConfidenceEvaluator.py`, the language child modules, `Config_Orchestrator.py`, `Config_HyDE.py`, `Config_KeywordActionSplitter.py`, `Config_RAGChat_*.py`, `Config_Models.py`, `Config_Banned_*.py`, `Config_WebSearch.py`, and `Config_Internet_Env.py` are **not** exposed as CLI arguments. Edit the owning files identified in the [field inventory](#configuration-field-inventory). Interactive session settings such as `keyword_action_splitter` are a separate interface.
 - Keys starting with `_` are internal and cannot be overridden via CLI arguments.
 - Keys starting with `$` are indirect lookups (the value names another config key).
 
@@ -949,6 +1057,7 @@ Parameters are accessible via `Config().get(key_path)` using dot notation.
 | Compliance | `Config_Banned_Detection.py`, `Config_Banned_Content.py`, `Config_Banned_Prompts.py` | Detection pipelines, keyword/phrase lists, masking rules, prompt-check templates | ❌ No |
 | Web Search | `Config_WebSearch.py` | Backend and filters; master switch is in `Config_Internet_Env.py` | ❌ No |
 | Orchestrator | `Config_Orchestrator.py` | Orchestrator flow definitions | ❌ No |
+| HyDE | `Config_HyDE.py` | Hypothetical passage retrieval limits and prompt | ❌ No |
 | Query splitter | `Config_KeywordActionSplitter.py` | Default switch, query/keyword limits, sampling, decomposition prompt | ❌ No (session/API switch available) |
 | Network | `Config_Internet_Env.py` | Network connection, network trace | ❌ No |
 
@@ -961,6 +1070,8 @@ not literal field names. Large value catalogs (phrases, language codes, model
 implementations, regexes and extension maps) are listed as editable collections,
 not enumerated as individual settings. See the [task-oriented configuration
 reference](CONFIGURATION_REFERENCE.md#configuration-by-task) for examples.
+`Config_QueryCommand.py` supplies `QUERY_COMMAND_CONFIG`, code-managed query-command metadata, to
+`QueryParts`; it is not a merged runtime configuration module.
 
 #### Config_Banned_Content.py
 
@@ -1050,7 +1161,7 @@ for app-specific differences.
 | --- | --- |
 | `_CONFIDENCE_EVALUATOR.weight_top` | Weight of best retrieval score. |
 | `_CONFIDENCE_EVALUATOR.weight_mean_top` | Weight of mean top scores. |
-| `_CONFIDENCE_EVALUATOR.weight_coverage` | Weight of evidence coverage. |
+| `_CONFIDENCE_EVALUATOR.weight_coverage` | Weight of evidence-slot utilization. |
 | `_CONFIDENCE_EVALUATOR.weight_local` | Weight of local evidence. |
 | `_CONFIDENCE_EVALUATOR.fallback_penalty` | Penalty for fallback. |
 | `_CONFIDENCE_EVALUATOR.level_high` | High-band threshold. |
@@ -1181,6 +1292,17 @@ loopback but accepts other configured bind addresses. Proxies/forwarding can
 expose either listener remotely. See
 [in-memory document-server risks](SECURITY.md#in-memory-document-servers-risks-and-safe-operation).
 
+#### Config_HyDE.py
+
+| Field / lookup key | Purpose |
+| --- | --- |
+| `_HYDE.max_output_tokens` | Passage generation token limit. |
+| `_HYDE.max_input_chars` | Maximum input-query length. |
+| `_HYDE.max_passage_chars` | Maximum generated passage length. |
+| `_HYDE.timeout_seconds` | Generation timeout. |
+| `_HYDE.temperature` | Generation sampling temperature. |
+| `_PROMPT_HYDE` | Hypothetical-passage prompt. |
+
 #### Config_KeywordActionSplitter.py
 
 | Field / lookup key | Purpose |
@@ -1306,11 +1428,12 @@ not the facade.
 | `_ACTIVE_LLM` | Select answer-generation model implementation. |
 | `_ACTIVE_LLM_CHK` | Select compliance-check model implementation. |
 | `_ACTIVE_LLM_REWRITE_PROMPT` | Select rewrite/split model implementation. |
-| `_ACTIVE_LLM_JUDGE` | Select answer-quality judge implementation. |
+| `_ACTIVE_LLM_JUDGE` | Select the answer-only consistency/clarity judge implementation. |
 | `_ACTIVE_EMBED` | Select embedder implementation. |
 | `_ACTIVE_CROSS` | Select reranker implementation. |
 | `_ACTIVE_ENDPOINT` | Select inference provider. |
 | `_HF_API_KEY` | Default Hugging Face token. |
+| `_DEFAULT_CA_BUNDLE_PATH` | Shared default for model connection CA bundle paths. |
 | `_MODELS[impl][role]` | Model metadata, provider-specific settings, prompts and token budgets. |
 | `_MODELS[impl][role].MODEL` | Model identifier for embedding or reranking roles. |
 | `_MODELS[impl][role].OLLAMA.MODEL` | Model identifier for the Ollama provider. |
@@ -1343,7 +1466,7 @@ not the facade.
 | `_MODELS["ragchatservice"]["_RAGCHATSERVICE"].HOST` | Service bind address. |
 | `_MODELS["ragchatservice"]["_RAGCHATSERVICE"].PORT` | Service listener port. |
 | `_MODELS["ragchatservice"]["_RAGCHATSERVICE"].API_KEY` | Optional service bearer token. |
-| `_MODELS[provider][role].BASE_URL` | Endpoint base URL. |
+| `_MODELS[provider][role].CONNECTION` | HTTP/HTTPS endpoint URLs, TLS selection, and certificate verification. |
 | `_MODELS[provider][role].API_KEY` | Endpoint authentication key where supported. |
 | `_MODELS[provider][role].REQUEST_TIMEOUT` | Provider request timeout. |
 | `_MODELS[provider][role].STREAMING_REQ` | Provider streaming default. |
@@ -1365,9 +1488,8 @@ Model role and endpoint fields are detailed in the [model reference](CONFIGURATI
 | `_ALLOWED_ORCHESTRATION_QUERY_SOURCES` | Allowed query-source selectors. |
 | `_ORCHESTRATION_FLOWS[flow]` | Per-flow query selection, translation, retrieval, reranking, grounding and confidence switches. |
 | `_ORCHESTRATION_FLOWS[flow].retrieval_language` | Language of retrieval queries. |
-| `_ORCHESTRATION_FLOWS[flow].force_retrieve_mode` | Optional internal retrieval mode restriction. |
-| `_ORCHESTRATION_FLOWS[flow].main_query_source` | Main leg query source. |
-| `_ORCHESTRATION_FLOWS[flow].secondary_query_source` | Secondary leg query source. |
+| `_ORCHESTRATION_FLOWS[flow].main_retrieval_query_source` | Main leg query source. |
+| `_ORCHESTRATION_FLOWS[flow].secondary_guardrail_query_source` | Secondary leg query source. |
 | `_ORCHESTRATION_FLOWS[flow].use_secondary_query` | Enable secondary retrieval leg. |
 | `_ORCHESTRATION_FLOWS[flow].use_original_language_vector` | Enable original-language vector leg. |
 | `_ORCHESTRATION_FLOWS[flow].shape_indexed_queries` | Shape queries for indexed retrievers. |
@@ -1378,11 +1500,12 @@ Model role and endpoint fields are detailed in the [model reference](CONFIGURATI
 | `_ORCHESTRATION_FLOWS[flow].use_keyword_action_splitter` | Splitter default for a flow. |
 | `_ORCHESTRATION_FLOWS[flow].use_pronoun_substitution` | Enable pronoun substitution. |
 | `_ORCHESTRATION_FLOWS[flow].run_vector` | Enable vector retrieval. |
+| `_ORCHESTRATION_FLOWS[flow].run_hyde` | Enable optional hypothetical-passage vector retrieval; defaults to off when omitted. |
 | `_ORCHESTRATION_FLOWS[flow].run_bm25` | Enable BM25 retrieval. |
 | `_ORCHESTRATION_FLOWS[flow].run_graph` | Enable graph retrieval. |
 | `_ORCHESTRATION_FLOWS[flow].run_regex` | Enable regex retrieval. |
 | `_ORCHESTRATION_FLOWS[flow].run_rerank` | Reranking default for a flow. |
-| `_ORCHESTRATION_FLOWS[flow].rerank_query_source` | Query source for reranking. |
+| `_ORCHESTRATION_FLOWS[flow].reranking_query_source` | Web/unmatched-local scoring query; prepared language queries or split needs take precedence for matching local chunks. |
 | `_ORCHESTRATION_FLOWS[flow].run_low_score_fallback` | Enable low-score fallback. |
 | `_ORCHESTRATION_FLOWS[flow].run_low_recall_rescue` | Enable low-recall rescue. |
 | `_ORCHESTRATION_FLOWS[flow].run_grounding` | Enable answer grounding. |
@@ -1403,6 +1526,7 @@ See [flow settings](CONFIGURATION_REFERENCE.md#-orchestration-flows-config_orche
 | `_KEY_BERT.TOP_N_SECOND` | Second-pass query keyword count. |
 | `_CLASSIFICATION_KEYS` | Classification fields used by chat. |
 | `_DEFAULT_CHAT_NAME` | Default chat name. |
+| `SHOW_CLI_LIKE_ALGO_RESULTS` | Service filter-chain output switch; defaults to `False` here and `True` in service config. |
 | `_LOCAL_SERVE_DOCS.port` | Loopback-only CLI document listener port (default `11436`). |
 | `_LOCAL_SERVE_DOCS.ttl_seconds` | CLI document lifetime measured from creation. |
 | `_LOCAL_SERVE_DOCS.max_total_mb` | CLI in-memory document payload limit. |
@@ -1414,7 +1538,7 @@ See [flow settings](CONFIGURATION_REFERENCE.md#-orchestration-flows-config_orche
 | --- | --- |
 | `TERMINAL_LINE_SIZE.debug` | Terminal width with debug. |
 | `TERMINAL_LINE_SIZE.no_debug` | Terminal width without debug. |
-| `SINGLE_CHUNK_SCORE_BOOST` | Single-file score multiplier. |
+| `SINGLE_CHUNK_SCORE_BOOST` | Threshold boost for a local file represented by one candidate chunk. |
 | `_MARKED_DOCS_COLORS.highlight` | Marked document highlight color. |
 | `_MARKED_DOCS_COLORS.answer_mark` | Marked answer color. |
 | `_MARKED_DOCS_COLORS.answer_ansi` | Terminal answer marker color. |
@@ -1448,6 +1572,13 @@ See [flow settings](CONFIGURATION_REFERENCE.md#-orchestration-flows-config_orche
 | `_QUERY_REWRITE.LLM_PARAM.top_k` | Rewrite top-k sampling. |
 | `_QUERY_REWRITE.LLM_PARAM.top_p` | Rewrite nucleus sampling. |
 | `_QUERY_REWRITE.LLM_PARAM.num_predict` | Rewrite output-token limit. |
+| `_REFERENT_RESOLUTION.confidence_threshold` | Minimum exclusive score for a referent. |
+| `_REFERENT_RESOLUTION.ambiguity_margin` | Required lead over the next compatible referent. |
+| `_REFERENT_RESOLUTION.weights.topic_continuity` | Topic-continuity weight. |
+| `_REFERENT_RESOLUTION.weights.recency` | Recency weight. |
+| `_REFERENT_RESOLUTION.weights.grammar` | Grammatical-prominence weight. |
+| `_REFERENT_RESOLUTION.weights.semantic_compatibility` | Candidate compatibility weight. |
+| `_REFERENT_RESOLUTION.weights.frequency` | Mention-frequency weight. |
 | `_PROMPT_QUERY_EXPAND` | Multi-query expansion prompt. |
 | `_MULTI_QUERY.enabled` | Enable multi-query expansion. |
 | `_MULTI_QUERY.num_variants` | Alternate-query count. |
@@ -1477,6 +1608,7 @@ See [flow settings](CONFIGURATION_REFERENCE.md#-orchestration-flows-config_orche
 | `_STRATEGIES[strategy].top_k` | Generation top-k sampling. |
 | `_STRATEGIES[strategy].top_p` | Generation nucleus sampling. |
 | `_STRATEGIES[strategy].vector_weight` | Vector fusion weight. |
+| `_STRATEGIES[strategy].hyde_weight` | HyDE fusion weight; zero skips generation and search. |
 | `_STRATEGIES[strategy].bm25_weight` | BM25 fusion weight. |
 | `_STRATEGIES[strategy].graph_weight` | Graph fusion weight. |
 | `_STRATEGIES[strategy].regex_weight` | Regex fusion weight. |
@@ -1543,7 +1675,7 @@ Grounding also runs through the shared `Chatter` / `Grounder` pipeline.
 
 ### 🌍 Add and install a new language
 
-`Config_Languages.py` is a re-export facade, not the file to edit. `Config_Languages_Catalog.py` owns `_ACTIVE_LANGUAGES` and `_ARGOS_DEFINITIONS.ARGOS_LANGUAGES`; `Config_Languages_Retrievers.py` owns `_SPACY_MODELS_BY_ACTIVE_LANGUAGE`. For local indexed retrieval, orchestration discovers corpus language buckets and routes BM25/Graph/Regex across active-and-present buckets (query-relevant first) to preserve multilingual coverage. Unsupported document languages follow `UNSUPPORTED_LANGUAGE_ACTION` in `Config_Global.py`.
+`Config_Languages.py` is a re-export facade, not the file to edit. `Config_Languages_Catalog.py` owns `_ACTIVE_LANGUAGES` and `_ARGOS_DEFINITIONS.ARGOS_LANGUAGES`; `Config_Languages_Retrievers.py` owns `_SPACY_MODELS_BY_ACTIVE_LANGUAGE`. For local indexed retrieval, orchestration discovers corpus language buckets and routes BM25/Graph/Regex across active-and-present buckets (query-relevant first) to preserve multilingual coverage. Optional HyDE reuses these buckets for translated passage searches only when indexed shaping and translation are enabled; its primary vector search is separate. Unsupported document languages follow `UNSUPPORTED_LANGUAGE_ACTION` in `Config_Global.py`.
 
 Use the strict script-managed flow below.
 
@@ -1722,25 +1854,27 @@ The fallback mechanism is implemented in `Helpers.find_provider_url()` and used 
 
 ### 🔀 `TRY_FALLBACK_URLS` — per-endpoint probe mode
 
-Each endpoint block in `Config_Models.py` exposes a `TRY_FALLBACK_URLS` flag that controls how the early startup probe behaves:
+Each model endpoint block in `Config_Models.py` exposes a `TRY_FALLBACK_URLS` flag that controls how the early startup probe behaves. Probing uses the URL selected by `CONNECTION.USE_TLS` and applies `CONNECTION.HTTPS.CERT_CHECK` for HTTPS:
 
 | Value | Behaviour |
 | --- | --- |
 | `True` *(default)* | Tries up to 6 candidate URLs in the fallback sequence (see below). An orange *"Trying next: \<url\>"* warning is emitted after each failure. |
-| `False` | Probes only the configured `BASE_URL` once. If it fails the error is shown immediately and the app exits — no fallback attempts. Recommended when `BASE_URL` is a fixed remote IP. |
+| `False` | Probes only the selected HTTP/HTTPS URL once. If it fails the error is shown immediately and the app exits — no fallback attempts. Recommended when the endpoint host is fixed. |
 
 ### 📋 Six-Step Candidate Sequence
 
-Given a configured `BASE_URL` (e.g., `http://host.docker.internal:11434/api/generate`), the system:
+Given the URL selected in `CONNECTION.HTTP.BASE_URL` or `CONNECTION.HTTPS.BASE_URL` (e.g., `http://host.docker.internal:11434/api/generate`), the system:
 
-1. **Extracts** the configured scheme, host, and port (e.g., `http`, `host.docker.internal`, `11434`)
+1. **Extracts** the selected scheme, host, and port (e.g., `http`, `host.docker.internal`, `11434`)
 2. **Builds up to 6 candidate roots** in the following order:
-   1. **Configured host + configured port** — `http://host.docker.internal:11434`
-   2. **localhost + configured port** — `http://localhost:11434`
-   3. **127.0.0.1 + configured port** — `http://127.0.0.1:11434`
-   4. **host.docker.internal + configured port** — `http://host.docker.internal:11434`
-   5. **localhost + default port** (if different from configured port) — `http://localhost:4000` (for vLLM when configured port is 11434)
-   6. **host.docker.internal + default port** (if different from configured port) — `http://host.docker.internal:4000`
+   1. **Configured host + configured port**
+   2. **localhost + configured port**
+   3. **127.0.0.1 + configured port**
+   4. **host.docker.internal + configured port**
+   5. **localhost + transport default port** (if different; e.g., vLLM HTTP `4000` or HTTPS `4001`)
+   6. **host.docker.internal + transport default port** (if different)
+   
+   Each candidate retains the configured HTTP/HTTPS scheme; TLS probing does not silently downgrade to HTTP.
 3. **Deduplicates** candidates — if the configured host is already `localhost`, no duplicate entry is added
 4. **Probes each candidate** in order using `requests.get()` with a 2-second timeout
 5. **Returns the first successful URL** (scheme + host + port + generate path) or `None` if all attempts fail
@@ -1750,7 +1884,7 @@ Given a configured `BASE_URL` (e.g., `http://host.docker.internal:11434/api/gene
 
 **On successful probe / fallback:**
 
-- The effective URL is **written back** to the config in memory via `Config.set(..., force=True)`
+- The effective URL is **written back** to the selected HTTP or HTTPS connection URL in memory via `Config.set(..., force=True)`
 - A **yellow warning** is emitted: *"Configured endpoint unavailable; using fallback endpoint: ..."*
 - The application proceeds normally with the fallback endpoint
 
@@ -1762,24 +1896,24 @@ Given a configured `BASE_URL` (e.g., `http://host.docker.internal:11434/api/gene
 
 ### 🐳 Common Use Cases
 
-| Scenario | Configured `BASE_URL` | Successful Candidate |
+| Scenario | Selected connection URL | Successful Candidate |
 | --- | --- | --- |
 | **RAG-LCC and Ollama both on host** | `http://host.docker.internal:11434/...` | `http://localhost:11434/...` (candidate #2) |
 | **RAG-LCC in Docker, Ollama on host** | `http://localhost:11434/...` | `http://host.docker.internal:11434/...` (candidate #4) |
-| **Wrong port configured** | `http://localhost:11434/...` (vLLM on 4000) | `http://localhost:4000/...` (candidate #5) |
-| **Configured URL is correct** | `http://localhost:11434/...` | `http://localhost:11434/...` (candidate #1) |
+| **Wrong vLLM port, HTTP** | `http://localhost:9000/v1/...` (vLLM on 4000) | `http://localhost:4000/v1/...` (candidate #5) |
+| **Configured HTTPS URL is correct** | `https://models.example:4001/v1/...` | `https://models.example:4001/v1/...` (candidate #1) |
 | **Fixed remote IP** | `http://192.168.1.99:11434/...` | set `TRY_FALLBACK_URLS=False` — probe once, fail fast |
 
 ### 🔧 Implementation Details
 
-- **Configured port extraction:** Uses `urlparse()` to parse `BASE_URL` and extract `hostname` and `port`
-- **Default ports:** Each provider has a standard default port (Ollama: 11434, vLLM: 4000, OpenWebUI: 8080)
+- **Configured port extraction:** Uses `urlparse()` to parse the selected connection URL and extract `hostname` and `port`
+- **Default ports:** Ollama HTTP/HTTPS: 11434/11444; vLLM HTTP/HTTPS: 4000/4001; OpenWebUI: 8080
 - **Probe vs. Generate paths:** Probe path is a health/status endpoint (e.g., `/api/tags` for Ollama, `/v1/models` for vLLM, `/` for OpenWebUI); generate path is the actual endpoint used for inference (e.g., `/api/generate` for Ollama)
 - **Thread-safe:** Each probe is a synchronous HTTP request; no parallel probing
 - **Timeout:** Hard-coded 2-second timeout per candidate
 - **Headers:** Authentication headers are forwarded to the probe request when applicable
 
-See also: [Inference Endpoint Provider Metadata](CONFIGURATION_REFERENCE.md#ℹ%EF%B8%8F-inference-endpoint-provider-metadata) for BASE_URL configuration examples.
+See also: [Inference Endpoint Provider Metadata](CONFIGURATION_REFERENCE.md#ℹ%EF%B8%8F-inference-endpoint-provider-metadata) for HTTP/HTTPS connection configuration examples.
 
 ## �🛡️ Compliance Chain
 
@@ -2345,8 +2479,8 @@ Overridable settings include:
 | `temperature`, `top_p`, `top_k` | `▶ LLM` | |
 | `strategy` | `▶ Retrieval strategy` | |
 | `orchestrator_flow` | `▶ Orchestration strategy` | |
-| `force_retrieve_mode`, `main_query_source`, `secondary_query_source`, `rerank_query_source`, `retrieval_language`, `rerank` | `▶ Flow selectors` | |
-| `vector_weight`, `bm25_weight`, `graph_weight`, `regex_weight`, `web_weight` | `▶ Retriever weights` | |
+| `main_retrieval_query_source`, `secondary_guardrail_query_source`, `reranking_query_source`, `retrieval_language`, `rerank` | `▶ Flow selectors` | |
+| `vector_weight`, `hyde_weight`, `bm25_weight`, `graph_weight`, `regex_weight`, `web_weight` | `▶ Retriever weights` | |
 | `debug_level`, `debug_mode` | `▶ Debug` | `debug_level!` shows a named-preset picker driven by `_ALLOWED_DEBUG_LEVELS`; also prompts for `ge`/`is`/`le` mode. `debug_mode` can be changed independently. Both write the combined string back to `Config.DEBUG_LEVEL` via `DebugHelper`. |
 
 See `Chatter._resolve_token_params()` for the token-budget resolution logic.
@@ -2375,7 +2509,7 @@ new object construction.
 
 ## �️ Visual Markers
 
-When `mark_text=true` is set in a session, RAG-LCC produces highlighted copies of every local source document that contributed chunks to the answer. All highlighting work is done entirely in memory; the pipeline never writes to disk.
+When `mark_text=true` is set in a session, RAG-LCC can produce highlighted copies of local source documents contributing chunks to the answer. Marking prepares bytes in memory without modifying the source files; CLI delivery of non-HTML documents may write temporary copies as described below.
 
 ### 🏭 Factory and Highlighters
 
@@ -2451,7 +2585,7 @@ the cost, so confining work to the selected source pages is the primary speed-up
 
 `Chatter._open_marked_documents()` → `MarkedDocsViewer.open_marked_documents()`:
 
-- **OSC 8 terminals** (Windows Terminal, VS Code, iTerm2, Kitty, WezTerm, …): all files are written to a unique `tempfile.mkdtemp(prefix="rag_marked_")` directory under `<project_root>/tmp/ragchat/` so that the URIs in the hyperlinks are immediately valid. A registered `atexit` handler removes only that process's directory after validating it is a direct child of the RAGChat temp store, not the store root, using `FileUtils.delete_file_or_dir`. RAGChat startup sweeps matching directories via the same helper, without distinguishing active sessions; stop other RAGChat instances before starting another. RAGChatService's marked-document and grounded-answer HTTP payloads remain in-memory and do not use this filesystem store.
+- **OSC 8 terminals** (Windows Terminal, VS Code, iTerm2, Kitty, WezTerm, …): non-HTML files are written to a unique `tempfile.mkdtemp(prefix="rag_marked_")` directory under `<project_root>/tmp/ragchat/` so that the URIs in the hyperlinks are immediately valid. HTML links use the optional in-memory listener. A registered `atexit` handler removes only that process's directory after validating it is a direct child of the RAGChat temp store, not the store root, using `FileUtils.delete_file_or_dir`. RAGChat startup sweeps matching directories via the same helper, without distinguishing active sessions; stop other RAGChat instances before starting another. RAGChatService's marked-document and grounded-answer HTTP payloads remain in-memory and do not use this filesystem store.
 - **Picker terminals**: files are written **lazily** — only the one the user selects is written to disk.  If the user presses Enter to skip, no temp directory is ever created and no `atexit` handler is registered.
 - `.txt` sources are saved as `.txt.md` so the OS default viewer opens them as Markdown.
 
@@ -2462,7 +2596,7 @@ the cost, so confining work to the selected source pages is the primary speed-up
 - Tokens are 256-bit `secrets.token_urlsafe(32)` values — unforgeable capability tokens.
 - Entries expire after `ttl_seconds` (default 1800 s) and are evicted FIFO when the byte cap is reached.
 - `GET /marked/<token>.<ext>` serves the bytes with `Content-Disposition: inline` and `Cache-Control: no-store`.  The route is intentionally **outside** `/v1/*` so the Bearer middleware is bypassed — the token itself is the access credential.
-- A Markdown link block is appended to the LLM answer (both streaming and non-streaming paths).
+- Grounded links can be incorporated into the combined source-and-metadata table in streaming and non-streaming answers.
 
 ### 🎨 Answer grounding
 
@@ -2727,7 +2861,7 @@ Supporting:
 
 ## 📡 Retrieval Stores
 
-RAG-LCC builds and maintains four persistent local stores per collection during `RAGLoad`, plus an optional live web source. All four local stores are queried at chat time depending on the active `retrieve_mode`; the web leg is additive when `web_search` is enabled. When `RETRIEVAL_STORES_KEEP = False`, all four local stores are deleted and rebuilt together.
+RAG-LCC builds and maintains four persistent local stores per collection during `RAGLoad`, plus an optional live web source. Flow and session switches control which local retrievers run; optional HyDE also searches ChromaDB. The web leg can be enabled separately. When `RETRIEVAL_STORES_KEEP = False`, all four local stores are deleted and rebuilt together.
 
 | Store | Directory | Built by | Queried by |
 | --- | --- | --- | --- |
@@ -2837,7 +2971,7 @@ chunks are sent to the LLM as context.  Three selector classes in
 
 ### Selection flow (all strategies)
 
-1. **Candidate retrieval** — determined by `retrieve_mode`
+1. **Candidate retrieval** — determined by the flow, session switches and weights
    (see [Retrieval Stores & Search Modes in CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md#-retrieval-stores--search-modes)
    for configuration reference):
    - `VECTOR` — fetch `retriever_k` nearest neighbours from ChromaDB.
@@ -2848,25 +2982,26 @@ chunks are sent to the LLM as context.  Three selector classes in
      entity co-occurrence graph, and return the highest-scoring chunks.
    - `REGEX` — extract query verb/noun lemmas with spaCy and return chunks
      whose indexed verb/noun channels satisfy strict or fallback gates.
-   - `VECTOR_BM25` — ChromaDB + BM25; merged via RRF.
-   - `VECTOR_GRAPH` — ChromaDB + Graph; merged via **Reciprocal Rank Fusion** (RRF).
-   - `BM25_GRAPH` — BM25 + Graph; merged via RRF.
-   - `VECTOR_REGEX` — ChromaDB + Regex; merged via RRF.
-   - `BM25_REGEX` — BM25 + Regex; merged via RRF.
-   - `GRAPH_REGEX` — Graph + Regex; merged via RRF.
-   - `ALL` (default) — all four local stores; merged via RRF.  Each document at
+   - **Fusion** — enabled local retrievers are merged via RRF. Each document at
      rank *r* in a list receives score `1 / (k + r)`.  Documents found by
      multiple retrievers have their scores summed and naturally float to the
      top.  The RRF constant *k* (default 60) is configurable in
      `_BM25_INDEX.rrf_k`.
+   - **HyDE (optional)** — generate one hypothetical passage from the resolved
+     main query and search the existing vector store. With indexed shaping and
+     translation enabled, eligible additional language buckets use translated
+     passages. Only retrieved corpus chunks enter fusion and evidence; the
+     passage itself does not. HyDE is off in shipped flows and is a separate
+     switch rather than a retrieval mode or store. See [HyDE settings](CONFIGURATION_REFERENCE.md#optional-hyde-retrieval-config_hydepy).
    - **Web leg (optional)** — when `web_search = 'local + internet'` is active,
      `WebRetriever` runs a live DuckDuckGo query and adds the results as a
-     fifth RRF arm (weight `web_weight`, default `0.5`).  This is orthogonal
-     to `retrieve_mode` — web results are merged *alongside* whichever local
-     stores are active.
+     separate RRF arm (weight `web_weight`, default `0.5`).  This is orthogonal
+     to local retriever selection — web results are merged *alongside* whichever
+     local stores are active; web-only selection skips them.
    - **Keyword/action splitting (default on)** — retrieve each validated
-     information need through the enabled local stores, plus the combined
-     keywords through BM25 when enabled with nonzero weight. Guardrail and
+     information need through the enabled standard retrievers, plus the combined
+     keywords through BM25 when enabled with nonzero weight. HyDE instead runs
+     once using the resolved main query. Guardrail and
      original-language legs remain once-per-turn. See
      [query splitting](#keywordaction-query-splitting) for the answer-operation
      handoff and unchanged web/history behavior.
@@ -3283,7 +3418,9 @@ Three-tier logging:
 2. **Operational** - Standard Python logging module
 3. **Debug** - Conditional `DEBUG_LEVEL` output via `DebugHelper` (see [Debug Levels in CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md#-debug-levels) for the full level table and string format)
 
-RAG-LCC does not log raw user queries or LLM responses **unless** `DEBUG_LEVEL` is set to show the network traffic (10000).
+Some debug levels include user queries, conversation data, retrieved content,
+or LLM inputs and outputs. Session diagnostics (3320), for example, can expose
+query and conversation state in the terminal and run log.
 
 ## 🔄 Session Management
 

@@ -1,4 +1,4 @@
-﻿import json
+import json
 import re
 import time
 from typing import Any, Callable, Dict, Optional, cast
@@ -13,6 +13,7 @@ from Gui.PrettyWriter import PrettyWriter
 from Helpers.DebugHelper import DebugHelper
 from Helpers.Helpers import Helpers
 from Helpers.PerfLogger import PerfLogger
+from Helpers.TLS import tls_diagnostics
 
 
 class LLMCaller:
@@ -195,6 +196,8 @@ class LLMCaller:
         purpose: str = "Inference",
         top_level_params: dict[str, Any] | None = None,
         model_role: str | None = None,
+        output_token_cap: int | None = None,
+        sensitive: bool = False,
     ) -> Dict[str, str]:
 
         adapter = self._create_backend_adapter(model_role or "_ACTIVE_LLM")
@@ -222,6 +225,14 @@ class LLMCaller:
             context_size,
             model_role,
         )
+        if output_token_cap is not None:
+            if (
+                isinstance(output_token_cap, bool)
+                or not isinstance(output_token_cap, int)
+                or output_token_cap < 1
+            ):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError("output_token_cap must be a positive integer")
+            max_output_tokens = min(max_output_tokens, output_token_cap)
 
         # Write resolved values back into options.
         # Ollama expects sampling knobs inside "options"; vLLM maps them to its API.
@@ -271,7 +282,7 @@ class LLMCaller:
                 f"start inference model={model!r} stage={stage!r}",
             )
             # Log request details for debugging
-            if DebugHelper.check(self.cfg, 8000):
+            if not sensitive and DebugHelper.check(self.cfg, 8000):
                 self.pretty.write("D", f"{provider_label} REQUEST URL", f"{base_url}")
                 self.pretty.write(
                     "D", f"{provider_label} REQUEST HEADERS", f"{self.redact(headers)}"
@@ -284,14 +295,17 @@ class LLMCaller:
                     "D", "PROMPT PREVIEW", f"{prompt[:500].replace(chr(10), '\\n')}"
                 )
 
-            resp: requests.Response = requests.post(
-                base_url,
-                json=payload,
-                headers=headers,
-                stream=streaming,
-                timeout=timeout,
-            )
-            if DebugHelper.check(self.cfg, 8000):
+            verify = provider_args.get("VERIFY_TLS", True)
+            with tls_diagnostics(self.cfg, self.pretty, base_url, verify):
+                resp: requests.Response = requests.post(
+                    base_url,
+                    json=payload,
+                    headers=headers,
+                    stream=streaming,
+                    timeout=timeout,
+                    verify=verify,
+                )
+            if not sensitive and DebugHelper.check(self.cfg, 8000):
                 self.pretty.write("D", "LLM RESPONSE STATUS", f"{resp.status_code}")
                 self.pretty.write("D", "LLM RESPONSE HEADERS", f"{dict(resp.headers)}")
             resp.raise_for_status()
@@ -321,7 +335,7 @@ class LLMCaller:
                 raw_acc += raw_line + "\n"
                 if len(first_lines) < MAX_DEBUG_LINES:
                     first_lines.append(raw_line)
-                if DebugHelper.check(self.cfg, 10000):
+                if not sensitive and DebugHelper.check(self.cfg, 10000):
                     if isinstance(chunk, str):
                         self.pretty.write(
                             "D", f"STREAM RAW LINE {len(raw_line)} bytes", f"{raw_line}"
@@ -358,7 +372,11 @@ class LLMCaller:
                         self.pretty.write(
                             "E",
                             f"{provider_label} response",
-                            f"Backend reported error: {backend_error}",
+                            (
+                                "Backend reported an error."
+                                if sensitive
+                                else f"Backend reported error: {backend_error}"
+                            ),
                         )
                         return {
                             "content": content_acc,
@@ -373,7 +391,7 @@ class LLMCaller:
                         )
                         label_normalized = label.replace(" ", "")
                         candidate_label = label_normalized
-                        if DebugHelper.check(self.cfg, 8000):
+                        if not sensitive and DebugHelper.check(self.cfg, 8000):
                             self.pretty.write(
                                 "D", "Detected classifier label", f"{candidate_label}"
                             )
@@ -381,14 +399,14 @@ class LLMCaller:
                         break
 
                     if chunk_dict.get("done") is True:
-                        if DebugHelper.check(self.cfg, 8000):
+                        if not sensitive and DebugHelper.check(self.cfg, 8000):
                             self.pretty.write(
                                 "D", "Stream signaled done", f"{repr(content_acc)}"
                             )
                         break
 
             # Log first few raw lines for debugging
-            if DebugHelper.check(self.cfg, 8000):
+            if not sensitive and DebugHelper.check(self.cfg, 8000):
                 self.pretty.write(
                     "D",
                     "First few lines",

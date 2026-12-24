@@ -174,8 +174,6 @@ software.
 
 ## 🚫 No Support, No SLA, No Maintenance Obligation
 
-## 🚫 No Support and No Maintenance Commitment
-
 RAG‑LCC is provided without any obligation to provide support, respond to
 inquiries, fix defects, address vulnerabilities, maintain compatibility,
 or deliver updates.

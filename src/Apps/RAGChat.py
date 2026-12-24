@@ -155,6 +155,9 @@ class RAGChat:
 
         original_query = self.session.query
         command, target = self.chatter.rag.parse_chat_command(self.session.query)
+        if command == "flow":
+            self.chatter.run(self.session, original_query=original_query)
+            return True
         if command == "summarize":
             selection = self.fileSelector.select(self.session, target)
             if selection.stops_summary:

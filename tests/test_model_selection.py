@@ -3,12 +3,14 @@
 import os
 import sys
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import Configuration.Config_Models as Config_Models
+from Config.Config import Config
 from Helpers.ModelSelection import (
     active_model_entries,
     apply_provider_slot,
@@ -17,22 +19,14 @@ from Helpers.ModelSelection import (
 )
 
 
-class _Cfg:
-    def __init__(self, values: dict[str, Any]):
-        self.values = values
-
-    def get_str(self, key: str, default: str = "") -> str:
-        return str(self.values.get(key, default))
-
-    def get_dict(self, key: str, default: Any = None) -> Any:
-        return self.values.get(key, default)
-
-
-def _real_cfg(**overrides: Any) -> _Cfg:
+def _real_cfg(**overrides: Any) -> Config:
     values = {name: getattr(Config_Models, name) for name in model_selectors()}
     values["_MODELS"] = Config_Models._MODELS
     values.update(overrides)
-    return _Cfg(values)
+    cfg = create_autospec(Config, instance=True)
+    cfg.get_str.side_effect = lambda key, default="": str(values.get(key, default))
+    cfg.get_dict.side_effect = lambda key, default=None: values.get(key, default)
+    return cfg
 
 
 def test_selectors_come_from_config_models():
@@ -115,10 +109,12 @@ def test_provider_slot_overrides_role_keys(endpoint, model):
         "TIMEOUT": 1,
         "OLLAMA": {"MODEL": "mistral:7b"},
         "VLLM": {"MODEL": "mistral_7b", "TIMEOUT": 2},
+        "CONNECTION": {"USE_TLS": True, "HTTPS": {"BASE_URL": "https://host"}},
     }
     flat = apply_provider_slot(entry, endpoint)
     assert flat["MODEL"] == model and flat["PROMPT"] == "p"
     assert flat["TIMEOUT"] == (2 if model == "mistral_7b" else 1)
+    assert flat["CONNECTION"] == entry["CONNECTION"]
     assert "OLLAMA" not in flat and "VLLM" not in flat
     assert "OLLAMA" in entry  # input untouched
 

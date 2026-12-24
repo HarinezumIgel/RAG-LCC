@@ -819,11 +819,11 @@ class TestPersistence:
 
 
 # ===========================================================================
-# build_and_persist (full rebuild path)
+# load_or_rebuild (full rebuild path)
 # ===========================================================================
 
 
-class TestBuildAndPersist:
+class TestRebuildAndPersist:
     def test_full_rebuild(self, tmp_path):
         r = _make_retriever()
         coll = MagicMock()
@@ -837,7 +837,7 @@ class TestBuildAndPersist:
                 {"FilePath": "b.txt"},
             ],
         }
-        r.build_and_persist(str(tmp_path), "full_coll", coll)
+        r.load_or_rebuild(str(tmp_path), "full_coll", coll)
 
         assert r._data.N == 3
         idx_path = os.path.join(str(tmp_path), BM25Retriever.INDEX_FILENAME)

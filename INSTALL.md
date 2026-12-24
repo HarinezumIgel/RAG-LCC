@@ -102,7 +102,11 @@ python -m vllm.entrypoints.openai.api_server --model mistralai/Mistral-7B-v0.1
 Then set endpoint config in `src/Configuration/Config_Models.py`:
 
 - `_ACTIVE_ENDPOINT = "vllm"`
-- `_MODELS["vllm"]["_VLLM"]["BASE_URL"]` to your server URL
+- `_MODELS["vllm"]["_VLLM"]["CONNECTION"]` to your HTTP and HTTPS server
+  URLs and TLS settings
+
+For HTTPS, configure certificate verification and a trusted project-local CA
+bundle as described in [TLS and server certificates](CONFIGURATION_REFERENCE.md#tls-and-server-certificates).
 
 And ensure selected models are available for the active endpoint:
 
@@ -834,6 +838,49 @@ The listener host, port, and API key are configured in `Config_Models.py` under 
 > `forwardPorts` and `portsAttributes` and rebuild/reopen the container, or forward
 > the same local port manually. Keep host-side forwarding local/private.
 
+### SSL/TLS for remote RAGChatService access
+
+`RAGChatService` starts Uvicorn directly and does not currently provide an
+SSL key/certificate option. Its built-in listener is plain HTTP. Do not publish
+`HOST="0.0.0.0"` directly to an untrusted network or expose port `11435`
+without a TLS-terminating reverse proxy.
+
+For browser or OpenWebUI access over HTTPS:
+
+1. Keep RAGChatService bound to loopback or a private/container network.
+2. Put an HTTPS reverse proxy such as Caddy, nginx, or Traefik in front of it.
+3. Configure the proxy with a trusted TLS certificate for the public hostname.
+4. Forward `/v1/*` and `/marked/*` to `http://127.0.0.1:11435` (or the
+   appropriate private/container address).
+5. Connect OpenWebUI using the public `https://` API base URL and keep the
+   RAGChatService API key set to a strong secret.
+6. Set `_SERVE_DOCS.public_base_url` to the public HTTPS origin that browsers
+   can reach, for example `https://rag.example.com`. This only affects printed
+   document links; it does not enable TLS or authentication.
+7. Restrict proxy access to `/marked/*` and `/v1/*` as required, because the
+   `/marked` capability URLs are credentials and `/v1/` API authentication does
+   not protect them. Redact document paths and query strings from proxy logs.
+
+The proxy may then be configured as in this simplified Caddy example:
+
+```caddy
+rag.example.com {
+    reverse_proxy 127.0.0.1:11435
+}
+```
+
+Keep the listener-to-proxy connection private. If proxying to RAGChatService
+from another host or an untrusted network, add an authenticated and encrypted
+network path. TLS termination does not replace network firewall rules or the
+RAGChatService API key.
+
+This inbound listener guidance is separate from provider-side HTTPS:
+`CONNECTION.USE_TLS` in `Config_Models.py` controls calls RAG-LCC makes to
+Ollama or vLLM. Configure that certificate verification with the
+[TLS and server certificates](CONFIGURATION_REFERENCE.md#tls-and-server-certificates)
+reference. Use both protections when RAG-LCC is remote from clients and model
+providers.
+
 When configuring where RAGChatService listens, set the appropriate hostname or IP address based on your deployment:
 
 | Scenario | Use as `HOST` |
@@ -915,7 +962,7 @@ to return only the LLM answer.
    | API Key | The value of `_MODELS.ragchatservice._RAGCHATSERVICE.API_KEY` (configured in `Config_Models.py`) |
    | API Type | Chat Completions |
 
-   ![Open WebUI connection settings for RAGChatService with API Type set to Chat Completions](Documentation/Pics/OpenWebUI2RAGChatService.jpg)
+   ![Open WebUI connection settings for RAGChatService with API Type set to Chat Completions](Documentation/Pics/OpenWebUI2RAGChatService.png)
 
 4. **Select a collection** — after saving the connection, the Chroma DB
    collections loaded by `RAGLoad` appear as selectable models in the

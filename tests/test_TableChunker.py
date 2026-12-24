@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from docx import Document as WordDocument
 from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from pypdf import PdfWriter
 from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors
@@ -259,6 +260,38 @@ def test_word_merged_multirow_and_headerless_tables():
     )
     assert TableChunker._columns(tableless) == ["column_1", "column_2"]
     assert TableChunker._header_count(tableless.rows) == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, 1), ("", 1), ("true", 1), ("0", 0), ("false", 0), ("off", 0)],
+)
+def test_word_header_flag_values(value, expected):
+    doc = WordDocument()
+    table = doc.add_table(rows=2, cols=1)
+    table.cell(0, 0).text = "Alice"
+    table.cell(1, 0).text = "Bob"
+    flag = OxmlElement("w:tblHeader")
+    if value is not None:
+        flag.set(qn("w:val"), value)
+    table.rows[0]._tr.get_or_add_trPr().append(flag)
+
+    block = TableChunker.extract_word(doc)[0]
+    assert block.header_rows == expected
+
+
+def test_word_uses_first_header_flag_when_duplicates_exist():
+    doc = WordDocument()
+    table = doc.add_table(rows=2, cols=1)
+    table.cell(0, 0).text = "Alice"
+    table.cell(1, 0).text = "Bob"
+    disabled = OxmlElement("w:tblHeader")
+    disabled.set(qn("w:val"), "false")
+    row_props = table.rows[0]._tr.get_or_add_trPr()
+    row_props.append(disabled)
+    row_props.append(OxmlElement("w:tblHeader"))
+
+    assert TableChunker.extract_word(doc)[0].header_rows == 0
 
 
 def test_unmarked_word_header_is_inferred_without_dropping_ambiguous_data():

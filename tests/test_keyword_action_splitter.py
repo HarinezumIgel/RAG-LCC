@@ -29,6 +29,7 @@ from Globals.Session import Session
 from Gui.Colors import BROWN
 from Helpers.FileUtils import FileUtils
 from Orchestrator.Orchestrator import Orchestrator
+from Orchestrator.FlowVisionalizer import FlowVisionalizer
 from Orchestrator.OrchestratorTypes import (
     LocalStageInputs,
     OriginalQueryLeg,
@@ -81,7 +82,9 @@ def _session(split: KeywordActionSplit | None = None) -> Any:
     return SimpleNamespace(
         query="Where do hedgehogs live and what do they eat? Create a list of foods.",
         user_query_original="Where do hedgehogs live and what do they eat? Create a list of foods.",
-        orig_translated_query_en="Where do hedgehogs live and what do they eat? Create a list of foods.",
+        history_rewrite_input_query="Where do hedgehogs live and what do they eat? Create a list of foods.",
+        history_rewrite_output_query=None,
+        history_rewrite_query_pairs=[],
         retrieval_language="english",
         enable_pronoun_substitution=True,
         debug_level=3000,
@@ -333,7 +336,7 @@ def test_splitter_separates_request_before_rewriting(
     host._normalize_query = MagicMock(return_value=(final_query, []))
     session: Any = StubSession()
     session.query = session.user_query_input = user_request
-    session.orig_translated_query_en = "What animals are described in the documents?"
+    session.history_rewrite_input_query = "What animals are described in the documents?"
     session.enable_keyword_action_splitter = True
     session.user_language = session.retrieval_language = "english"
     session.enable_pronoun_substitution = True
@@ -948,6 +951,10 @@ def test_self_contained_compound_request_does_not_inherit_camel_history(
     assert session.split_request_needs_context is False
     assert session.keyword_action_split.retrieval_queries == questions
     assert session.resolved_subject_query == "\n".join(questions)
+    assert session.final_retrieval_query == "\n".join(questions)
+    assert session.history_rewrite_input_query is None
+    assert session.history_rewrite_output_query is None
+    assert session.history_rewrite_query_pairs == [(q, q) for q in questions]
     assert session.keyword_action_split.action_part == "Create a table."
     assert "camel" not in session.query.lower()
     rewriter.rewrite.assert_not_called()
@@ -986,7 +993,9 @@ def test_split_runs_before_each_question_is_normalized_and_gated(
         events.append("normalize")
         assert s.keyword_action_split is split
         assert s.query in split.retrieval_queries
+        s.history_rewrite_input_query = s.query
         s.query = s.query + " resolved"
+        s.history_rewrite_output_query = s.query
         return s.query, []
 
     def gate(s: Any, final: str) -> bool:
@@ -1019,6 +1028,9 @@ def test_split_runs_before_each_question_is_normalized_and_gated(
             query + " resolved" for query in split.retrieval_queries
         ]
         assert pipeline_inputs.alternate_queries == []
+        assert pipeline_inputs.flow_translation_source_query == "\n".join(
+            query + " resolved" for query in split.retrieval_queries
+        )
         return "context", 2
 
     host._set_vector_store = store
@@ -1041,6 +1053,11 @@ def test_split_runs_before_each_question_is_normalized_and_gated(
             == session.resolved_subject_query
             == "\n".join(query + " resolved" for query in split.retrieval_queries)
         )
+    assert session.history_rewrite_input_query is None
+    assert session.history_rewrite_output_query is None
+    assert session.history_rewrite_query_pairs == [
+        (query, query + " resolved") for query in split.retrieval_queries
+    ]
 
 
 def test_underspecified_first_need_cannot_be_cleared_by_later_rewrite(
@@ -1973,9 +1990,9 @@ def test_split_dispatch_reuses_real_local_stages(
                 {
                     label: [
                         Document(
-                            page_content=f"{kwargs['primary_query']} {text}",
+                            page_content=f"{kwargs['main_retrieval_query']} {text}",
                             metadata={
-                                "chunk_id": f"{label}-{kwargs['primary_query']}-{text}"
+                                "chunk_id": f"{label}-{kwargs['main_retrieval_query']}-{text}"
                             },
                         )
                         for text in texts
@@ -2011,7 +2028,9 @@ def test_split_dispatch_reuses_real_local_stages(
         None,
         OriginalQueryLeg(False, "", None, "not needed"),
     )
-    result = orchestrator._run_split_local_stages(session, inputs)
+    result = orchestrator.localRetrievalPipeline._run_split_local_stages(
+        session, inputs
+    )
     keywords = "hedgehog habitat diet"
     assert keywords in host.run_indexed_primary_queries
     assert host.run_indexed_primary_queries.count(split.retrieval_queries[0]) == 3
@@ -2030,7 +2049,7 @@ def test_all_four_local_indexes_receive_only_resolved_subject(
     from test_orchestrator import LocalHostStub
 
     class Host(LocalHostStub):
-        def _run_vector_retriever_with_guardrail(self, **kwargs: Any) -> Any:
+        def run_vector_retriever_with_guardrail(self, **kwargs: Any) -> Any:
             self.vector_inputs = kwargs
             return VectorStageResult(
                 [Document(page_content="vector", metadata={"chunk_id": "v"})], 0, 1, []
@@ -2080,10 +2099,10 @@ def test_all_four_local_indexes_receive_only_resolved_subject(
         None,
         OriginalQueryLeg(False, "", None, "not needed"),
     )
-    orchestrator._run_split_local_stages(session, inputs)
+    orchestrator.localRetrievalPipeline._run_split_local_stages(session, inputs)
 
-    assert host.vector_inputs["primary_query"] == "compliance filters"
-    assert host.vector_inputs["guardrail_query"] == "compliance filters"
+    assert host.vector_inputs["main_retrieval_query"] == "compliance filters"
+    assert host.vector_inputs["secondary_guardrail_query"] == "compliance filters"
     assert host.run_indexed_primary_queries == ["compliance filters"] * 3
     assert host.run_indexed_guardrail_queries == ["compliance filters"] * 3
     assert {label for labels in host.indexed_stage_labels for label in labels} == {
@@ -2179,6 +2198,9 @@ def test_reranking_uses_need_language_and_keeps_web_query(
         Document(page_content="web", metadata={"Source": "Web"}),
     ]
     pairs = [("unchanged web query", doc.page_content) for doc in docs]
+    tracker = FlowVisionalizer(impl.pretty, include_answer=False)
+    tracker.rendered = True
+    session._flow_visualizer = tracker
     assert impl._predict_keyword_action_scores(session, docs, pairs) == [
         4.0,
         2.0,
@@ -2191,6 +2213,70 @@ def test_reranking_uses_need_language_and_keeps_web_query(
         "Nahrung Igel",
         "unchanged web query",
     ]
+    flow_lines = [
+        call.args[2]
+        for call in impl.pretty.write.call_args_list
+        if len(call.args) >= 3 and call.args[1] == "Flow"
+    ]
+    assert len(flow_lines) == 2
+    assert "[F42] * per-question Reranking: question=1" in flow_lines[0]
+    assert "Where do hedgehogs live?" in flow_lines[0]
+    assert "[F42] * per-question Reranking: question=2" in flow_lines[1]
+    assert "What do hedgehogs eat?" in flow_lines[1]
+
+
+def test_reranking_does_not_report_unscored_questions(
+    splitter: KeywordActionSplitter,
+) -> None:
+    impl: Any = object.__new__(RAGChatImpl)
+    impl.pretty = MagicMock()
+    impl.cross_encoder_query_instruction = ""
+    impl._shared = SimpleNamespace(lang_name_to_code={})
+    impl.x_encoder = MagicMock()
+    impl.x_encoder.predict.side_effect = [[2.0], [1.0]]
+    session = _session(splitter.parse(json.dumps(_payload())))
+    session.keyword_action_query_ids = {"id:a": [1]}
+    docs = [
+        Document(page_content="diet", metadata={"chunk_id": "a", "Language": "de"}),
+        Document(page_content="web", metadata={"Source": "Web"}),
+    ]
+    tracker = FlowVisionalizer(impl.pretty, include_answer=False)
+    tracker.rendered = True
+    session._flow_visualizer = tracker
+    assert impl._predict_keyword_action_scores(
+        session, docs, [("query", doc.page_content) for doc in docs]
+    ) == [2.0, 1.0]
+    flow_lines = [
+        call.args[2]
+        for call in impl.pretty.write.call_args_list
+        if len(call.args) >= 3 and call.args[1] == "Flow"
+    ]
+    assert len(flow_lines) == 1
+    assert "[F42] * per-question Reranking: question=2" in flow_lines[0]
+
+
+def test_reranking_reports_question_before_encoder_failure(
+    splitter: KeywordActionSplitter,
+) -> None:
+    impl: Any = object.__new__(RAGChatImpl)
+    impl.pretty = MagicMock()
+    impl.cross_encoder_query_instruction = ""
+    impl._shared = SimpleNamespace(lang_name_to_code={})
+    impl.x_encoder = MagicMock()
+    impl.x_encoder.predict.side_effect = RuntimeError("encoder failed")
+    session = _session(splitter.parse(json.dumps(_payload())))
+    session.keyword_action_query_ids = {"id:a": [0]}
+    docs = [Document(page_content="habitat", metadata={"chunk_id": "a"})]
+    tracker = FlowVisionalizer(impl.pretty, include_answer=False)
+    tracker.rendered = True
+    session._flow_visualizer = tracker
+    with pytest.raises(RuntimeError, match="encoder failed"):
+        impl._predict_keyword_action_scores(session, docs, [("query", "habitat")])
+    assert any(
+        "[F42] * per-question Reranking: question=1" in call.args[2]
+        for call in impl.pretty.write.call_args_list
+        if len(call.args) >= 3
+    )
 
 
 @pytest.mark.parametrize(
@@ -2239,7 +2325,7 @@ def test_answer_prompt_uses_complete_request_and_history_keeps_original(
     session.resolved_subject_query = (
         "hedgehog habitat and diet" if prompt_case == "default" else None
     )
-    session.orig_translated_query_en = query
+    session.history_rewrite_input_query = query
     session.retriever_k = 5
     session.max_output_tokens = 256
     session.temperature = 0.1

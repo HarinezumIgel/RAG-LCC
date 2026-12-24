@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import replace
-from typing import Any, Tuple
+from typing import Any, Tuple, cast
 
 from Chat.Query.KeywordActionSplitter import KeywordActionSplitter
 from Chat.Query.PendingClarification import (ClarificationReply,
@@ -14,70 +14,108 @@ from Chat.Query.QueryRewriteMode import (can_use_rewrite_history,
 from Globals.Session import Session
 from Gui.Colors import BROWN, CYAN, ORANGE
 from Helpers.DebugHelper import DebugHelper
+from Orchestrator.FlowVisionalizer import FlowVisionalizer
 from Orchestrator.IndexedRetrievalExecutor import IndexedRetrievalExecutor
 from Orchestrator.IndexedRetrievalPlanner import IndexedRetrievalPlanner
+from Orchestrator.IndexedStageDispatcher import IndexedStageDispatcher
 from Orchestrator.LocalRetrievalPipeline import LocalRetrievalPipeline
 from Orchestrator.OrchestratorHelper import OrchestratorHelper
 from Orchestrator.OrchestratorMessages import OrchestratorMessages
 from Orchestrator.OrchestratorOverrides import OrchestratorOverrides
-from Orchestrator.OrchestratorTypes import (GraphRegexStageIteration,
-                                            GuardrailInputs, LocalDocs,
+from Orchestrator.OrchestratorTypes import (GuardrailInputs,
+                                            IndexedStageIteration,
+                                            IndexedStageState, LocalDocs,
                                             OrchestrationFlowProfile,
                                             OriginalQueryLeg,
                                             PostGatePipelineInputs,
                                             PreGatePipelineResult,
                                             RetrievalPlan, StageExecutionGates)
-from Orchestrator.OriginalQueryLegExecutor import OriginalQueryLegExecutor
+from Orchestrator.OriginalQueryLegHelper import OriginalQueryLegHelper
 
 
-class Orchestrator(
-    IndexedRetrievalPlanner,
-    IndexedRetrievalExecutor,
-    OriginalQueryLegExecutor,
-    LocalRetrievalPipeline,
-):
+class Orchestrator:
     """Coordinate retrieval pipeline stages while preserving RAGChatImpl behavior."""
 
     def __init__(self, rag_chat_impl: Any) -> None:
+        """Wire the flow planners, stage runners, and chat implementation together."""
         self._rag_chat_impl = rag_chat_impl
         self.orchestratorHelper = OrchestratorHelper()
         self.orchestratorOverrides = OrchestratorOverrides(rag_chat_impl)
         self.orchestratorMessages = OrchestratorMessages(
             rag_chat_impl,
             overrides=self.orchestratorOverrides,
-            normalize_language_bucket=self._normalize_language_bucket,
+            normalize_language_bucket=lambda language: self.indexedRetrievalPlanner.normalize_language_bucket(
+                language
+            ),  # Callable
         )
-        self._active_indexed_stage_iterations: list[GraphRegexStageIteration] | None = (
-            None
+        self.indexedStageState = IndexedStageState()
+        self.indexedRetrievalPlanner = IndexedRetrievalPlanner(
+            rag_chat_impl,
+            self.indexedStageState,
+            self.orchestratorOverrides,
+            self.orchestratorMessages,
         )
-        self._suppress_indexed_retriever_dispatch_trace = False
-        self._indexed_stage_shape_queries = True
-        self._indexed_alternate_queries: list[str] = []
-        self._prepared_indexed_stage_iterations: (
-            list[GraphRegexStageIteration] | None
-        ) = None
-        # Turn-scoped flow toggles; defaults preserve current behavior.
-        self._flow_enable_indexed_query_shaping = True
-        self._flow_enable_indexed_query_translation = True
-        self._flow_enable_indexed_query_wordnet_expansion = True
-        self._indexed_flow_name = "N/A"
-        self._indexed_primary_query_source = "REWRITTEN_QUERY"
-        self._indexed_guardrail_query_source = "TRANSLATED_QUERY"
-        self._indexed_guardrail_enabled = True
-        self._rerank_language_queries: list[dict[str, Any]] = []
-        self._flow_enable_original_language_vector_leg = True
-        self._flow_enable_vector_retriever = True
-        self._flow_enable_bm25_retriever = True
-        self._flow_enable_graph_retriever = True
-        self._flow_enable_regex_retriever = True
-        self._respect_legacy_retrieve_mode = True
+        self.originalQueryLegHelper = OriginalQueryLegHelper(
+            self.orchestratorHelper, self.orchestratorMessages
+        )
+        self.indexedStageDispatcher = IndexedStageDispatcher(
+            rag_chat_impl,
+            self.orchestratorHelper,
+            self.orchestratorMessages,
+            self.indexedRetrievalPlanner.normalize_language_bucket,  # Callable
+            self.indexedRetrievalPlanner.language_bucket_from_filter,  # Callable
+        )
+
+        # Callable
+        def plan_indexed_iterations(
+            session: Session,
+            file_filter: dict[str, Any] | None,
+            primary: str,
+            guardrail: str,
+        ) -> list[IndexedStageIteration]:
+            """Plan the indexed query matrix using the current flow settings."""
+            return self.indexedRetrievalPlanner.indexed_stage_iterations(
+                session,
+                file_filter=file_filter,
+                main_retrieval_query=primary,
+                secondary_guardrail_query=guardrail,
+            )
+
+        self.indexedRetrievalExecutor = IndexedRetrievalExecutor(
+            rag_chat_impl,
+            self.indexedStageState,
+            self.indexedStageDispatcher,
+            self.orchestratorHelper,
+            self.orchestratorMessages,
+            plan_indexed_iterations,  # Callable
+        )
+        self.localRetrievalPipeline = LocalRetrievalPipeline(
+            rag_chat_impl,
+            self.orchestratorHelper,
+            self.orchestratorMessages,
+            self.originalQueryLegHelper,
+            self.indexedStageState,
+            self.indexedRetrievalPlanner,
+            self.indexedRetrievalExecutor,
+            self._resolve_guardrail_inputs,  # Callable
+            self._resolve_original_query_leg,  # Callable
+            self._apply_original_leg_flow_gate,  # Callable
+        )
+
+    @property
+    def rerank_language_queries(self) -> list[dict[str, Any]]:
+        """Return the local pipeline's language-specific queries for reranking."""
+        return self.localRetrievalPipeline.rerank_language_queries
 
     @staticmethod
-    def _is_guardrail_query_active(primary_query: str, guardrail_query: str) -> bool:
+    def _is_guardrail_query_active(
+        main_retrieval_query: str, secondary_guardrail_query: str
+    ) -> bool:
         """Return True when guardrail query differs from primary query."""
         return bool(
-            guardrail_query
-            and guardrail_query.lower() != str(primary_query or "").strip().lower()
+            secondary_guardrail_query
+            and secondary_guardrail_query.lower()
+            != str(main_retrieval_query or "").strip().lower()
         )
 
     def _resolve_guardrail_inputs_for_flow(
@@ -88,46 +126,46 @@ class Orchestrator(
         flow_profile: OrchestrationFlowProfile,
     ) -> GuardrailInputs:
         """Resolve primary/guardrail retrieval queries using flow selectors."""
-        primary_query = self.orchestratorOverrides.query_from_source(
-            mySession,
-            plan=plan,
-            source_name=flow_profile.primary_query_source,
-        )
-        guardrail_query = self.orchestratorOverrides.query_from_source(
-            mySession,
-            plan=plan,
-            source_name=flow_profile.guardrail_query_source,
-        )
+        main_retrieval_query, secondary_guardrail_query = [
+            self.orchestratorOverrides.query_from_source(
+                mySession,
+                plan=plan,
+                source_name=source_name,
+            )
+            for source_name in (
+                flow_profile.main_retrieval_query_source,
+                flow_profile.secondary_guardrail_query_source,
+            )
+        ]
 
         if not flow_profile.enable_guardrail_leg:
             return GuardrailInputs(
-                primary_query=primary_query,
-                guardrail_query="",
+                main_retrieval_query=main_retrieval_query,
+                secondary_guardrail_query="",
                 use_guardrail=False,
             )
 
         return GuardrailInputs(
-            primary_query=primary_query,
-            guardrail_query=guardrail_query,
+            main_retrieval_query=main_retrieval_query,
+            secondary_guardrail_query=secondary_guardrail_query,
             use_guardrail=self._is_guardrail_query_active(
-                primary_query,
-                guardrail_query,
+                main_retrieval_query,
+                secondary_guardrail_query,
             ),
         )
 
     @staticmethod
     def _apply_original_leg_flow_gate(
-        original_query_leg: OriginalQueryLeg,
-        *,
+        original_language_retrieval_leg: OriginalQueryLeg,
         enable_original_language_vector_leg: bool,
     ) -> OriginalQueryLeg:
         """Apply flow-level on/off gate to original-language leg."""
         if enable_original_language_vector_leg:
-            return original_query_leg
+            return original_language_retrieval_leg
         return OriginalQueryLeg(
             enabled=False,
-            query=original_query_leg.query,
-            language_bucket=original_query_leg.language_bucket,
+            query=original_language_retrieval_leg.query,
+            language_bucket=original_language_retrieval_leg.language_bucket,
             reason="disabled by orchestration flow",
         )
 
@@ -142,9 +180,8 @@ class Orchestrator(
     def _resolve_original_query_leg(
         self,
         mySession: Session,
-        *,
-        primary_query: str,
-        guardrail_query: str,
+        main_retrieval_query: str,
+        secondary_guardrail_query: str,
     ) -> OriginalQueryLeg:
         """Decide whether to run a native-language vector retrieval leg."""
         original_query = str(
@@ -167,7 +204,7 @@ class Orchestrator(
                 reason="missing original query",
             )
 
-        language_bucket = self._normalize_language_bucket(
+        language_bucket = self.indexedRetrievalPlanner.normalize_language_bucket(
             getattr(mySession, "user_language", None)
         )
         if not language_bucket:
@@ -187,14 +224,17 @@ class Orchestrator(
             )
 
         lower_original = original_query.lower()
-        if lower_original == (primary_query or "").strip().lower():
+        if lower_original == (main_retrieval_query or "").strip().lower():
             return OriginalQueryLeg(
                 enabled=False,
                 query=original_query,
                 language_bucket=language_bucket,
                 reason="original query equals primary retrieval query",
             )
-        if guardrail_query and lower_original == guardrail_query.strip().lower():
+        if (
+            secondary_guardrail_query
+            and lower_original == secondary_guardrail_query.strip().lower()
+        ):
             return OriginalQueryLeg(
                 enabled=False,
                 query=original_query,
@@ -210,25 +250,24 @@ class Orchestrator(
         )
 
     def _prepare_session(self, mySession: Session) -> str:
-        return self._rag_chat_impl._prepare_session(
-            mySession
-        )  # pyright: ignore[reportPrivateUsage]
+        """Prepare per-turn session state and return the original user query."""
+        FlowVisionalizer.print_label(mySession, "F01", "started")
+        return self._rag_chat_impl.prepare_session(mySession)
 
     def _normalize_query(
         self,
         mySession: Session,
         user_query_original: str,
     ) -> tuple[str, list[str]]:
-        return self._rag_chat_impl._normalize_query(
-            mySession, user_query_original
-        )  # pyright: ignore[reportPrivateUsage]
+        """Normalize and split the user's query into retrieval-ready forms."""
+        return self._rag_chat_impl.normalize_query(mySession, user_query_original)
 
     def _check_gates(self, mySession: Session, final_query: str) -> bool:
-        return self._rag_chat_impl._check_gates(
-            mySession, final_query
-        )  # pyright: ignore[reportPrivateUsage]
+        """Apply pre-retrieval gates and report whether processing may continue."""
+        return self._rag_chat_impl.check_gates(mySession, final_query)
 
     def _resolve_plan(self, mySession: Session) -> RetrievalPlan:
+        """Resolve the turn's normalized query and flow-specific retrieval plan."""
         user_query_original = self._prepare_session(mySession)
         cfg = getattr(self._rag_chat_impl, "cfg", None)
         mode = resolve_rewrite_mode(cfg, mySession)
@@ -289,6 +328,7 @@ class Orchestrator(
                             f"resuming query {reference_query!r}.",
                             color=BROWN,
                         )
+            FlowVisionalizer.print_label(mySession, "F03", "started")
             expanded = self._rag_chat_impl._resolve_referents(  # pyright: ignore[reportPrivateUsage]
                 mySession, reference_query
             )
@@ -330,20 +370,15 @@ class Orchestrator(
         )
 
         retrieve_mode: str = (mySession.retrieve_mode or "VECTOR").upper()
-        bm25_query: str = mySession.query or ""
-        orig_translated_query_en: str = (
-            getattr(mySession, "orig_translated_query_en", None)
-            or getattr(mySession, "seed_retrieval_query", None)
-            or getattr(mySession, "t1_query", None)
-            or ""
-        )
+        main_retrieval_query: str = mySession.query or ""
+        flow_translation_source_query: str = mySession.history_rewrite_input_query or ""
         return RetrievalPlan(
             user_query_original=user_query_original,
             final_query=final_query,
             alternate_queries=alternate_queries,
             retrieve_mode=retrieve_mode,
-            bm25_query=bm25_query,
-            orig_translated_query_en=orig_translated_query_en,
+            main_retrieval_query=main_retrieval_query,
+            flow_translation_source_query=flow_translation_source_query,
             keyword_action_split=getattr(mySession, "keyword_action_split", None),
         )
 
@@ -362,6 +397,7 @@ class Orchestrator(
             pretty=self._rag_chat_impl.pretty,
             helpers=self._rag_chat_impl.helperInstance,
         )
+        FlowVisionalizer.print_label(mySession, "F04", "started")
         split = splitter.split(
             mySession,
             request=(
@@ -371,6 +407,7 @@ class Orchestrator(
             ),
             nlp=input_nlp,
         )
+        # LLM call
         resolution = getattr(mySession, "referent_resolution", None)
         if split is not None and resolution is not None:
             retrieval_text = " ".join(split.retrieval_queries).casefold()
@@ -379,12 +416,15 @@ class Orchestrator(
                 for decision in resolution["decisions"]
                 if decision["selected_referent"]
             ]
-            fallback = resolution.get("fallback", {})
-            added_terms = (
-                fallback.get("added_terms", [])
-                if fallback.get("status") == "accepted"
-                else []
-            )
+            fallback: dict[str, Any] = resolution.get("fallback", {})
+            added_terms: list[str] = []
+            if fallback.get("status") == "accepted":
+                raw_added_terms: object = fallback.get("added_terms", [])
+                if isinstance(raw_added_terms, list):
+                    candidates = cast(list[object], raw_added_terms)
+                    for candidate in candidates:
+                        if isinstance(candidate, str):
+                            added_terms.append(candidate)
             split_terms = {
                 token.lemma_.casefold() for token in input_nlp(retrieval_text)
             }
@@ -405,7 +445,9 @@ class Orchestrator(
             and bool(split.action_part)
         )
 
+        # Callable
         def rewrite_default() -> bool:
+            """Return whether query rewriting is enabled by the chat configuration."""
             return self._rag_chat_impl.promptRewrite.enabled
 
         if (
@@ -489,15 +531,26 @@ class Orchestrator(
             )
 
         resolved_queries: list[str] = []
+        history_rewrite_query_pairs: list[tuple[str | None, str | None]] = []
         underspecified = False
         underspecified_reasons: list[str] = []
         failure_kind = ""
-        for query in split.retrieval_queries:
+        for question, query in enumerate(split.retrieval_queries, start=1):
             mySession.query = query
             mySession.subject_reuse_eligible = inherited_subject
             clear_rewrite_failure(mySession)
-            final_query, _ = self._normalize_query(mySession, user_query_original)
+            previous = FlowVisionalizer.set_context(mySession, question=str(question))
+            try:
+                final_query, _ = self._normalize_query(mySession, user_query_original)
+            finally:
+                FlowVisionalizer.restore_context(mySession, previous)
             resolved_queries.append(final_query)
+            history_rewrite_query_pairs.append(
+                (
+                    mySession.history_rewrite_input_query,
+                    mySession.history_rewrite_output_query,
+                )
+            )
             underspecified = underspecified or bool(
                 mySession.rewrite_was_underspecified
             )
@@ -518,15 +571,14 @@ class Orchestrator(
         mySession.rewrite_underspecified_reason = "; ".join(underspecified_reasons)
         mySession.rewrite_failure_kind = failure_kind
         mySession.query = mySession.resolved_subject_query = final_query
-        # Safety-net and web legs must not reintroduce unresolved references.
-        mySession.orig_translated_query_en = mySession.seed_retrieval_query = (
-            final_query
-        )
-        mySession.t1_query = mySession.t2_query = final_query
-        mySession.final_retrieval_query = mySession.post_rewrite_query_en = final_query
-        mySession.rewritten_query = final_query
+        mySession.history_rewrite_query_pairs = history_rewrite_query_pairs
+        mySession.history_rewrite_input_query = None
+        mySession.history_rewrite_output_query = None
+        mySession.final_retrieval_query = final_query
         if final_query != user_query_original:
             mySession.effective_query = final_query
+        # The split flow source uses the combined resolved query so safety-net
+        # and web legs do not reintroduce unresolved references.
         return RetrievalPlan(
             user_query_original,
             final_query,
@@ -547,6 +599,7 @@ class Orchestrator(
         web_triggered: bool = mySession.web_search or retrieve_mode == "WEB"
         if not web_triggered or not self._is_web_search_allowed(retrieve_mode):
             return []
+        FlowVisionalizer.print_label(mySession, "F34", "started")
         web_docs = self._fetch_web_docs(
             mySession,
             retrieve_mode=retrieve_mode,
@@ -603,6 +656,7 @@ class Orchestrator(
             original_query=user_query_original,
             collection=mySession.collection_name or "",
         )
+        self.orchestratorHelper.record_retriever_scores(mySession, "Web", web_docs)
         self.orchestratorMessages.write(
             "O",
             "Web",
@@ -615,9 +669,7 @@ class Orchestrator(
             f"stop  web block n={len(web_docs)} elapsed={time.perf_counter() - _t_web:.3f}s",
         )
         if DebugHelper.check_session(mySession, 1000):
-            self._rag_chat_impl._print_web_debug(
-                web_docs
-            )  # pyright: ignore[reportPrivateUsage]
+            self._rag_chat_impl.print_web_debug(web_docs)
         return web_docs
 
     def _apply_web_prefilters(
@@ -645,6 +697,7 @@ class Orchestrator(
         query = mySession.query or ""
         web_pre_filter = self._rag_chat_impl.web_pre_filter
         if pre_bm25 > 0.0:
+            FlowVisionalizer.print_label(mySession, "F35", "started")
             web_docs = self._run_web_prefilter(
                 mySession,
                 docs_before=web_docs,
@@ -654,6 +707,7 @@ class Orchestrator(
                 threshold=pre_bm25,
             )
         if pre_cosine > 0.0 and web_docs:
+            FlowVisionalizer.print_label(mySession, "F36", "started")
             query_vec: list[float] = self._rag_chat_impl.embedder.embed_query(query)
             web_docs = self._run_web_prefilter(
                 mySession,
@@ -702,7 +756,8 @@ class Orchestrator(
         local_docs: LocalDocs,
         web_docs: list[Any],
     ) -> Tuple[str, int]:
-        chosen = self._rag_chat_impl._merge_and_select(  # pyright: ignore[reportPrivateUsage]
+        """Merge local and web results, then build the context sent to the model."""
+        args = (
             mySession,
             local_docs.vector_docs,
             local_docs.bm25_docs,
@@ -710,9 +765,12 @@ class Orchestrator(
             local_docs.regex_docs,
             web_docs,
         )
-        return self._rag_chat_impl._build_context(
-            mySession, chosen
-        )  # pyright: ignore[reportPrivateUsage]
+        chosen = (
+            self._rag_chat_impl._merge_and_select(*args, hyde_docs=local_docs.hyde_docs)
+            if local_docs.hyde_enabled or local_docs.hyde_docs
+            else self._rag_chat_impl._merge_and_select(*args)
+        )
+        return self._rag_chat_impl.build_context(mySession, chosen)
 
     def _run_merge_and_context_stage(
         self,
@@ -744,22 +802,21 @@ class Orchestrator(
 
     def _resolve_guardrail_inputs(
         self,
-        *,
-        bm25_query: str,
-        orig_translated_query_en: str,
+        main_retrieval_query: str,
+        flow_translation_source_query: str,
     ) -> GuardrailInputs:
         """Resolve guardrail query inputs using RAGChatImpl helper semantics."""
         (
-            primary_query,
-            guardrail_query,
+            main_retrieval_query,
+            secondary_guardrail_query,
             use_guardrail,
         ) = self._rag_chat_impl._resolve_guardrail_queries(  # pyright: ignore[reportPrivateUsage]
-            bm25_query=bm25_query,
-            orig_translated_query_en=orig_translated_query_en,
+            main_retrieval_query=main_retrieval_query,
+            flow_translation_source_query=flow_translation_source_query,
         )
         return GuardrailInputs(
-            primary_query=primary_query,
-            guardrail_query=guardrail_query,
+            main_retrieval_query=main_retrieval_query,
+            secondary_guardrail_query=secondary_guardrail_query,
             use_guardrail=use_guardrail,
         )
 
@@ -777,16 +834,6 @@ class Orchestrator(
             web_mode=web_mode,
             local_stage_enabled=web_mode != "web_only",
             web_stage_enabled=web_mode in ("web_only", "local_and_web"),
-        )
-
-    @staticmethod
-    def _empty_local_docs() -> LocalDocs:
-        """Return an empty local-doc container for web-only retrieval."""
-        return LocalDocs(
-            vector_docs=[],
-            bm25_docs=[],
-            graph_docs=[],
-            regex_docs=[],
         )
 
     def _run_post_gate_pipeline(
@@ -807,7 +854,7 @@ class Orchestrator(
             gates=stage_gates,
         )
         self._configure_post_gate_flow(pipeline_inputs)
-        local_docs = self._run_local_pipeline_stage(
+        local_docs = self.localRetrievalPipeline.run_local_pipeline_stage(
             mySession,
             pipeline_inputs=pipeline_inputs,
             stage_gates=stage_gates,
@@ -823,28 +870,41 @@ class Orchestrator(
         self, pipeline_inputs: PostGatePipelineInputs
     ) -> None:
         """Set the turn's resolved flow controls before executing retrieval."""
-        self._indexed_flow_name = pipeline_inputs.flow_name
-        self._indexed_primary_query_source = pipeline_inputs.primary_query_source
-        self._indexed_guardrail_query_source = pipeline_inputs.guardrail_query_source
-        self._indexed_guardrail_enabled = pipeline_inputs.enable_guardrail_leg
-        self._flow_enable_indexed_query_shaping = bool(
+        self.indexedStageState.flow_name = pipeline_inputs.flow_name
+        self.indexedStageState.main_retrieval_query_source = (
+            pipeline_inputs.main_retrieval_query_source
+        )
+        self.indexedStageState.secondary_guardrail_query_source = (
+            pipeline_inputs.secondary_guardrail_query_source
+        )
+        self.indexedStageState.guardrail_enabled = pipeline_inputs.enable_guardrail_leg
+        self.localRetrievalPipeline.flow_enable_indexed_query_shaping = bool(
             pipeline_inputs.enable_indexed_query_shaping
         )
-        self._flow_enable_indexed_query_translation = bool(
+        self.indexedStageState.enable_translation = bool(
             pipeline_inputs.enable_indexed_query_translation
         )
-        self._flow_enable_indexed_query_wordnet_expansion = bool(
+        self.indexedStageState.enable_wordnet_expansion = bool(
             pipeline_inputs.enable_indexed_query_wordnet_expansion
         )
-        self._flow_enable_original_language_vector_leg = bool(
+        self.localRetrievalPipeline.flow_enable_original_language_vector_leg = bool(
             pipeline_inputs.enable_original_language_vector_leg
         )
-        self._flow_enable_vector_retriever = bool(
+        self.localRetrievalPipeline.flow_enable_vector_retriever = bool(
             pipeline_inputs.enable_vector_retriever
         )
-        self._flow_enable_bm25_retriever = bool(pipeline_inputs.enable_bm25_retriever)
-        self._flow_enable_graph_retriever = bool(pipeline_inputs.enable_graph_retriever)
-        self._flow_enable_regex_retriever = bool(pipeline_inputs.enable_regex_retriever)
+        self.localRetrievalPipeline.flow_enable_hyde_retriever = bool(
+            pipeline_inputs.enable_hyde_retriever
+        )
+        self.localRetrievalPipeline.flow_enable_bm25_retriever = bool(
+            pipeline_inputs.enable_bm25_retriever
+        )
+        self.localRetrievalPipeline.flow_enable_graph_retriever = bool(
+            pipeline_inputs.enable_graph_retriever
+        )
+        self.localRetrievalPipeline.flow_enable_regex_retriever = bool(
+            pipeline_inputs.enable_regex_retriever
+        )
 
     def _run_web_pipeline_stage(
         self,
@@ -902,8 +962,29 @@ class Orchestrator(
         flow_profile: OrchestrationFlowProfile | None = None,
     ) -> PreGatePipelineResult:
         """Prepare query inputs and resolve post-gate pipeline inputs."""
+        if flow_profile is None:
+            flow_profile = (
+                self.orchestratorOverrides.resolve_orchestration_flow_profile(mySession)
+            )
+        rerank_baseline_enabled = flow_profile.enable_rerank
         flow_profile = self._prepare_session_flow_profile(mySession, flow_profile)
+        visualizer = getattr(mySession, "_flow_visualizer", None)
+        if isinstance(visualizer, FlowVisionalizer):
+            visualizer.chart(flow_profile, mySession)
         plan = self._normalize_user_query(mySession)
+        if DebugHelper.check_session(mySession, 3320):
+            mySession.debug(
+                [
+                    "user_query_original",
+                    "user_language",
+                    "retrieval_language",
+                    "history_rewrite_output_query",
+                    "final_retrieval_query",
+                    "keyword_action_status",
+                    "referent_resolution",
+                ],
+                context="query planning",
+            )
         if getattr(mySession, "keyword_action_status", "") in {
             "failed",
             "unsupported_no_retrieval",
@@ -922,19 +1003,12 @@ class Orchestrator(
                 "KeywordActionSplitter",
                 "Disabled; using existing retrieval and answer pipeline.",
             )
-        retrieve_mode = self.orchestratorOverrides.resolve_retrieve_mode_for_flow(
-            default_retrieve_mode=plan.retrieve_mode,
-            flow_profile=flow_profile,
-        )
-        # Not persisted on the session: clearing force_retrieve_mode restores run_*.
-        flow_profile = self.orchestratorOverrides.narrow_retrievers_for_mode(
-            flow_profile,
-            retrieve_mode,
-        )
+        retrieve_mode = str(plan.retrieve_mode or "VECTOR").upper()
         self.orchestratorMessages.emit_flow_knob_stage_statuses(
             mySession=mySession,
             flow_profile=flow_profile,
             retrieve_mode=retrieve_mode,
+            rerank_baseline_enabled=rerank_baseline_enabled,
         )
 
         guardrail_inputs = self._resolve_guardrail_inputs_for_flow(
@@ -947,18 +1021,18 @@ class Orchestrator(
             plan=plan,
             flow_profile=flow_profile,
         )
-        original_query_leg = self._resolve_original_query_leg(
+        original_language_retrieval_leg = self._resolve_original_query_leg(
             mySession,
-            primary_query=guardrail_inputs.primary_query,
-            guardrail_query=guardrail_inputs.guardrail_query,
+            main_retrieval_query=guardrail_inputs.main_retrieval_query,
+            secondary_guardrail_query=guardrail_inputs.secondary_guardrail_query,
         )
-        original_query_leg = self._apply_original_leg_flow_gate(
-            original_query_leg,
+        original_language_retrieval_leg = self._apply_original_leg_flow_gate(
+            original_language_retrieval_leg,
             enable_original_language_vector_leg=flow_profile.enable_original_language_vector_leg,
         )
         self.orchestratorMessages.emit_original_query_leg_status(
             mySession=mySession,
-            original_query_leg=original_query_leg,
+            original_language_retrieval_leg=original_language_retrieval_leg,
         )
 
         alternate_queries = (
@@ -966,9 +1040,9 @@ class Orchestrator(
             if flow_profile.enable_vector_alternate_queries
             else []
         )
-        self._indexed_alternate_queries = (
+        self.indexedStageState.alternate_queries = (
             list(plan.alternate_queries)
-            if guardrail_inputs.primary_query == plan.final_query
+            if guardrail_inputs.main_retrieval_query == plan.final_query
             else []
         )
 
@@ -977,7 +1051,7 @@ class Orchestrator(
             flow_profile=flow_profile,
             retrieve_mode=retrieve_mode,
             use_guardrail=guardrail_inputs.use_guardrail,
-            original_leg_enabled=original_query_leg.enabled,
+            original_leg_enabled=original_language_retrieval_leg.enabled,
             alternate_query_count=len(alternate_queries),
         )
         return PreGatePipelineResult(
@@ -1073,9 +1147,18 @@ class Orchestrator(
         )
         blocked = False
         try:
-            for query in queries:
+            for question, query in enumerate(queries, start=1):
                 mySession.query = query
-                if self._check_gates(mySession, query):
+                previous = (
+                    FlowVisionalizer.set_context(mySession, question=str(question))
+                    if plan.keyword_action_split is not None
+                    else None
+                )
+                try:
+                    query_blocked = self._check_gates(mySession, query)
+                finally:
+                    FlowVisionalizer.restore_context(mySession, previous)
+                if query_blocked:
                     blocked = True
                     break
         finally:
@@ -1107,13 +1190,13 @@ class Orchestrator(
         """Bundle the resolved plan and flow knobs for the post-gate pipeline."""
         return PostGatePipelineInputs(
             flow_name=flow_profile.name,
-            primary_query_source=flow_profile.primary_query_source,
-            guardrail_query_source=flow_profile.guardrail_query_source,
+            main_retrieval_query_source=flow_profile.main_retrieval_query_source,
+            secondary_guardrail_query_source=flow_profile.secondary_guardrail_query_source,
             enable_guardrail_leg=flow_profile.enable_guardrail_leg,
             retrieve_mode=retrieve_mode,
-            bm25_query=guardrail_inputs.primary_query,
+            main_retrieval_query=guardrail_inputs.main_retrieval_query,
             alternate_queries=alternate_queries,
-            orig_translated_query_en=plan.orig_translated_query_en,
+            flow_translation_source_query=plan.flow_translation_source_query,
             user_query_original=plan.user_query_original,
             resolved_guardrail=guardrail_inputs,
             enable_indexed_query_shaping=flow_profile.enable_indexed_query_shaping,
@@ -1126,15 +1209,16 @@ class Orchestrator(
             enable_bm25_retriever=flow_profile.enable_bm25_retriever,
             enable_graph_retriever=flow_profile.enable_graph_retriever,
             enable_regex_retriever=flow_profile.enable_regex_retriever,
+            enable_hyde_retriever=flow_profile.enable_hyde_retriever,
         )
 
     def run_local_retrievers(
         self,
         mySession: Session,
         retrieve_mode: str,
-        bm25_query: str,
+        main_retrieval_query: str,
         alternate_queries: list[str],
-        orig_translated_query_en: str = "",
+        flow_translation_source_query: str = "",
         resolved_guardrail: GuardrailInputs | None = None,
     ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
         """Run local retrievers and guardrail fusion using RAGChatImpl retriever helpers.
@@ -1142,33 +1226,34 @@ class Orchestrator(
         This method centralizes local retrieval orchestration while keeping the
         concrete retriever implementations on the RAGChatImpl object.
         """
-        self._flow_enable_indexed_query_shaping = True
-        self._flow_enable_indexed_query_translation = True
-        self._flow_enable_indexed_query_wordnet_expansion = True
-        self._flow_enable_original_language_vector_leg = True
-        self._flow_enable_vector_retriever = True
-        self._flow_enable_bm25_retriever = True
-        self._flow_enable_graph_retriever = True
-        self._flow_enable_regex_retriever = True
-        self._rerank_language_queries = []
-        self._indexed_flow_name = str(
+        self.localRetrievalPipeline.flow_enable_indexed_query_shaping = True
+        self.indexedStageState.enable_translation = True
+        self.indexedStageState.enable_wordnet_expansion = True
+        self.localRetrievalPipeline.flow_enable_original_language_vector_leg = True
+        self.localRetrievalPipeline.flow_enable_vector_retriever = True
+        self.localRetrievalPipeline.flow_enable_hyde_retriever = False
+        self.localRetrievalPipeline.flow_enable_bm25_retriever = True
+        self.localRetrievalPipeline.flow_enable_graph_retriever = True
+        self.localRetrievalPipeline.flow_enable_regex_retriever = True
+        self.localRetrievalPipeline.rerank_language_queries = []
+        self.indexedStageState.flow_name = str(
             getattr(mySession, "orchestrator_flow", None) or "DIRECT"
         )
-        self._indexed_primary_query_source = "REWRITTEN_QUERY"
-        self._indexed_guardrail_query_source = "TRANSLATED_QUERY"
-        self._indexed_guardrail_enabled = bool(
+        self.indexedStageState.main_retrieval_query_source = "REWRITTEN_QUERY"
+        self.indexedStageState.secondary_guardrail_query_source = "TRANSLATED_QUERY"
+        self.indexedStageState.guardrail_enabled = bool(
             resolved_guardrail and resolved_guardrail.use_guardrail
         )
 
-        self._indexed_alternate_queries = list(alternate_queries)
+        self.indexedStageState.alternate_queries = list(alternate_queries)
         mySession.indexed_query_notices = []
         mySession.indexed_query_warning_keys = set()
-        local_docs = self._run_local_docs_stage(
+        local_docs = self.localRetrievalPipeline.run_local_docs_stage(
             mySession,
             retrieve_mode=retrieve_mode,
-            bm25_query=bm25_query,
+            main_retrieval_query=main_retrieval_query,
             alternate_queries=alternate_queries,
-            orig_translated_query_en=orig_translated_query_en,
+            flow_translation_source_query=flow_translation_source_query,
             resolved_guardrail=resolved_guardrail,
         )
         return (
@@ -1180,7 +1265,12 @@ class Orchestrator(
 
     def run(self, mySession: Session) -> Tuple[str, int]:
         """Run one retrieval turn and return (context, chunk_count)."""
+        with FlowVisionalizer.scope(
+            mySession, self._rag_chat_impl.pretty, include_answer=False
+        ):
+            return self._run_flow(mySession)
 
+    def _run_flow(self, mySession: Session) -> Tuple[str, int]:
         flow_profile = self.orchestratorOverrides.resolve_orchestration_flow_profile(
             mySession
         )
@@ -1203,6 +1293,12 @@ class Orchestrator(
             flow_profile=flow_profile,
         )
         if pre_gate_result.should_abort:
+            visualizer = getattr(mySession, "_flow_visualizer", None)
+            if isinstance(visualizer, FlowVisionalizer):
+                visualizer.reason = (
+                    visualizer.reason
+                    or "query planning or retrieval gate stopped the turn"
+                )
             return "", 0
 
         pipeline_inputs = pre_gate_result.post_gate_inputs
@@ -1220,9 +1316,21 @@ class Orchestrator(
             )
             return "", 0
 
-        if not self._rag_chat_impl._set_vector_store(
-            mySession
-        ):  # pyright: ignore[reportPrivateUsage]
+        FlowVisionalizer.print_label(mySession, "F14", "started")
+        try:
+            store_ready = self._rag_chat_impl.set_vector_store_for_retrieval(mySession)
+        except BaseException:
+            FlowVisionalizer.print_label(
+                mySession, "F14", "failed: vector store setup raised an error"
+            )
+            raise
+        if not store_ready:
+            FlowVisionalizer.print_label(
+                mySession, "F14", "failed: vector store setup was unsuccessful"
+            )
+            visualizer = getattr(mySession, "_flow_visualizer", None)
+            if isinstance(visualizer, FlowVisionalizer):
+                visualizer.reason = "vector store setup failed"
             self.orchestratorMessages.trace(
                 mySession, "vector store setup failed; aborting retrieval"
             )
@@ -1235,6 +1343,7 @@ class Orchestrator(
                 source="orchestrator",
             )
             return "", 0
+        FlowVisionalizer.print_label(mySession, "F14", "completed")
 
         return self._run_post_gate_pipeline(
             mySession,

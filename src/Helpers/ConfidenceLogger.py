@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -41,12 +40,6 @@ class ConfidenceLogger(SingletonMixin):
         self.emit_pretty: bool = bool(settings.get("emit_pretty", True))
         self.csv_enabled: bool = bool(settings.get("csv_enabled", True))
         self._written_csv_path: str | None = None
-
-    @staticmethod
-    def _sanitize_step_name(name: str) -> str:
-        slug = re.sub(r"[^a-zA-Z0-9_]+", "_", str(name or "").strip().lower())
-        slug = re.sub(r"_+", "_", slug).strip("_")
-        return slug or "unknown"
 
     @staticmethod
     def _stringify(value: Any, *, limit: int = 512) -> str:
@@ -253,6 +246,11 @@ class ConfidenceLogger(SingletonMixin):
             "confidence_step_events",
             "lang_detection_events",
             "orchestration_step_confidence",
+            "retriever_best_scores",
+            "retriever_language_scores",
+            "fusion_summary",
+            "reranker_summary",
+            "reranker_requested",
             "query",
             "user_query_original",
             "last_answer_content",
@@ -340,7 +338,7 @@ class ConfidenceLogger(SingletonMixin):
 
             # Add individual answer confidence components to row
             for component_key, component_value in components.items():
-                if component_key == "c_final":
+                if component_key in {"c_final", "c_heuristic"}:
                     continue  # Already exported as answer_confidence_score.
                 row[f"answer_confidence_{component_key}"] = self._stringify(
                     component_value

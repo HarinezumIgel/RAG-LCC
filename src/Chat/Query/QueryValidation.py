@@ -10,6 +10,7 @@ from Compliance.BannedPhraseCollector import BannedPhraseCollector
 from Globals.Session import Session
 from Helpers.CSVWriter import CSVWriter
 from Helpers.DebugHelper import DebugHelper
+from Orchestrator.FlowVisionalizer import FlowVisionalizer
 
 
 def _format_validation_details(phrase_table: list[ResultsForPrint]) -> str:
@@ -45,6 +46,10 @@ class QueryValidation(RagRetrievalContext):
             rows = collector.prepare_print_for_chat(meta)
         CSVWriter().write_json2csv(rows, "HUMAN_REVIEW")
 
+    def check_gates(self, mySession: Session, final_query: str) -> bool:
+        """Apply query validation gates before retrieval proceeds."""
+        return self._check_gates(mySession, final_query)
+
     def _check_gates(self, mySession: Session, final_query: str) -> bool:
         """Check the final query before retrieval and run the eligibility gates.
 
@@ -57,6 +62,7 @@ class QueryValidation(RagRetrievalContext):
         if show_results:
             self.aiHelpers.accumulator.last_ensemble_data = {}
             self.aiHelpers.accumulator.last_phrase_table_for_md = []
+        FlowVisionalizer.print_label(mySession, "F09", "started")
         human_review, phrase_table = self.aiHelpers.check_user_prompt_with_filter_chain(
             final_query, "PROMPT_CHECK"
         )
@@ -68,6 +74,7 @@ class QueryValidation(RagRetrievalContext):
                 )
             )
         if human_review:
+            FlowVisionalizer.abort(mySession, "query blocked by compliance filter")
             self.pretty.write(
                 "W",
                 "FinalQueryCompliance",
@@ -93,9 +100,11 @@ class QueryValidation(RagRetrievalContext):
             )
             return True
 
+        FlowVisionalizer.print_label(mySession, "F10", "started")
         rejected, reason = self.aiHelpers.check_prompt_with_llm_guard(final_query)
         self._log_final_query_check(rejected, [])
         if rejected:
+            FlowVisionalizer.abort(mySession, "query blocked by prompt guard")
             self.pretty.write(
                 "W",
                 "FinalQueryCompliance",
@@ -109,11 +118,15 @@ class QueryValidation(RagRetrievalContext):
             return True
 
         if mySession.is_service:
+            FlowVisionalizer.print_label(mySession, "F11", "started")
             score, outcome, reasons = self.intent_filter.score_query(
                 final_query, path="service"
             )
             reason_str = ", ".join(reasons) if reasons else "intent score"
             if outcome == "REFUSE":
+                FlowVisionalizer.abort(
+                    mySession, "query blocked by service intent filter"
+                )
                 mySession.final_query_compliance_blocked = True
                 mySession.clarification_response = (
                     "I'm sorry, but I can't help with that query. "
@@ -139,7 +152,9 @@ class QueryValidation(RagRetrievalContext):
                     f"\n{icon} **IntentFilter:** score {score}{detail}\n"
                 )
 
-        resolution = getattr(mySession, "referent_resolution", None)
+        resolution: dict[str, Any] | None = getattr(
+            mySession, "referent_resolution", None
+        )
         resolved_user_query = (
             resolution.get("expanded_query") if isinstance(resolution, dict) else None
         )
@@ -154,16 +169,22 @@ class QueryValidation(RagRetrievalContext):
         if service_user_suffix:
             mySession.query = resolved_user_query
         try:
+            FlowVisionalizer.print_label(mySession, "F12", "started")
             pronoun_blocked = self.retrievalGate.check_pronouns_resolved(mySession)
         finally:
             mySession.query = previous_query
         if pronoun_blocked:
+            FlowVisionalizer.abort(
+                mySession, "pronoun resolution gate blocked the query"
+            )
             return True
 
+        FlowVisionalizer.print_label(mySession, "F13", "started")
         score, outcome, reasons = self.intent_filter.score_query(
             final_query, path="local"
         )
         if outcome == "REFUSE":
+            FlowVisionalizer.abort(mySession, "query blocked by local intent filter")
             reason_str = ", ".join(reasons) if reasons else "intent score"
             mySession.clarification_response = (
                 f"Your query was blocked by the content policy "

@@ -16,18 +16,22 @@ REWRITE_MODES: tuple[RewriteMode, ...] = (
 
 
 def validate_rewrite_mode(value: Any) -> RewriteMode:
+    """Validate and normalize a configured query-rewrite mode."""
     if not isinstance(value, str) or value.strip().lower() not in REWRITE_MODES:
         raise ValueError(f"query_rewrite must be one of: {', '.join(REWRITE_MODES)}")
     return cast(RewriteMode, value.strip().lower())
 
 
 def resolve_rewrite_mode(cfg: Any, session: Any) -> RewriteMode:
+    """Resolve the active rewrite mode from session overrides and configuration."""
     if getattr(session, "enable_query_rewrite", None) is False:
         return "off"
     override = getattr(session, "query_rewrite_mode", None)
     if override is not None:
         return validate_rewrite_mode(override)
-    config = cfg.get_dict("_QUERY_REWRITE", {}) if cfg is not None else {}
+    config: dict[str, Any] = (
+        cfg.get_dict("_QUERY_REWRITE", {}) if cfg is not None else {}
+    )
     return validate_rewrite_mode(config.get("mode", "salient_fallback"))
 
 
@@ -82,6 +86,7 @@ class RewriteFailureState:
 
     @classmethod
     def capture(cls, session: Any) -> "RewriteFailureState":
+        """Snapshot the session's current rewrite-failure fields."""
         return cls(
             bool(getattr(session, "rewrite_was_underspecified", False)),
             str(getattr(session, "rewrite_underspecified_reason", "") or ""),
@@ -89,6 +94,7 @@ class RewriteFailureState:
         )
 
     def restore(self, session: Any) -> None:
+        """Restore the rewrite-failure fields from this snapshot."""
         session.rewrite_was_underspecified = self.underspecified
         session.rewrite_underspecified_reason = self.reason
         session.rewrite_failure_kind = self.kind

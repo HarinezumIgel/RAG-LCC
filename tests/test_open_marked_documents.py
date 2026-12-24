@@ -3,11 +3,10 @@
 # pyright: reportPrivateUsage=false, reportUnknownArgumentType=false
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false
 # pyright: reportUnusedImport=false
-"""Tests for Chatter._supports_osc8 and Chatter._open_marked_documents.
+"""Tests for terminal support detection and Chatter._open_marked_documents.
 
-Heavy transitive imports from Chatter.__init__ are avoided by testing
-the two methods directly on a lightweight shell object that inherits only
-the methods under test.
+The opening method is tested on a lightweight shell without constructing
+Chatter.
 """
 
 from __future__ import annotations
@@ -22,114 +21,11 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from Chat.Chatter import Chatter
+
 # ---------------------------------------------------------------------------
-# Lightweight shell — carries only the two methods under test
+# Lightweight shell for the opening method
 # ---------------------------------------------------------------------------
-
-# Import the real methods without triggering Chatter.__init__
-import importlib
-import importlib.util
-
-_chatter_src = os.path.join(
-    os.path.dirname(__file__), "..", "src", "Chat", "Chatter.py"
-)
-
-# We compile just enough to get the two method objects without running __init__:
-# load the module source and grab the unbound functions from the class body.
-_chatter_mod = None
-
-# Attributes each stub module must expose so that Chatter.py's top-level
-# "from X import Y" statements succeed when the real packages are not yet
-# loaded (e.g. when this test file is run in isolation).
-_STUB_ATTRS: dict[str, dict[str, Any]] = {
-    "langchain_core.prompts": {"PromptTemplate": type("PromptTemplate", (), {})},
-    "AI.AIHelpers": {"AIHelpers": type("AIHelpers", (), {})},
-    "AI.LLMCaller": {"LLMCaller": type("LLMCaller", (), {})},
-    "AI.ModelOutputAdapter": {
-        "ModelOutput": type("ModelOutput", (), {}),
-        "ModelOutputAdapter": type("ModelOutputAdapter", (), {}),
-    },
-    "AI.ModelsCache": {"ModelsCache": type("ModelsCache", (), {})},
-    "AI.TensorHelpers": {"TensorHelpers": type("TensorHelpers", (), {})},
-    "AI.TokenBudget": {"TokenBudget": type("TokenBudget", (), {})},
-    "Algos.Masker": {"Masker": type("Masker", (), {})},
-    "Chat.ChatContext": {"ChatContext": type("ChatContext", (), {})},
-    "Chat.CommandProcessor": {"CommandProcessor": type("CommandProcessor", (), {})},
-    "Chat.QueryParts": {"QueryParts": type("QueryParts", (), {})},
-    "Chat.RAGChatImpl": {"RAGChatImpl": type("RAGChatImpl", (), {})},
-    "Commons.Exceptions": {"LLMResultError": type("LLMResultError", (Exception,), {})},
-    "Compliance.BannedPhraseCollector": {
-        "BannedPhraseCollector": type("BannedPhraseCollector", (), {})
-    },
-    "Config.Config": {"Config": type("Config", (), {})},
-    "Globals.Globals": {"Globals": type("Globals", (), {})},
-    "Globals.Session": {"Session": type("Session", (), {})},
-    "Gui.Colors": {"CYAN": "", "ORANGE": "", "RED": "", "RESET": ""},
-    "Gui.PrettyWriter": {"PrettyWriter": type("PrettyWriter", (), {})},
-    "Helpers.CSVWriter": {"CSVWriter": type("CSVWriter", (), {})},
-    "Helpers.FileUtils": {"FileUtils": type("FileUtils", (), {})},
-    "Helpers.Helpers": {"Helpers": type("Helpers", (), {})},
-}
-
-_STUBS = [
-    "langchain_core",
-    "langchain_core.prompts",
-    "AI",
-    "AI.AIHelpers",
-    "AI.LLMCaller",
-    "AI.ModelOutputAdapter",
-    "AI.ModelsCache",
-    "AI.TensorHelpers",
-    "AI.TokenBudget",
-    "Algos",
-    "Algos.Masker",
-    "Chat",
-    "Chat.ChatContext",
-    "Chat.CommandProcessor",
-    "Chat.QueryParts",
-    "Chat.RAGChatImpl",
-    "Commons",
-    "Commons.Exceptions",
-    "Compliance",
-    "Compliance.BannedPhraseCollector",
-    "Config",
-    "Config.Config",
-    "Globals",
-    "Globals.Globals",
-    "Globals.Session",
-    "Gui",
-    "Gui.Colors",
-    "Gui.PrettyWriter",
-    "Helpers",
-    "Helpers.CSVWriter",
-    "Helpers.FileUtils",
-    "Helpers.Helpers",
-]
-
-
-def _get_chatter_class():
-    global _chatter_mod
-    if _chatter_mod is not None:
-        return _chatter_mod
-    saved: dict[str, Any] = {}
-    for name in _STUBS:
-        if name not in sys.modules:
-            mod = types.ModuleType(name)
-            for attr, val in _STUB_ATTRS.get(name, {}).items():
-                setattr(mod, attr, val)
-            sys.modules[name] = mod
-            saved[name] = None
-    try:
-        spec = importlib.util.spec_from_file_location("Chat.Chatter", _chatter_src)
-        assert spec and spec.loader
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)  # type: ignore[union-attr]
-        _chatter_mod = m.Chatter
-        return _chatter_mod
-    finally:
-        for name in saved:
-            sys.modules.pop(name, None)
-
 
 # ---------------------------------------------------------------------------
 # Typed stubs used in place of untyped inline lambdas
@@ -159,19 +55,13 @@ def _cfg_get_str(key: str, default: str = "") -> str:
 
 
 class _Shell:
-    """Minimal object that carries only _supports_osc8 and _open_marked_documents."""
+    """Minimal object for testing _open_marked_documents."""
 
     pretty = types.SimpleNamespace(write=_pretty_write)
     cfg = types.SimpleNamespace(get_str=_cfg_get_str)
     fileUtils = types.SimpleNamespace(is_safe_path=lambda _path: True)
 
-    @staticmethod
-    def _supports_osc8() -> bool:
-        Chatter = _get_chatter_class()
-        return Chatter._supports_osc8()
-
     def _open_marked_documents(self, marked):
-        Chatter = _get_chatter_class()
         if marked:
             project_root = str(Path(marked[0][0]).parent)
             self.cfg = types.SimpleNamespace(
@@ -188,7 +78,7 @@ class _Shell:
 
 
 # ===========================================================================
-# _supports_osc8
+# supports_osc8
 # ===========================================================================
 
 _OSC8_POSITIVE_ENVS: list[dict[str, str]] = [
@@ -221,6 +111,8 @@ _OSC8_NEGATIVE_ENVS: list[dict[str, str]] = [
 class TestSupportsOsc8:
     @pytest.mark.parametrize("env", _OSC8_POSITIVE_ENVS)
     def test_returns_true_for_known_osc8_terminals(self, env, monkeypatch):
+        from Chat.MarkedDocsViewer import supports_osc8
+
         for key in (
             "WT_SESSION",
             "TERM_PROGRAM",
@@ -233,10 +125,12 @@ class TestSupportsOsc8:
             monkeypatch.delenv(key, raising=False)
         for k, v in env.items():
             monkeypatch.setenv(k, v)
-        assert _Shell._supports_osc8() is True
+        assert supports_osc8() is True
 
     @pytest.mark.parametrize("env", _OSC8_NEGATIVE_ENVS)
     def test_returns_false_for_unsupported_terminals(self, env, monkeypatch):
+        from Chat.MarkedDocsViewer import supports_osc8
+
         for key in (
             "WT_SESSION",
             "TERM_PROGRAM",
@@ -249,7 +143,7 @@ class TestSupportsOsc8:
             monkeypatch.delenv(key, raising=False)
         for k, v in env.items():
             monkeypatch.setenv(k, v)
-        assert _Shell._supports_osc8() is False
+        assert supports_osc8() is False
 
 
 # ===========================================================================
