@@ -16,10 +16,10 @@ from Configuration import Config_Global, Config_Models
 from Gui.PrettyWriter import PrettyWriter
 from Helpers.TLS import tls_diagnostics
 
+
 # ---------------------------------------------------------------------------
 # Shared stubs
 # ---------------------------------------------------------------------------
-
 
 class StubPrettyWriter:
     def __init__(self) -> None:
@@ -115,10 +115,7 @@ def _fail(*_a: Any, **_kw: Any) -> None:
 # get_active_endpoint_args
 # ---------------------------------------------------------------------------
 
-
-def test_get_active_endpoint_args_uses_active_endpoint_impl(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_get_active_endpoint_args_uses_active_endpoint_impl(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     helpers = _make_helpers()
 
@@ -133,25 +130,20 @@ def test_get_active_endpoint_args_uses_active_endpoint_impl(
     assert args["local_files_only"] is True
 
 
-@pytest.mark.parametrize(
-    ("endpoint", "expected"),
-    [
-        ("ollama", "qwen2.5:7b"),
-        ("vllm", "qwen2_5_7b_instruct"),
-    ],
-)
+@pytest.mark.parametrize(("endpoint", "expected"), [
+    ("ollama", "qwen2.5:7b"),
+    ("vllm", "qwen2_5_7b_instruct"),
+])
 def test_judge_model_resolves_for_active_endpoint(endpoint: str, expected: str) -> None:
     helpers = _make_helpers()
     with (
         patch.object(
             helpers.cfg,
             "get_str",
-            side_effect=_get_str_side_effect(
-                {
-                    "_ACTIVE_ENDPOINT": endpoint,
-                    "_ACTIVE_LLM_JUDGE": _active_judge(),
-                }
-            ),
+            side_effect=_get_str_side_effect({
+                "_ACTIVE_ENDPOINT": endpoint,
+                "_ACTIVE_LLM_JUDGE": _active_judge(),
+            }),
         ),
         patch.object(helpers.cfg, "get_dict", return_value=_configured_models()),
     ):
@@ -182,12 +174,10 @@ def test_small_judge_model_spec_resolves_through_judge_selector(
         patch.object(
             helpers.cfg,
             "get_str",
-            side_effect=_get_str_side_effect(
-                {
-                    "_ACTIVE_ENDPOINT": endpoint,
-                    "_ACTIVE_LLM_JUDGE": "qwen2_5_1_5b_instruct",
-                }
-            ),
+            side_effect=_get_str_side_effect({
+                "_ACTIVE_ENDPOINT": endpoint,
+                "_ACTIVE_LLM_JUDGE": "qwen2_5_1_5b_instruct",
+            }),
         ),
         patch.object(helpers.cfg, "get_dict", return_value=_configured_models()),
     ):
@@ -199,27 +189,20 @@ def test_small_judge_model_spec_resolves_through_judge_selector(
     assert args["USED_BY"] == ["RAGChat", "RAGChatService"]
 
 
-@pytest.mark.parametrize(
-    ("endpoint", "model"),
-    [
-        ("ollama", "snowflake/snowflake-arctic-embed-l-v2.0"),
-        ("vllm", "snowflake-embedder"),
-    ],
-)
-def test_embedder_model_follows_endpoint_and_keeps_hf_id(
-    endpoint: str, model: str
-) -> None:
+@pytest.mark.parametrize(("endpoint", "model"), [
+    ("ollama", "snowflake/snowflake-arctic-embed-l-v2.0"),
+    ("vllm", "snowflake-embedder"),
+])
+def test_embedder_model_follows_endpoint_and_keeps_hf_id(endpoint: str, model: str) -> None:
     helpers = _make_helpers()
     with (
         patch.object(
             helpers.cfg,
             "get_str",
-            side_effect=_get_str_side_effect(
-                {
-                    "_ACTIVE_ENDPOINT": endpoint,
-                    "_ACTIVE_EMBED": "snowflake",
-                }
-            ),
+            side_effect=_get_str_side_effect({
+                "_ACTIVE_ENDPOINT": endpoint,
+                "_ACTIVE_EMBED": "snowflake",
+            }),
         ),
         patch.object(helpers.cfg, "get_dict", return_value=_configured_models()),
     ):
@@ -246,21 +229,15 @@ def _models_with_slot_overrides() -> dict[str, Any]:
         },
         "m": {
             "_LLM": {"VLLM": {"MODEL": "m_vllm", "REQUEST_TIMEOUT": 300.0}},
-            "_EMBED": {
-                "MODEL": "hf/m",
-                "VLLM": {
-                    "MODEL": "m-embed",
-                    "BATCH_SIZE": 8,
-                    "CONNECTION": {
-                        "USE_TLS": True,
-                        "HTTP": {"BASE_URL": "http://embed/v1"},
-                        "HTTPS": {
-                            "BASE_URL": "https://embed/v1",
-                            "CERT_CHECK": False,
-                        },
-                    },
-                },
-            },
+            "_EMBED": {"MODEL": "hf/m", "VLLM": {"MODEL": "m-embed", "BATCH_SIZE": 8,
+                                                 "CONNECTION": {
+                                                     "USE_TLS": True,
+                                                     "HTTP": {"BASE_URL": "http://embed/v1"},
+                                                     "HTTPS": {
+                                                         "BASE_URL": "https://embed/v1",
+                                                         "CERT_CHECK": False,
+                                                     },
+                                                 }}},
         },
     }
 
@@ -270,17 +247,13 @@ def _patched(helpers: Helpers):
         patch.object(
             helpers.cfg,
             "get_str",
-            side_effect=_get_str_side_effect(
-                {
-                    "_ACTIVE_ENDPOINT": "vllm",
-                    "_ACTIVE_LLM": "m",
-                    "_ACTIVE_EMBED": "m",
-                }
-            ),
+            side_effect=_get_str_side_effect({
+                "_ACTIVE_ENDPOINT": "vllm",
+                "_ACTIVE_LLM": "m",
+                "_ACTIVE_EMBED": "m",
+            }),
         ),
-        patch.object(
-            helpers.cfg, "get_dict", return_value=_models_with_slot_overrides()
-        ),
+        patch.object(helpers.cfg, "get_dict", return_value=_models_with_slot_overrides()),
     )
 
 
@@ -321,7 +294,9 @@ def test_partial_model_connection_override_does_not_inherit_global_tls() -> None
             "_EMBED": {
                 "MODEL": "hf/m",
                 "VLLM": {
-                    "CONNECTION": {"HTTP": {"BASE_URL": "http://model-specific/v1"}}
+                    "CONNECTION": {
+                        "HTTP": {"BASE_URL": "http://model-specific/v1"}
+                    }
                 },
             }
         },
@@ -330,12 +305,10 @@ def test_partial_model_connection_override_does_not_inherit_global_tls() -> None
         patch.object(
             helpers.cfg,
             "get_str",
-            side_effect=_get_str_side_effect(
-                {
-                    "_ACTIVE_ENDPOINT": "vllm",
-                    "_ACTIVE_EMBED": "m",
-                }
-            ),
+            side_effect=_get_str_side_effect({
+                "_ACTIVE_ENDPOINT": "vllm",
+                "_ACTIVE_EMBED": "m",
+            }),
         ),
         patch.object(helpers.cfg, "get_dict", return_value=models),
     ):
@@ -368,9 +341,7 @@ def test_connection_settings_select_url_and_certificate_check(
 
 
 @pytest.mark.parametrize("use_tls", [False, True])
-def test_connection_settings_reject_non_boolean_certificate_check(
-    use_tls: bool,
-) -> None:
+def test_connection_settings_reject_non_boolean_certificate_check(use_tls: bool) -> None:
     from Commons.Exceptions import ConfigurationError
 
     config: dict[str, Any] = {
@@ -397,6 +368,16 @@ def test_http_connection_does_not_require_or_validate_ca_bundle() -> None:
         resolved = helpers.resolve_connection_args(config)
     assert resolved["VERIFY_TLS"] is True
     guard.assert_not_called()
+
+
+def test_is_safe_path_uses_the_shared_path_guard() -> None:
+    helpers = _make_helpers()
+    path_guard = MagicMock()
+    path_guard.is_safe_path.return_value = False
+    helpers._path_guard = path_guard
+
+    assert helpers.is_safe_path("outside.txt") is False
+    path_guard.is_safe_path.assert_called_once_with("outside.txt")
 
 
 def test_connection_settings_uses_ca_bundle_path(
@@ -551,9 +532,7 @@ _PATCH = "Helpers.Helpers.requests.get"
     ],
 )
 def test_tls_diagnostics_respects_debug_mode_and_redacts_url(
-    level: str,
-    url: str,
-    expected: bool,
+    level: str, url: str, expected: bool,
 ) -> None:
     cfg = cast(Config, StubConfig())
     pretty = StubPrettyWriter()
@@ -577,9 +556,7 @@ def test_tls_diagnostics_reports_nested_verification_error_and_reraises() -> Non
     failure = requests_lib.exceptions.SSLError(inner)
     with patch.object(cfg, "get_str", return_value="is 8100"):
         with pytest.raises(requests_lib.exceptions.SSLError) as caught:
-            with tls_diagnostics(
-                cfg, cast(PrettyWriter, pretty), "https://example.test", True
-            ):
+            with tls_diagnostics(cfg, cast(PrettyWriter, pretty), "https://example.test", True):
                 raise failure
     assert caught.value is failure
     output = " ".join(str(args) for args, _ in pretty.calls)
@@ -600,9 +577,7 @@ def test_tls_diagnostics_inspects_configured_ca(tmp_path: Path) -> None:
     now = datetime.now(timezone.utc)
     cert = (
         x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
+        .subject_name(name).issuer_name(name).public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(days=1))
         .not_valid_after(now + timedelta(days=1))
@@ -614,9 +589,7 @@ def test_tls_diagnostics_inspects_configured_ca(tmp_path: Path) -> None:
     cfg = cast(Config, StubConfig())
     pretty = StubPrettyWriter()
     with patch.object(cfg, "get_str", return_value="is 8100"):
-        with tls_diagnostics(
-            cfg, cast(PrettyWriter, pretty), "https://example.test", str(bundle)
-        ):
+        with tls_diagnostics(cfg, cast(PrettyWriter, pretty), "https://example.test", str(bundle)):
             pass
     output = " ".join(str(args) for args, _ in pretty.calls)
     assert "test root" in output
@@ -624,17 +597,13 @@ def test_tls_diagnostics_inspects_configured_ca(tmp_path: Path) -> None:
     assert "valid:" in output
 
 
-def test_tls_diagnostics_reports_invalid_ca_without_blocking_request(
-    tmp_path: Path,
-) -> None:
+def test_tls_diagnostics_reports_invalid_ca_without_blocking_request(tmp_path: Path) -> None:
     bundle = tmp_path / "ca.pem"
     bundle.write_text("invalid", encoding="ascii")
     cfg = cast(Config, StubConfig())
     pretty = StubPrettyWriter()
     with patch.object(cfg, "get_str", return_value="is 8100"):
-        with tls_diagnostics(
-            cfg, cast(PrettyWriter, pretty), "https://example.test", str(bundle)
-        ):
+        with tls_diagnostics(cfg, cast(PrettyWriter, pretty), "https://example.test", str(bundle)):
             pass
     output = " ".join(str(args) for args, _ in pretty.calls)
     assert "CA bundle inspection failed: SSLError" in output
@@ -667,9 +636,7 @@ class TestFindProviderUrl:
         assert result == "https://localhost:4443/v1/chat/completions"
         assert get.call_count == 2
 
-    def test_configured_url_works_first_try(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_configured_url_works_first_try(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("HF_HUB_OFFLINE", "1")
         h = _make_helpers()
 
@@ -690,9 +657,7 @@ class TestFindProviderUrl:
 
         assert result == "http://myhost:8000/v1/chat/completions"
 
-    def test_falls_back_to_localhost_same_port(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_falls_back_to_localhost_same_port(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("HF_HUB_OFFLINE", "1")
         h = _make_helpers()
 
@@ -735,9 +700,7 @@ class TestFindProviderUrl:
 
         assert result == "http://localhost:11434/api/generate"
 
-    def test_returns_none_when_all_candidates_fail(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_returns_none_when_all_candidates_fail(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("HF_HUB_OFFLINE", "1")
         h = _make_helpers()
 
@@ -753,9 +716,7 @@ class TestFindProviderUrl:
 
         assert result is None
 
-    def test_no_duplicate_when_configured_host_is_localhost(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_no_duplicate_when_configured_host_is_localhost(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("HF_HUB_OFFLINE", "1")
         h = _make_helpers()
         tried: list[str] = []
@@ -797,9 +758,7 @@ class TestFindProviderUrl:
 
         assert len(tried) <= 6
 
-    def test_headers_forwarded_to_requests(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_headers_forwarded_to_requests(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("HF_HUB_OFFLINE", "1")
         h = _make_helpers()
         captured: list[dict[str, Any]] = []
@@ -846,9 +805,7 @@ class TestFindProviderUrl:
         assert result == "https://models.example:4001/v1/chat/completions"
         assert captured[0]["verify"] == verify
 
-    def test_pretty_writer_emits_ok_on_success(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_pretty_writer_emits_ok_on_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("HF_HUB_OFFLINE", "1")
         pretty = StubPrettyWriter()
         h = _make_helpers(pretty)
@@ -866,9 +823,7 @@ class TestFindProviderUrl:
         messages: list[str] = [str(args[0][2]) for args in pretty.calls]
         assert any("OK" in m for m in messages)
 
-    def test_pretty_writer_emits_failed_on_all_failures(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_pretty_writer_emits_failed_on_all_failures(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("HF_HUB_OFFLINE", "1")
         pretty = StubPrettyWriter()
         h = _make_helpers(pretty)
@@ -889,9 +844,7 @@ class TestFindProviderUrl:
         assert all("failed" in m for m in probe_messages)
         assert len(probe_messages) >= 1
 
-    def test_configured_port_equals_default_no_extra_candidates(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_configured_port_equals_default_no_extra_candidates(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """When configured port == default_port no extra candidates are added."""
         monkeypatch.setenv("HF_HUB_OFFLINE", "1")
         h = _make_helpers()
@@ -916,57 +869,37 @@ class TestFindProviderUrl:
         assert len(tried) == 4
 
 
-@pytest.mark.parametrize(
-    ("endpoint", "expected"),
-    [
-        ("ollama", "hf_slot"),
-        ("vllm", "hf_role"),
-    ],
-)
+@pytest.mark.parametrize(("endpoint", "expected"), [
+    ("ollama", "hf_slot"), ("vllm", "hf_role"),
+])
 def test_model_hf_api_key_supersedes_global(endpoint: str, expected: str) -> None:
     helpers = _make_helpers()
-    models: dict[str, Any] = {
-        "m": {
-            "_LLM_REWRITE_PROMPT": {
-                "HF_API_KEY": "hf_role",
-                "OLLAMA": {"MODEL": "m", "HF_API_KEY": "hf_slot"},
-            }
-        }
-    }
+    models: dict[str, Any] = {"m": {"_LLM_REWRITE_PROMPT": {
+        "HF_API_KEY": "hf_role", "OLLAMA": {"MODEL": "m", "HF_API_KEY": "hf_slot"},
+    }}}
     with (
         patch.object(
             helpers.cfg,
             "get_str",
-            side_effect=_get_str_side_effect(
-                {
-                    "_ACTIVE_ENDPOINT": endpoint,
-                    "_ACTIVE_LLM_REWRITE_PROMPT": "m",
-                    "_HF_API_KEY": "hf_global",
-                }
-            ),
+            side_effect=_get_str_side_effect({
+                "_ACTIVE_ENDPOINT": endpoint,
+                "_ACTIVE_LLM_REWRITE_PROMPT": "m",
+                "_HF_API_KEY": "hf_global",
+            }),
         ),
         patch.object(helpers.cfg, "get_dict", return_value=models),
     ):
-        assert (
-            helpers.get_model_args("_ACTIVE_LLM_REWRITE_PROMPT")["hf_api_key"]
-            == expected
-        )
+        assert helpers.get_model_args("_ACTIVE_LLM_REWRITE_PROMPT")["hf_api_key"] == expected
 
 
-@pytest.mark.parametrize(
-    ("name", "expected"),
-    [
-        (None, "Test_embedder_snowflake"),  # config COLLECTION / --collection
-        ("MyDocs", "MyDocs_embedder_snowflake"),
-        ("Test_embedder_snowflake", "Test_embedder_snowflake"),
-        ("Test_embedder_bge_m3", "Test_embedder_bge_m3"),  # other embedder: left as is
-        (
-            "Test_snowflake",
-            "Test_snowflake_embedder_snowflake",
-        ),  # plain impl suffix is no embedder suffix
-        ("", ""),
-    ],
-)
+@pytest.mark.parametrize(("name", "expected"), [
+    (None, "Test_embedder_snowflake"),        # config COLLECTION / --collection
+    ("MyDocs", "MyDocs_embedder_snowflake"),
+    ("Test_embedder_snowflake", "Test_embedder_snowflake"),
+    ("Test_embedder_bge_m3", "Test_embedder_bge_m3"),  # other embedder: left as is
+    ("Test_snowflake", "Test_snowflake_embedder_snowflake"),  # plain impl suffix is no embedder suffix
+    ("", ""),
+])
 def test_embedder_collection_name(name: str | None, expected: str) -> None:
     helpers = _make_helpers()
     models: dict[str, Any] = {
@@ -978,12 +911,10 @@ def test_embedder_collection_name(name: str | None, expected: str) -> None:
         patch.object(
             helpers.cfg,
             "get_str",
-            side_effect=_get_str_side_effect(
-                {
-                    "COLLECTION": "Test",
-                    "_ACTIVE_EMBED": "snowflake",
-                }
-            ),
+            side_effect=_get_str_side_effect({
+                "COLLECTION": "Test",
+                "_ACTIVE_EMBED": "snowflake",
+            }),
         ),
         patch.object(helpers.cfg, "get_dict", return_value=models),
     ):
@@ -991,45 +922,30 @@ def test_embedder_collection_name(name: str | None, expected: str) -> None:
 
 
 def test_active_embedder_collections(tmp_path: Path) -> None:
-    for d in (
-        "Test_embedder_snowflake",
-        "Docs_embedder_snowflake",
-        "Test_embedder_bge_m3",
-        "Test_embedder_snowflake_ChatContext",
-        ".hidden_embedder_snowflake",
-        "Legacy_snowflake",
-        "Legacy",
-    ):
+    for d in ("Test_embedder_snowflake", "Docs_embedder_snowflake", "Test_embedder_bge_m3",
+              "Test_embedder_snowflake_ChatContext", ".hidden_embedder_snowflake",
+              "Legacy_snowflake", "Legacy"):
         (tmp_path / d).mkdir()
     (tmp_path / "file_embedder_snowflake").write_text("x")
     helpers = _make_helpers()
     with patch.object(
         helpers.cfg,
         "get_str",
-        side_effect=_get_str_side_effect(
-            {
-                "_ACTIVE_EMBED": "snowflake",
-                "_CHROMA_DB_DIR": str(tmp_path),
-            }
-        ),
+        side_effect=_get_str_side_effect({
+            "_ACTIVE_EMBED": "snowflake",
+            "_CHROMA_DB_DIR": str(tmp_path),
+        }),
     ):
         assert helpers.active_embedder_collections() == [
-            "Docs_embedder_snowflake",
-            "Test_embedder_snowflake",
+            "Docs_embedder_snowflake", "Test_embedder_snowflake",
         ]
 
 
-@pytest.mark.parametrize(
-    ("name", "expected"),
-    [
-        ("Test_embedder_snowflake", "Test"),
-        ("Test_embedder_bge_m3", "Test"),
-        ("Test", "Test"),
-        ("Test_Second_embedder_snowflake", "Test_Second"),
-        ("Test_snowflake", "Test_snowflake"),
-        ("Test_embedder_mistral", "Test_embedder_mistral"),
-    ],
-)
+@pytest.mark.parametrize(("name", "expected"), [
+    ("Test_embedder_snowflake", "Test"), ("Test_embedder_bge_m3", "Test"),
+    ("Test", "Test"), ("Test_Second_embedder_snowflake", "Test_Second"),
+    ("Test_snowflake", "Test_snowflake"), ("Test_embedder_mistral", "Test_embedder_mistral"),
+])
 def test_base_collection_name(name: str, expected: str) -> None:
     helpers = _make_helpers()
     models: dict[str, Any] = {

@@ -1,7 +1,6 @@
 import os
 from typing import List, Optional, Set
 
-from Commons.DriveRootGuard import is_drive_root
 from Commons.Exceptions import ExclusionsError
 from Commons.SingletonMixin import SingletonMixin
 from Config.Config import Config
@@ -161,7 +160,14 @@ class Exclusions(SingletonMixin):
             self.pretty.write("E", "Exclusions", msg, color=RED)
             raise ExclusionsError(msg)
 
-        return os.path.join(dirpath, filename)
+        filepath = os.path.join(dirpath, filename)
+        self._require_safe_path(dirpath)
+        self._require_safe_path(filepath)
+        return filepath
+
+    def _require_safe_path(self, path: str) -> None:
+        if not self.helpers.is_safe_path(path):
+            raise ExclusionsError(f"Refusing unsafe Exclusions path '{path}'.")
 
     def _normalize(self, path: Optional[str]) -> str:
         """
@@ -195,6 +201,7 @@ class Exclusions(SingletonMixin):
         """
         self.lines.clear()
         self.seen.clear()
+        self._require_safe_path(self.filepath)
 
         if not os.path.exists(self.filepath):
             # create initial header and persist
@@ -245,6 +252,8 @@ class Exclusions(SingletonMixin):
         Atomically write the current _lines to disk.
         """
         tmp_path: str = self.filepath + ".tmp"
+        self._require_safe_path(self.filepath)
+        self._require_safe_path(tmp_path)
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 for ln in self.lines:
@@ -252,16 +261,14 @@ class Exclusions(SingletonMixin):
             os.replace(tmp_path, self.filepath)
         finally:
             if os.path.exists(tmp_path):
-                try:
-                    abs_tmp = os.path.normpath(os.path.abspath(tmp_path))
-                    if is_drive_root(abs_tmp):
+                abs_tmp = os.path.normpath(os.path.abspath(tmp_path))
+                if self.helpers.is_safe_path(abs_tmp):
+                    try:
+                        os.remove(abs_tmp)
+                    except OSError as exc:
                         self.pretty.write(
                             "E",
-                            "Path Guard",
-                            f"Refusing to delete root or drive path '{abs_tmp}'.",
+                            "Exclusions",
+                            f"Could not remove temporary file '{abs_tmp}': {exc}",
                             color=RED,
                         )
-                    else:
-                        os.remove(abs_tmp)
-                except Exception:
-                    pass

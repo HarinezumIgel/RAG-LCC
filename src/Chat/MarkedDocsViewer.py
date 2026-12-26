@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from Commons.DriveRootGuard import resolve_guard_path
+from Gui.Colors import ORANGE, RESET
 
 if TYPE_CHECKING:
     from Chat.LocalDocsServer import LocalDocsServer
@@ -328,8 +329,7 @@ def open_marked_documents(
 
 
 def open_prepared_marked_documents(
-    urls: Mapping[str, str],
-    pretty: PrettyWriter,
+    urls: Mapping[str, str], pretty: PrettyWriter,
 ) -> None:
     """Offer the existing file picker when terminal hyperlinks are unavailable."""
     if supports_osc8():
@@ -337,11 +337,7 @@ def open_prepared_marked_documents(
     files = [
         (
             source,
-            Path(
-                url2pathname(
-                    f"//{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path
-                )
-            ),
+            Path(url2pathname(f"//{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path)),
         )
         for source, url in urls.items()
         if (parsed := urlsplit(url)).scheme.lower() == "file"
@@ -354,9 +350,7 @@ def open_prepared_marked_documents(
     )
     while True:
         try:
-            raw = input(
-                f"   Open grounded document [{choices}, or Enter to skip]: "
-            ).strip()
+            raw = input(f"   Open grounded document [{choices}, or Enter to skip]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return
@@ -367,9 +361,7 @@ def open_prepared_marked_documents(
         except ValueError:
             choice = 0
         if not 1 <= choice <= len(files):
-            print(
-                f"   Please enter a number between 1 and {len(files)}, or press Enter to skip."
-            )
+            print(f"   Please enter a number between 1 and {len(files)}, or press Enter to skip.")
             continue
         path = files[choice - 1][1]
         try:
@@ -471,9 +463,12 @@ def _cleanup_dir(
         )
 
     if not os.path.exists(normalized_path):
-        raise RuntimeError(
+        print(
+            f"{ORANGE}"
             f"_cleanup_dir: '{normalized_path}' does not exist; refusing to delete."
+            f"{RESET}"
         )
+        return
 
     if file_utils is None or not file_utils.delete_file_or_dir(path):
         raise RuntimeError(f"_cleanup_dir: deletion failed for '{path}'.")
