@@ -1,4 +1,4 @@
-# Query Output Example
+# RAG Load Output Example
 
 Please note that the **actual output includes more colors**; copying and pasting from the VS Code terminal may reduce it.
 
@@ -6,20 +6,20 @@ Please note that the **actual output includes more colors**; copying and pasting
 (.venv) PS D:\RAG-LCC> python .\src\Apps\RAGLoad.py
 🔵 Config path                    Checking configured filesystem path slots (root guard + presence check).
 🔵 Config path                    For file-like slots, present means the containing directory exists.
-🔵 Config path                    DOC_DIR                                                -> D:\RAG-LCC\TestDocs             present                 : YES
-🔵 Config path                    LOG_FILE                                               -> D:\RAG-LCC\compliance.log       present (containing dir): YES
-🔵 Config path                    _ABSOLUTE_PATH                                         -> D:\RAG-LCC                      present                 : YES
-🔵 Config path                    _EXCLUSIONS_DIR                                        -> D:\RAG-LCC\Exclusions           present                 : YES
-🔵 Config path                    _HF_HOME                                               -> C:\Users\pfm\.cache             present                 : YES
-🔵 Config path                    _HF_HUB_CACHE                                          -> C:\Users\pfm\.cache\.hf-cache   present                 : YES
-🔵 Config path                    _LOG_DIRECTORY                                         -> D:\RAG-LCC\logs\RAGLoad         present (containing dir): YES
-🔵 Config path                    _CHROMA_DB_DIR                                         -> D:\RAG-LCC\chromadb\docs        present                 : YES
-🔵 Config path                    _BM25_INDEX.BM25_INDEX_DIR                             -> D:\RAG-LCC\chromadb\bm25        present                 : YES
-🔵 Config path                    _GRAPH_INDEX.GRAPH_INDEX_DIR                           -> D:\RAG-LCC\chromadb\graph       present                 : YES
-🔵 Config path                    _REGEX_INDEX.REGEX_INDEX_DIR                           -> D:\RAG-LCC\chromadb\regex       present                 : YES
-🔵 Config path                    _DEFAULT_CA_BUNDLE_PATH                                -> D:\RAG-LCC\certs\caddy-root.crt present (containing dir): YES
-🔵 Config path                    _MODELS.ollama._OLLAMA.CONNECTION.HTTPS.CA_BUNDLE_PATH -> D:\RAG-LCC\certs\caddy-root.crt present (containing dir): YES
-🔵 Config path                    _MODELS.vllm._VLLM.CONNECTION.HTTPS.CA_BUNDLE_PATH     -> D:\RAG-LCC\certs\caddy-root.crt present (containing dir): YES
+🔵 Config path                    DOC_DIR                                                -> D:\RAG-LCC\TestDocs                 present                 : YES
+🔵 Config path                    LOG_FILE                                               -> D:\RAG-LCC\compliance.log           present (containing dir): YES
+🔵 Config path                    _ABSOLUTE_PATH                                         -> D:\RAG-LCC                          present                 : YES
+🔵 Config path                    _EXCLUSIONS_DIR                                        -> D:\RAG-LCC\Exclusions               present                 : YES
+🔵 Config path                    _HF_HOME                                               -> C:\Users\YOUR_USER\.cache           present                 : YES
+🔵 Config path                    _HF_HUB_CACHE                                          -> C:\Users\YOUR_USER\.cache\.hf-cache present                 : YES
+🔵 Config path                    _LOG_DIRECTORY                                         -> D:\RAG-LCC\logs\RAGLoad             present (containing dir): YES
+🔵 Config path                    _CHROMA_DB_DIR                                         -> D:\RAG-LCC\chromadb\docs            present                 : YES
+🔵 Config path                    _BM25_INDEX.BM25_INDEX_DIR                             -> D:\RAG-LCC\chromadb\bm25            present                 : YES
+🔵 Config path                    _GRAPH_INDEX.GRAPH_INDEX_DIR                           -> D:\RAG-LCC\chromadb\graph           present                 : YES
+🔵 Config path                    _REGEX_INDEX.REGEX_INDEX_DIR                           -> D:\RAG-LCC\chromadb\regex           present                 : YES
+🔵 Config path                    _DEFAULT_CA_BUNDLE_PATH                                -> D:\RAG-LCC\certs\caddy-root.crt     present (containing dir): YES
+🔵 Config path                    _MODELS.ollama._OLLAMA.CONNECTION.HTTPS.CA_BUNDLE_PATH -> D:\RAG-LCC\certs\caddy-root.crt     present (containing dir): YES
+🔵 Config path                    _MODELS.vllm._VLLM.CONNECTION.HTTPS.CA_BUNDLE_PATH     -> D:\RAG-LCC\certs\caddy-root.crt     present (containing dir): YES
 
 
 🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔🦔
@@ -44,7 +44,7 @@ Please note that the **actual output includes more colors**; copying and pasting
 
 🔵 VLLM                           Access to vLLM OpenAI-compatible Provider is enabled. https://192.168.100.50:4443/v1/chat/completions streaming: False
 🔵 VLLM                           Probing https://192.168.100.50:4443/v1/models → OK
-🟢 HF cache                       HF home: C:\Users\pfm\.cache HF hub cache: C:\Users\pfm\.cache\.hf-cache
+🟢 HF cache                       HF home: C:\Users\YOUR_USER\.cache HF hub cache: C:\Users\YOUR_USER\.cache\.hf-cache
 
                                   Running RAGLoad. Good luck!
 ↳
