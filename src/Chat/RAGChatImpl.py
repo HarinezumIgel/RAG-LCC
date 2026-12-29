@@ -163,8 +163,13 @@ class RAGChatImpl(
             return self._set_vector_store(mySession)
 
     def set_vector_store_for_retrieval(self, mySession: Session) -> bool:
-        """Set up the store while the retrieval caller holds the lock."""
-        return self._set_vector_store(mySession)
+        """Set up the store and its filter while the retrieval caller holds the lock."""
+        ready = self._set_vector_store(mySession)
+        if ready and self.collection is not None:
+            LocalRetrieverExecutor.use_stored_filter_values(
+                mySession, self.collection, self.pretty
+            )
+        return ready
 
     def prepare_session(self, mySession: Session) -> str:
         """Prepare the session for retrieval and return its original query."""
@@ -172,6 +177,8 @@ class RAGChatImpl(
 
     def _set_vector_store(self, mySession: Session) -> bool:
         """Select and initialize the vector store for the session collection."""
+        # If loading fails, the previous collection must not stay under the new name.
+        self.collection = None
         self.collection_name, self.persist_directory = (
             self.chromaDBHelper.change_chroma_collection(
                 mySession.collection_name, True
@@ -332,7 +339,7 @@ class RAGChatImpl(
                 "in the answer when grounded sources are available."
             )
         return (
-            "Summarize: requires a file to be selected. Use path! in session "
+            "Summarize: requires a file to be selected. Enter path in session "
             "settings to select the document, then enter summarize:.\n"
             "If no file can be selected, enter a file name contained in the "
             "collection or issue a query which fills the picker"
@@ -372,25 +379,16 @@ class RAGChatImpl(
         )
         normalize_path_match = False
         with self._lock:
-            if self.collection is None or (
-                session.collection_name
-                and session.collection_name != self.collection_name
-            ):
-                if not self._set_vector_store(session):
-                    raise ValueError(
-                        "Summarize: could not load the selected indexed collection."
-                    )
-            if self.collection is None:
-                raise ValueError("Summarize: no indexed collection is loaded.")
+            collection = self._session_collection(session)
             # A metadata get without a limit is truly unbounded: no top-k,
             # similarity threshold, language/metadata filter, or reranker.
-            result = self.collection.get(
+            result = collection.get(
                 where=self._chroma_where(file_filter),
                 include=["documents", "metadatas"],
             )
             if file_path and not result["documents"]:
                 # Chroma equality is literal; ingestion may store POSIX slashes.
-                result = self.collection.get(
+                result = collection.get(
                     where={"FileName": {"$eq": file_name}},
                     include=["documents", "metadatas"],
                 )
@@ -432,7 +430,7 @@ class RAGChatImpl(
                 "Set path in OpenWebUI Advanced Parameters or provide the full "
                 "document path after summarize:."
                 if getattr(session, "is_service", False)
-                else "Use path! or provide the full document path."
+                else "Enter path at the settings prompt or provide the full document path."
             )
             raise ValueError(
                 f"Summarize: multiple files named {file_name!r}. " f"{guidance}"
@@ -460,18 +458,36 @@ class RAGChatImpl(
             else {"FileName": {"$in": names}}
         )
         with self._lock:
-            if self.collection is None or (
-                session.collection_name
-                and session.collection_name != self.collection_name
-            ):
-                if not self._set_vector_store(session):
-                    raise ValueError(
-                        "Summarize: could not load the selected indexed collection."
-                    )
-            if self.collection is None:
-                raise ValueError("Summarize: no indexed collection is loaded.")
-            result = self.collection.get(where=where, include=["metadatas"])
+            result = self._session_collection(session).get(
+                where=where, include=["metadatas"]
+            )
         return [dict(meta or {}) for meta in result.get("metadatas") or []]
+
+    def indexed_file_paths(self, session: Session) -> list[str]:
+        """Return the path of every file in the session's collection."""
+        paths: dict[str, None] = {}
+        batch = 5000  # Chroma cannot return a large collection at once
+        with self._lock:
+            collection = self._session_collection(session)
+            for offset in range(0, collection.count(), batch):
+                page = collection.get(include=["metadatas"], limit=batch, offset=offset)
+                for meta in page["metadatas"] or []:
+                    if path := str((meta or {}).get("FilePath") or "").strip():
+                        paths[path] = None
+        return list(paths)
+
+    def _session_collection(self, session: Session) -> Collection:
+        """Return the session's collection, loading it if needed; the caller holds the lock."""
+        if self.collection is None or (
+            session.collection_name and session.collection_name != self.collection_name
+        ):
+            if not self._set_vector_store(session):
+                raise ValueError(
+                    "Summarize: could not load the selected indexed collection."
+                )
+        if self.collection is None:
+            raise ValueError("Summarize: no indexed collection is loaded.")
+        return self.collection
 
     def _prepare_session(self, mySession: Session) -> str:
         """Reset per-turn flags, handle mode-change and topic-switch resets.

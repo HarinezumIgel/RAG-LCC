@@ -815,6 +815,33 @@ class TestBackendAdapterSelection:
         adapter.model_role = "_ACTIVE_LLM"
         assert adapter.provider_args["REQUEST_TIMEOUT"] == 99.0
 
+    def test_vllm_payload_translates_request_sampling_options(self):
+        from AI.LLMBackendAdapter import VllmBackendAdapter
+
+        adapter = VllmBackendAdapter()
+        options = {
+            "temperature": 0.1,
+            "stop": ["END"],
+            "min_p": 0.05,
+            "repeat_penalty": 1.2,
+            "frequency_penalty": 0.0,
+            "presence_penalty": 0.5,
+            "mirostat": 2,
+        }
+        payload = adapter.build_payload("model", "prompt", options, streaming=False)
+        assert {
+            key: payload[key]
+            for key in payload
+            if key not in ("model", "messages", "stream")
+        } == {
+            "temperature": 0.1,
+            "stop": ["END"],
+            "min_p": 0.05,
+            "repetition_penalty": 1.2,
+            "frequency_penalty": 0.0,
+            "presence_penalty": 0.5,
+        }
+
     def test_vllm_adapter_extracts_openai_style_content(self):
         from AI.LLMBackendAdapter import VllmBackendAdapter
 

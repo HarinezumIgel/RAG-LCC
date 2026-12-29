@@ -29,7 +29,7 @@ Configuration files live under [`src/Configuration/`](src/Configuration/). Use [
 |---------------|-------------------|-------------|
 | **Retrieval Strategies** | `NARROW`, `BALANCED_FILE_CAP`, `DEFAULT`, `WIDE`, `ULTRA_WIDE` | Pre-configured retrieval profiles balancing precision/recall. Control final_chunks_to_llm (20-1500), retriever_k (60-3000), threshold (0.45-0.60), and per-file limits. |
 | **Retriever selection** | Flow `run_vector`, `run_bm25`, `run_graph`, `run_regex`, `run_hyde`; session switches | Select an orchestration flow and adjust its retriever switches. Use `web_search=web_only` for web-only retrieval. |
-| **Optional HyDE** | `run_hyde`, session `hyde`, `_HYDE` settings | Search ChromaDB with a generated hypothetical passage; off in shipped flows, and not a separate retrieval mode or index. [Details](#optional-hyde-retrieval-config_hydepy). |
+| **Optional HyDE** | `run_hyde`, session `hyde`, `_HYDE` settings | Search ChromaDB with a generated hypothetical passage; enabled in `MONSTER`, off in other shipped flows, and not a separate retrieval mode or index. [Details](#optional-hyde-retrieval-config_hydepy). |
 | **Orchestration Flows** | `NATIVE_ALL`, `ENGLISH_ALL`, `ENGLISH_ALL_MULTILEG`, `ENGLISH_ALL_WORDNET`, `ENGLISH_ALL_NO_REWRITE`, `ENGLISH_ALL_NO_RERANK`, `ENGLISH_VECTOR`, `ENGLISH_BM25`, `ORIGINAL_VECTOR` | Turn-level flow profiles from `Config_Orchestrator.py` that gate query-source selection, local/web stages, retriever stage switches, reranking, and grounding before final context assembly. |
 | **Final Chunks to LLM** | 20-1500 chunks (strategy-dependent) | How many chunks are sent to the LLM after retrieval and selection. Directly affects context window usage and answer quality. |
 | **Retriever K** | 60-3000 candidates (strategy-dependent) | How many candidates each retriever fetches before fusion/reranking. Higher = better recall but slower. |
@@ -208,7 +208,7 @@ Confidence settings and the judge prompt are defined in
 not directly from a particular configuration module. Each orchestration flow in
 `src/Configuration/Config_Orchestrator.py` sets `confidence_evaluation` (default
 `both` for every shipped flow). The session parameter of the same name overrides
-that default. The chatter settings show a **Confidence** line with this selector:
+that default; `flow` shows it at F53 and F55:
 
 | Mode | Evaluation |
 | --- | --- |
@@ -217,9 +217,8 @@ that default. The chatter settings show a **Confidence** line with this selector
 | `llm` | Answer-only text ratings; never computes or substitutes quality heuristics. |
 | `both` | Separate retrieval diagnostics and answer-only text ratings; no averaging. |
 
-Use `confidence_evaluation=llm` to set the session mode,
-`confidence_evaluation!` to pick, `confidence_evaluation?` to inspect, and
-`confidence_evaluation-` to clear the override and inherit the flow.
+Set the session mode with `confidence_evaluation=llm`, or enter `confidence_evaluation`
+to choose one or return to the flow's default.
 The API accepts `"confidence_evaluation": "llm"` (invalid values return HTTP 400).
 Selecting a flow resets the override, like other flow settings.
 The old `_QUALITY_CONFIDENCE.enabled` and `llm_judge.enabled` switches are removed.
@@ -397,10 +396,11 @@ where they represent different pipeline stages, even when their text is equal.
 
 | **Component** | **Options/Values** | **Purpose** |
 |---------------|-------------------|-------------|
-| **LLM — Generation** | `mistral:7b`, `llama3.1:8b`, any Ollama/vLLM model | Primary language model for answer generation; role selected with `_ACTIVE_LLM` in `Config_Models.py`. |
-| **LLM — Guard** | `llama-guard3:8b` (or any Ollama model) | Separate LLM role for configured safety checks; selected independently via `_ACTIVE_LLM_CHK`. |
-| **LLM — Query Rewrite** | `mistral:7b`, `llama3.1:8b`, etc. | Dedicated role for topic detection and query rewriting, configured via `_ACTIVE_LLM_REWRITE_PROMPT`. Can be a smaller/faster model than the generation LLM. |
-| **Embedder** | `snowflake/snowflake-arctic-embed-l-v2.0` (HuggingFace) | Converts text to dense vectors. Used at indexing time (RAGLoad) and query time (RAGChat). Changing the model requires rebuilding the collection. |
+| **LLM — Generation** | `qwen2_5_14b_instruct` (default), `qwen2_5_7b_instruct`, `mistral`, `llama` | Generates answers; selected with `_ACTIVE_LLM`. |
+| **LLM — Guard** | `llama_guard` (default), `llama`, `mistral`, `qwen2_5_7b_instruct` | Safety checks; selected with `_ACTIVE_LLM_CHK`. |
+| **LLM — Query Rewrite** | `qwen2_5_7b_instruct` (default), `mistral`, `llama` | Topic detection, rewriting and splitting; selected with `_ACTIVE_LLM_REWRITE_PROMPT`. |
+| **LLM — Judge** | `qwen2_5_7b_instruct` (default), `qwen2_5_14b_instruct`, `qwen2_5_1_5b_instruct` | Answer-text review; selected with `_ACTIVE_LLM_JUDGE`, must differ from `_ACTIVE_LLM`. |
+| **Embedder** | `bge_m3` (default), `snowflake` | Converts text to vectors in RAGLoad and RAGChat; selected with `_ACTIVE_EMBED`. Changing it requires rebuilding the collection. |
 | **Cross-Encoder (Reranker)** | `bge_reranker` (default), `mmarco` | Rescores query-chunk candidates. Change `_ACTIVE_CROSS` in `Config_Models.py`; disable per flow with `run_rerank` or per session with `rerank=0`. |
 | **Query Translation** | `argos` / `off` | Normalises non-English user queries to English before retrieval using Argos Translate (`argos`) or disables normalization (`off`). HF/M2M runtime translators were removed. |
 | **Inference Backend** | `ollama` (local) / `vllm` (networked, OpenAI-compatible) | LLM inference provider. Ollama for local single-machine use; vLLM for high-throughput or remote setups. Each uses a `CONNECTION` block for HTTP/HTTPS URLs and TLS options; vLLM also supports `API_KEY`. |
@@ -415,7 +415,7 @@ where they represent different pipeline stages, even when their text is equal.
 |---------------|-------------------|-------------|
 | **Banned Word Algorithms** | `Regex`, `Jaccard`, `BM25`, `KeyBERT`, `Levenshtein` | Multi-algorithm detection pipeline. Regex+Levenshtein catches exact and near-matches; Jaccard uses character n-gram overlap; BM25 uses IR scoring; KeyBERT uses semantic similarity. All run in parallel and a consensus count gates the block decision. |
 | **Banned Word Thresholds** | Per-algorithm: 0.2-1.0 (normalized scores) | Minimum score per algorithm to count as a hit. Example: Regex=1.0 (exact), Jaccard=0.75 (75% n-gram overlap), KeyBERT=0.45 (semantic similarity). |
-| **Detection Config** | `STRICT_DETECT_CONFIG` with per-app pipelines | Per-application detection profiles (RAGLoad, RAGChat, DocClassify) with independent thresholds, algorithm sets, and LLM-check parameters. |
+| **Detection Config** | `STRICT_DETECT_CONFIG` with per-app pipelines | Per-application detection profiles (RAGLoad, RAGChat, RAGChatService, DocClassify) with independent thresholds, algorithm sets, and LLM-check parameters. |
 | **Masking** | `APPLY_MASKING`: True/False | Replaces matches to configured masking patterns. Detection is incomplete, and streaming can emit tokens before final answer checks. |
 | **Required Algorithm Agreement** | `REQUIRED_ALGOS_ABOVE_THRESHOLD`: 2-4 | How many algorithms must agree before a block is triggered. Tune the precision/recall tradeoff for your content domain. |
 | **Stage Check Gates** | `PROMPT_CHECK.Check`, `PIPELINE_CHECK.Check` | Startup validation now honors stage gates. If a stage is `Check=False`, consensus-threshold validation for that stage is skipped. |
@@ -432,7 +432,7 @@ where they represent different pipeline stages, even when their text is equal.
 | **Query Rewriting** | `mode`: "salient_fallback", `topic_confidence_threshold`: 0.5, `TRANSLATION_BACKEND`: argos/off | Selects referent resolution and optional latest-answer rewriting. Also normalises non-English queries to English before retrieval. |
 | **Meta-Descriptor Guard** | List of noun heads: "specifications", "details", "overview", … | Blocks under-specified queries whose root noun phrase is a generic descriptor without an entity anchor. Returns a clarification prompt instead of retrieving arbitrary chunks. |
 | **Multi-Query Expansion** | `enabled`: True, `num_variants`: 3, temperature: 0.5 | Generates N alternate phrasings of the query using the LLM, then merges all retrieval pools. Boosts recall by covering synonyms and domain-specific vocabulary the user didn't type. |
-| **Preferred Language** | NLTK language name (e.g. `"english"`, `"german"`) | Declares the user's preferred response language. Used to route translation and adapt prompts. |
+| **Preferred Language** | `preferred_response_language`: an active language, e.g. `german` | Answer language. Unset follows the question. |
 | **Chat History Storage** | `turns`: 5-10, `prune_batch`: 5 | When the per-chat, file and language entry count exceeds `turns`, the oldest batch is joined into one entry before the next turn. No LLM summarization occurs. |
 | **Chunk Near-Dedup** | `enabled`: True, `threshold`: 0.85 (Jaccard) | Removes near-duplicate chunks from the retrieval pool after RRF fusion and before reranking. Keeps only the higher-ranked copy when chunks share ≥ threshold word-token fraction. |
 | **Answer Grounding** | `min_sentence_tokens`: 5, `min_fragment_len`: 12, `min_overlap_window`: 5 | Controls how strictly answer sentences must overlap with retrieved chunk text to be marked as grounded. Lower values accept shorter fragments; higher values require longer contiguous matches. |
@@ -472,7 +472,7 @@ where they represent different pipeline stages, even when their text is equal.
 
 | **Component** | **Options/Values** | **Purpose** |
 |---------------|-------------------|-------------|
-| **Request Timeout** | `REQUEST_TIMEOUT`: 600 seconds | Maximum wait time for Ollama/OpenAI API responses. Prevents hanging on slow inference or network issues. |
+| **Request Timeout** | `REQUEST_TIMEOUT`: 600 seconds in `_OLLAMA` / `_VLLM` | Maximum wait for a model response. |
 | **JSON Repair** | `TRY_FIX_JSON_LLM_REPLY`: True/False | Attempts to fix malformed JSON from LLM responses by appending missing closing braces. Quick fix for non-strict JSON models. |
 | **Internet Access Toggles** | `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`, `HF_DATASETS_OFFLINE` in Config_Internet_Env | Control Hugging Face Hub access. Offline use also requires local endpoints and models and disabling web search. |
 
@@ -504,12 +504,13 @@ The per-module, individual-field inventory is in [ARCHITECTURE.md: Configuration
 |---------------|----------------|----------------------|-----------|
 | **Version** | `Config_Global.py` | `_VERSION` | Semantic version string shown at startup |
 | **Document Directory** | `Config_Global.py` | `DOC_DIR` | Root folder for documents to index |
+| **Chunkers - Table** | `Config_Load_Chunkers.py` | `_CHUNKERS["TABLE"]` | MAX_CHUNK_TOKENS |
 | **Chunkers - Recursive** | `Config_Load_Chunkers.py` | `_CHUNKERS["RECURSIVE"]` | CHUNK_SIZE, CHUNK_OVERLAP, PRESERVE_NEWLINES |
-| **Chunkers - Semantic** | `Config_Load_Chunkers.py` | `_CHUNKERS["SEMANTIC"]` | MAX_CHUNK_SIZE, BREAKPOINT_PERCENTILE, EMBED_BATCH_SIZE, MIN_SENTENCE_WORDS |
+| **Chunkers - Semantic** | `Config_Load_Chunkers.py` | `_CHUNKERS["SEMANTIC"]` | MAX_CHUNK_SIZE, BREAKPOINT_PERCENTILE, EMBED_BATCH_SIZE, MIN_SENTENCE_WORDS, PRESERVE_NEWLINES |
 | **Chunkers - Heading** | `Config_Load_Chunkers.py` | `_CHUNKERS["HEADING"]` | MAX_CHUNK_SIZE, PRESERVE_NEWLINES, BREADCRUMB_MODE |
-| **Chunkers - Sliding Window** | `Config_Load_Chunkers.py` | `_CHUNKERS["SLIDING_WINDOW"]` | MAX_CHUNK_SIZE, OVERLAP_SENTENCES |
-| **Chunkers - Sentence Window** | `Config_Load_Chunkers.py` | `_CHUNKERS["SENTENCE_WINDOW"]` | MAX_CHUNK_SIZE |
-| **Chunkers - Slide** | `Config_Load_Chunkers.py` | `_CHUNKERS["SLIDE"]` | MAX_CHUNK_SIZE (PowerPoint slides) |
+| **Chunkers - Sliding Window** | `Config_Load_Chunkers.py` | `_CHUNKERS["SLIDING_WINDOW"]` | MAX_CHUNK_SIZE, OVERLAP_SENTENCES, PRESERVE_NEWLINES |
+| **Chunkers - Sentence Window** | `Config_Load_Chunkers.py` | `_CHUNKERS["SENTENCE_WINDOW"]` | MAX_CHUNK_SIZE, PRESERVE_NEWLINES |
+| **Chunkers - Slide** | `Config_Load_Chunkers.py` | `_CHUNKERS["SLIDE"]` | MAX_CHUNK_SIZE, PRESERVE_NEWLINES (PowerPoint slides) |
 | **Chunkers - PDF Page** | `Config_Load_Chunkers.py` | `_CHUNKERS["PDF_PAGE"]` | MAX_CHUNK_SIZE, PRESERVE_NEWLINES, DETECT_PRINTED_LABEL (per-page chunking) |
 | **Active Chunker Config** | `Config_Load_Chunkers.py` | `_ACTIVE_CHUNKER_CONFIG` | "DETAILED" or "FAST" |
 | **Chunker Strategy Routing** | `Config_Load_Chunkers.py` | `_CHUNK_STRATEGY[profile][extension]` | Maps file extensions to chunkers per profile |
@@ -520,7 +521,7 @@ The per-module, individual-field inventory is in [ARCHITECTURE.md: Configuration
 | **Collection Name** | `Config_Load_Retrievers.py` | `COLLECTION` | Active ChromaDB collection name |
 | **Retrieval Stores Keep** | `Config_Load_Retrievers.py` | `RETRIEVAL_STORES_KEEP` | True=preserve, False=wipe on startup |
 | **ChromaDB Retrieval Parameters** | `Config_Load_Retrievers.py` | `_ACTIVE_CHROMA_EMBED_AND_RETRIEVE_PARAMS_CONFIG`, `_CHROMA_EMBED_AND_RETRIEVE_PARAMS` | Selects THOROUGH or COMPACT neighbor counts for indexing and retrieval |
-| **Exclusions Directory** | `Config_Global.py` | `_EXCLUSIONS_DIR` | Location of exclusion CSV files |
+| **Exclusions Directory** | `Config_Global.py` | `_EXCLUSIONS_DIR` | Location of exclusion CSV files; must remain within the project root. Runtime checks guard the directory, CSV, and staging `.tmp` path. The temporary file is deleted only if it still passes the project-root path guard. |
 | **Use Exclusions** | `Config_Global.py` | `USE_EXCLUSIONS` | Enable exclusion file processing |
 | **Load from Classify CSV** | `Config_RAGLoad.py` | `LOAD_FROM_CLASSIFY_CSV` | Filter loading by CSV |
 | **Classify CSV Query** | `Config_RAGLoad.py` | `CLASSIFY_CSV_QUERY` | SQL WHERE clause for CSV filter |
@@ -604,7 +605,7 @@ The per-module, individual-field inventory is in [ARCHITECTURE.md: Configuration
 |---------------|----------------|----------------------|-----------|
 | **Banned Word Detection Config** | `Config_Banned_Detection.py` | `_ACTIVE_DETECTION_CONFIG` | "STRICT_DETECT_CONFIG" (active profile) |
 | **Relevant Detection Results** | `Config_Banned_Detection.py` | `_BANNED_DETECT["SHOW_ONLY_TRIGGERING_RESULTS"]` | Default `True`: show only evidence supporting a complete depth or breadth trigger; set `False` to list all matches. Summary columns with no displayed score show `-/-`. |
-| **Detection Per App** | `Config_Banned_Detection.py` | `_BANNED_DETECT[profile][app]` | Per-app (RAGLoad, RAGChat, DocClassify) settings |
+| **Detection Per App** | `Config_Banned_Detection.py` | `_BANNED_DETECT[profile][app]` | Per-app (RAGLoad, RAGChat, RAGChatService, DocClassify) settings |
 | **Masking** | `Config_Banned_Detection.py` | `_BANNED_DETECT[profile][app]["MASKING"]["APPLY_MASKING"]` | Enable/disable redaction |
 | **Prompt Check Enabled** | `Config_Banned_Detection.py` | `_BANNED_DETECT[profile][app]["PROMPT_CHECK"]["Check"]` | LLM-based safety check toggle |
 | **Pipeline Check Enabled** | `Config_Banned_Detection.py` | `_BANNED_DETECT[profile][app]["PIPELINE_CHECK"]["Check"]` | Pipeline-stage safety check toggle; when `False`, startup skips that stage's consensus-threshold validation |
@@ -703,16 +704,16 @@ configs and are part of the effective configuration surface.
 | `Config_Banned_HumanReview_CSV.py` | `_HUMAN_REVIEW_PREFIX_COLUMNS` | Prefix columns for derived HUMAN_REVIEW CSV schema. |
 | `Config_Banned_HumanReview_CSV.py` | `_HUMAN_REVIEW_ALGO_BASE_COLUMNS` | Base algorithm labels expanded into score/threshold groups. |
 | `Config_Banned_HumanReview_CSV.py` | `_HUMAN_REVIEW_SUFFIX_COLUMNS` | Suffix columns for derived HUMAN_REVIEW CSV schema. |
-| `Config_Banned_Prompts.py` | `_PROMPT_CHECK_CHAT_MISTRAL` | Mistral prompt-check template for chat request compliance review. |
-| `Config_Banned_Prompts.py` | `_PROMPT_CHECK_CLASSIFY_MISTRAL` | Mistral prompt-check template for classification-key compliance review. |
+| `Config_Banned_Prompts.py` | `_PROMPT_CHECK_CHAT_MISTRAL`, `_PROMPT_CHECK_CHAT_LLAMA_GUARD` | Prompt-check templates for chat requests. |
+| `Config_Banned_Prompts.py` | `_PROMPT_CHECK_CLASSIFY_MISTRAL`, `_PROMPT_CHECK_CLASSIFY_LLAMA_GUARD` | Prompt-check templates for classification keys. |
+| `Config_Models.py` | `_DEFAULT_CA_BUNDLE_PATH` | Default CA bundle for HTTPS model connections (`certs/caddy-root.crt`). |
 | `Config_Languages_Catalog.py` | `_LANG_CODE_TO_NAME` | ISO language-code to NLTK language-name mapping. |
 | `Config_Languages_Retrievers.py` | `_SPACY` | Retriever-role spaCy routing config (`BM25`, `GRAPH`, `REGEX`). |
 | `Config_Languages_Retrievers.py` | `_SPACY_MODELS_BY_ACTIVE_LANGUAGE` | Per-active-language spaCy model package map. |
 | `Config_Languages_Normalization.py` | `_WORDNET` | WordNet synonym-expansion controls used by banned-word processing. |
 | `Config_Languages_Normalization.py` | `_LEET_MAP` | Character substitutions for leet-speak normalization. |
 | `Config_Languages_Normalization.py` | `_CONFUSABLES` | Unicode confusable-character normalization map. |
-| `Config_RAGChat_Prompts.py` | `_PROMPT_CHAT_MISTRAL` | Chat prompt alias for mistral role (maps to unified `_PROMPT_CHAT`). |
-| `Config_RAGChat_Prompts.py` | `_PROMPT_CHAT_LLAMA` | Chat prompt alias for llama role (maps to unified `_PROMPT_CHAT`). |
+| `Config_RAGChat_Prompts.py` | `_PROMPT_TOPIC_DETECT_SPLIT_QUESTION`, `_PROMPT_TOPIC_DETECT_REFERENCE_CHECK`, `_PROMPT_TOPIC_DETECT_GROUP_REFERENCE`, `_PROMPT_TOPIC_DETECT_STRICT_LANGUAGE`, `_PROMPT_TOPIC_DETECT_STRICT_ENGLISH` | Notes appended to the topic-detection prompt when they apply. |
 | `Config_RAGChat_Rewrite.py` | `_RERANK_LOW_SCORE_FALLBACK` | Toggle for low-score rerank fallback behavior. |
 | `Config_RAGChat_Strategies.py` | `_ALLOWED_STRATEGIES` | Allow-list of selectable retrieval strategies. |
 | `Config_RAGChat.py` | `_HISTORY_DIRECTORY` | Base directory for chat query/settings history files. |
@@ -745,7 +746,7 @@ _ACTIVE_CHUNK_SELECT_STRATEGY = "NARROW"  # NARROW, WIDE, BALANCED_FILE_CAP, DEF
 
 **Select a flow and adjust retrievers (in-chat):**
 ```text
-orchestrator_flow!     # Choose a flow
+orchestrator_flow      # Choose a flow
 hyde=true              # Enable optional HyDE after selecting the flow
 bm25=false             # Disable BM25 for the session
 hyde_weight=0.5        # Adjust HyDE fusion contribution
@@ -846,7 +847,7 @@ RAG-LCC uses layered configuration modules under `src/Configuration/`. `Config()
 13. **Config_Banned_Prompts.py**
 14. **Config_WebSearch.py**
 15. **Config_Orchestrator.py**
-16. **RAGChat split modules** (`Config_RAGChat.py`, `Config_RAGChat_Strategies.py`, `Config_RAGChat_Prompts.py`, `Config_RAGChat_Rewrite.py`, `Config_KeywordActionSplitter.py`, `Config_RAGChat_Display.py`) when the active app is RAGChat/RAGChatService
+16. **RAGChat split modules** (`Config_RAGChat.py`, `Config_RAGChat_Strategies.py`, `Config_RAGChat_Prompts.py`, `Config_RAGChat_Rewrite.py`, `Config_KeywordActionSplitter.py`, `Config_HyDE.py`, `Config_RAGChat_Display.py`) when the active app is RAGChat/RAGChatService
 17. **App-specific config** — `Config_RAGChat.py`, `Config_RAGLoad.py`, `Config_DocClassify.py`, or `Config_RAGChatService.py` (highest file priority)
 
 `Config_Internet_Env.py` is separate from `Config()` merge order: it sets environment variables for internet access, tracing, and offline toggles.
@@ -858,7 +859,7 @@ RAG-LCC uses layered configuration modules under `src/Configuration/`. `Config()
 - Keys starting with `_` are internal and **cannot** be overridden via CLI arguments.
 - Keys starting with `$` are indirect lookups (the value names another config key); the target must live in the same module.
 - Top-level settings must be **UPPERCASE**.
-- CLI overrides apply **only** to `Config_Global.py`, the **app-specific** config (`Config_RAGChat.py`, `Config_RAGLoad.py`, `Config_DocClassify.py`, or `Config_RAGChatService.py`), and `Config_Load_Retrievers.py` for RAGLoad/RAGChat/RAGChatService. Dict-valued keys are never exposed. All other modules (`Config_Confidence.py`, `Config_Load_Chunkers.py`, `Config_ContextSummarizer.py`, `Config_Grounder.py`, `Config_ConfidenceEvaluator.py`, `Config_Languages*.py`, `Config_Models.py`, `Config_Banned_*.py`, `Config_WebSearch.py`, `Config_Orchestrator.py`, `Config_KeywordActionSplitter.py`, `Config_RAGChat_*.py`, `Config_Internet_Env.py`) are **not** exposed as CLI arguments. The interactive session switch `keyword_action_splitter` is distinct from a startup argument.
+- CLI overrides apply **only** to `Config_Global.py`, the **app-specific** config (`Config_RAGChat.py`, `Config_RAGLoad.py`, `Config_DocClassify.py`, or `Config_RAGChatService.py`), and `Config_Load_Retrievers.py` for RAGLoad/RAGChat/RAGChatService. Dict-valued keys are never exposed. All other modules (`Config_Confidence.py`, `Config_Load_Chunkers.py`, `Config_ContextSummarizer.py`, `Config_Grounder.py`, `Config_ConfidenceEvaluator.py`, `Config_Languages*.py`, `Config_Models.py`, `Config_Banned_*.py`, `Config_WebSearch.py`, `Config_Orchestrator.py`, `Config_KeywordActionSplitter.py`, `Config_HyDE.py`, `Config_RAGChat_*.py`, `Config_Internet_Env.py`) are **not** exposed as CLI arguments. The interactive session switch `keyword_action_splitter` is distinct from a startup argument.
 
 ## 🌐 1. Config_Global.py — Shared Defaults
 
@@ -874,7 +875,7 @@ RAG-LCC uses layered configuration modules under `src/Configuration/`. `Config()
 | Key | Default used in this repository | Purpose |
 | --- | --- | --- |
 | `DOC_DIR` | `<project>/TestDocs` | Root folder for documents to load or classify. Searched recursively (subdirectories are included). |
-| `_EXCLUSIONS_DIR` | `<project>/Exclusions` | Directory for per-collection exclusion CSVs. |
+| `_EXCLUSIONS_DIR` | `<project>/Exclusions` | Directory for per-collection exclusion CSVs. Custom paths must remain within the project root. Exclusions checks the directory and file paths before access, and checks the staging `.tmp` path before writing or deleting it. |
 | `_CHROMA_DB_DIR` | `<project>/chromadb/docs` | ChromaDB persistent storage; defined in `Config_Load_Retrievers.py`. |
 | `TESSERACT_PATH` (env var) | `C:/Program Files/Tesseract-OCR/tesseract.exe\|/usr/bin/tesseract` | OS-aware Tesseract OCR path. Format: `"windows_path\|linux_path"`. The framework automatically selects the appropriate path based on the current platform. Set in `Config_Internet_Env.py`. |
 
@@ -886,12 +887,12 @@ The remaining Ollama-related setting in `Config_Global.py` is:
 
 | Key | Default used in this repository | Purpose |
 | --- | --- | --- |
-| `REQUEST_TIMEOUT` | `600` | Legacy global value; LLM/embedder/reranker calls do **not** read it. The effective timeout is `REQUEST_TIMEOUT` in `_MODELS["ollama"]["_OLLAMA"]` (`120.0`) / `_MODELS["vllm"]["_VLLM"]` (`600.0`), or a per-model `"OLLAMA"`/`"VLLM"` slot. |
+| `REQUEST_TIMEOUT` | `600` | Legacy global value; LLM/embedder/reranker calls do **not** read it. The effective timeout is `REQUEST_TIMEOUT` in `_MODELS["ollama"]["_OLLAMA"]` (`600.0`) / `_MODELS["vllm"]["_VLLM"]` (`600.0`), or a per-model `"OLLAMA"`/`"VLLM"` slot. |
 
 ### 🎫 Token Budget
 
 Token budget settings are now configured **per model role** in `Config_Models.py`.
-Each model entry (`_LLM`, `_LLM_CHK`, `_LLM_REWRITE_PROMPT`) declares its own
+Each model entry (`_LLM`, `_LLM_CHK`, `_LLM_REWRITE_PROMPT`, `_LLM_JUDGE`) declares its own
 `TOKEN_BUDGET_CONTEXT_CAP`, `TOKEN_BUDGET_RESERVED_OUTPUT`, and
 `TOKEN_BUDGET_RESERVED_SYSTEM` values.
 
@@ -906,6 +907,7 @@ corresponding model's specific budget values are used.
 | Main LLM (`_LLM`) | `32768` | `2048` | `1024` | Standard chat/classify responses |
 | Rewrite (`_LLM_REWRITE_PROMPT`) | `32768` | `2048` | `1024` | Query expansion/topic detection |
 | Check (`_LLM_CHK`) | `32768` | `2048` | `1024` | General compliance checks |
+| Judge (`_LLM_JUDGE`) | `32768` | `256` | `1024` | Answer-text ratings |
 | Guard (`llama_guard._LLM_CHK`) | `32768` | `64` | `64` | Short safe/unsafe verdicts |
 
 - **Context Cap**: Hardware limit. If the backend reports a larger context window,
@@ -920,7 +922,7 @@ See `Config_Models.py` for model-specific values.
 | Key | Default used in this repository | Purpose |
 | --- | --- | --- |
 | `RETRIEVAL_STORES_KEEP` | `False` | `True` = preserve existing collection, BM25 index, and graph index on startup. `False` = wipe and recreate. Defined in `Config_Load_Retrievers.py`; applies to `RAGLoad.py` **only**. |
-| `COLLECTION` | `"Test"` | Base name of the active ChromaDB collection. Defined in `Config_Load_Retrievers.py` (or `--collection`). Names are case-sensitive: RAGChat and RAGChatService abort during startup if the configured document collection is missing, before opening the CLI prompt or service listener. After startup, a missing collection produces a recoverable warning for the current turn, without terminating the CLI or service; select an existing collection and retry. Failed lookups never create document collections; RAGLoad retains collection creation. The active embedder is appended (`"Test"` -> `"Test_embedder_bge_m3"` with `_ACTIVE_EMBED = "bge_m3"`); names already ending with `_embedder_<impl>` of any `_EMBED` model (e.g. `"Test_embedder_snowflake"`) are used unchanged. The RAGChat collection picker (`collection!`) and the OpenWebUI model list (`GET /v1/models`) show only collections of the active embedder. |
+| `COLLECTION` | `"Test"` | Base name of the active ChromaDB collection. Defined in `Config_Load_Retrievers.py` (or `--collection`). Names are case-sensitive: RAGChat and RAGChatService abort during startup if the configured document collection is missing, before opening the CLI prompt or service listener. After startup, a missing collection produces a recoverable warning for the current turn, without terminating the CLI or service; select an existing collection and retry. Failed lookups never create document collections; RAGLoad retains collection creation. The active embedder is appended (`"Test"` -> `"Test_embedder_bge_m3"` with `_ACTIVE_EMBED = "bge_m3"`); names already ending with `_embedder_<impl>` of any `_EMBED` model (e.g. `"Test_embedder_snowflake"`) are used unchanged. The RAGChat collection picker (`collection`) and the OpenWebUI model list (`GET /v1/models`) show only collections of the active embedder. |
 
 All collection-defining settings — HNSW neighbour counts, chunker selection,
 chunk sizes, and file-type routing — are grouped under the **COLLECTION SCHEMA**
@@ -946,8 +948,8 @@ _CHROMA_EMBED_AND_RETRIEVE_PARAMS = {
 ```
 
 Chunking strategy, per-file-type routing, and chunker parameters are configured
-via `_ACTIVE_CHUNKER_CONFIG`, `_CHUNK_STRATEGY`, and `_CHUNKERS` in `Config_Load_Chunkers.py`
-section.  `_CHUNKERS.SEMANTIC.MIN_SENTENCE_WORDS` (default **15**) merges
+via `_ACTIVE_CHUNKER_CONFIG`, `_CHUNK_STRATEGY`, and `_CHUNKERS` in `Config_Load_Chunkers.py`.
+`_CHUNKERS.SEMANTIC.MIN_SENTENCE_WORDS` (default **15**) merges
 consecutive short fragments before embedding, which improves retrieval for
 PDF tables and spec sheets. For the full reference and chunker descriptions, see
 [Chunking Architecture in ARCHITECTURE.md](ARCHITECTURE.md#-chunking-architecture).
@@ -1036,15 +1038,31 @@ Re-ingest affected PDFs to update existing picture chunks; enable
 
 A `Pages` field (integer page/slide count) is also attached for PDFs and PPTX decks (`0`, and therefore skipped, for formats without pages such as images). At **load** time, `Config_RAGLoad.py` → `SHOW_EXTRACTED_METADATA` (default `True`) prints the harvested fields for each ingested file in magenta so you can verify extraction.
 
-**Filtering on metadata at query time.** In `RAGChat` the harvested fields double as retrieval filters (applied as an extra ChromaDB `where` condition, and honoured by the BM25 and graph retrievers too):
+#### Filter by metadata
+
+In `RAGChat`, every stored field can limit the search. Enter one of these at the settings prompt:
 
 | Command | Effect |
 | --- | --- |
-| `metadata!` | Opens an interactive picker (`MetadataPicker`) listing every field that actually has a value in the collection, with its distinct values, to select one or more field/value pairs. |
-| `metadata=Field:Value` | Assigns a single filter directly (e.g. `metadata=Author:python-docx`). |
-| `metadata-` | Clears all active metadata filters. |
+| `metadata` | List the fields of the collection with their values. `Enter` opens a field, and `Enter` picks a value. For numbers and dates, pick a condition such as `>=` first. The list also removes one or all filters. |
+| `metadata=Field:Value` | Set a filter directly, such as `metadata=Language:en`. |
+| `metadata=Field>Value` | Compare numbers or dates with `>`, `>=`, `<` or `<=`. |
 
-When any file or metadata filter is active it is printed in turquoise before each query runs.
+- **Common fields:** `Language` (a code such as `en`), `FileType`, `Author`, `DocTitle`, `Pages`, `PageNumber`.
+- **Several filters:** set them one after another. A chunk must match all of them, and a pinned
+  `file` or `path` too. A second value for the same field replaces the first.
+- **Numbers:** `metadata=WordCount>500`, or a range such as `metadata=WordCount>=100 <=500`.
+  In the list, enter a range under **type a value**.
+- **Dates:** enter a year, month, day or time, such as `metadata=DocCreated>=2026-04`. A date covers
+  its whole period: `DocCreated:2026-04-15` is that day, and `>2026-04-15` starts the day after.
+  Time zones are ignored.
+- **Exact match:** other values must match completely, including upper and lower case. If no
+  document matches, RAGChat says so before it answers.
+- **Scope:** filters apply to vector, HyDE, BM25, graph and regex search, but not to web results
+  or `summarize:`. OpenWebUI has no metadata filter.
+- **Reset:** changing the collection or chat name removes all filters.
+
+Active filters are shown at the question prompt.
 
 ### 🔗 Retrieval Stores & Search Modes
 
@@ -1060,7 +1078,7 @@ RAG‑LCC maintains four retrieval stores per collection:
 BM25, graph, and regex indexes are built automatically during `RAGLoad` and loaded on demand during `RAGChat`. When `RETRIEVAL_STORES_KEEP = False` all four local stores are deleted together before a reload.
 
 **Graph index and spaCy**
-The graph retriever uses [spaCy](https://spacy.io/) (`en_core_web_sm`, **MIT license**, © Explosion AI) for named-entity recognition (NER) and noun-phrase extraction. The `en_core_web_sm` model is installed as a separate step (`python src/Scripts/SpacyLanguageModels.py install`); it is not bundled with this project. Running `python src/Scripts/SpacyLanguageModels.py` without arguments shows install status. Entity types and extraction behaviour are configured in `_GRAPH_INDEX` in `Config_Languages_Retrievers.py`.
+The graph retriever uses [spaCy](https://spacy.io/) (`en_core_web_sm`, **MIT license**, © Explosion AI) for named-entity recognition (NER) and noun-phrase extraction. The `en_core_web_sm` model is installed as a separate step (`python src/Scripts/SpacyLanguageModels.py install`); it is not bundled with this project. Running `python src/Scripts/SpacyLanguageModels.py` without arguments shows install status. Settings and defaults of `_GRAPH_INDEX` in `Config_Languages_Retrievers.py`: see [Retrieval Stores](ARCHITECTURE.md#-retrieval-stores).
 
 Language-specific model routing for Graph/Regex retrieval is optional:
 
@@ -1168,6 +1186,7 @@ capping output to a maximum verbosity.
 
 Bare numeric or string `3000` defaults to `le 3000`, selecting levels 3000 and below
 in configuration, chat commands, and API requests without an explicit mode.
+The API takes the mode separately: `"debug_level": 3000, "debug_mode": "ge"`.
 Use explicit `ge 3000` to select levels 3000 and above. Higher-level output can
 include full prompts, chunk text, and raw responses.
 Unconditional debug guards are not affected by the comparison mode.
@@ -1213,8 +1232,7 @@ keys, and nonnegative list indices; missing paths are reported. This output
 can contain user queries, conversation state, and retrieved content and may
 be written to the run log. Enable it only when that disclosure is appropriate.
 
-You can also use the string form when setting the debug level at the interactive prompt
-or via the API `debug_level` field:
+The interactive prompt also accepts the string form:
 
 | String form | Equivalent | Meaning |
 | --- | --- | --- |
@@ -1231,17 +1249,16 @@ primary consumer API — `DebugHelper.check(cfg, level)` (respects `debug_mode`)
 and `DebugHelper.check_session(session, level)` (reads `session.debug_level` and
 `session.debug_mode`). The combined string format is parsed in one place.
 
-`debug_level` and `debug_mode` are also **live-settable** at the `🛠️` chat prompt:
-`debug_level=3000`, `debug_level!` (interactive named-preset picker), `debug_level?`
-(show current), `debug_mode=ge` / `debug_mode=is` / `debug_mode=le`, `debug_mode!`.
-The effective values appear on the `▶ Debug:` line of the `show?` status block.
+`debug_level` and `debug_mode` are also **live-settable** at the settings prompt: enter
+`chat` or the name, or set them directly, such as `debug_level=3000` and `debug_mode=ge`.
 RAGChat settings and queries share one session. Startup debug guards use that
 session's level and mode: the level-4000 configuration dump is hidden with
 `le 3000`, even if global configuration selects `ge 3000`. Startup runs before the
 interactive settings prompt; later changes cannot remove output already printed.
-At the RAGChat settings prompt, `show?` repeats the grouped current values shown
-at startup. `help?` uses the same Chat, Summarize, Retrieval and Orchestration
-hierarchy, but displays command explanations and usage examples instead.
+The values are not printed at startup: `chat` shows collection, pinned file, web search,
+history, summary, display and debug settings, and `flow` those of the flow steps. Both
+change them in place. `help` explains all settings. See
+[Change settings](ORCHESTRATOR.md#change-settings).
 
 - `URL_DEBUG` (`False`) enables `urllib` HTTP debug output.
 - `HF_DEBUG` (`False`) enables Hugging Face debug logging.
@@ -1354,20 +1371,13 @@ _DEFAULT_ALGOS = [
 
 ### 📊 CSV Columns for Human Review
 
-The following keys/columns are included in the CSV produced for human review. Keep this list stable to avoid breaking downstream analysis scripts:
+`_KEYS_FOR_HUMAN_REVIEW_CSV` is empty by default. The columns are then built in this order:
 
-```python
-_KEYS_FOR_HUMAN_REVIEW_CSV = [
-    "Status", "Time", "Stage", "Skip Status", "Skipped Chunks", "Inserted Chunks",
-    "Phrase", "Max Score", "Matched Algos Count", "Algos Matched",
-    "Jaccard", "Score Jaccard", "Threshold Jaccard",
-    "Regex+Levenshtein", "Score Regex+Levenshtein", "Threshold Regex+Levenshtein",
-    "BM25", "Score BM25", "Threshold BM25",
-    "Keybert", "Score Keybert", "Threshold Keybert",
-    "WordCount", "Temperature", "Session", "FilePath", "FileType",
-    "Language", "CreationDate", "Chunk", "FileHash",
-]
-```
+1. `_HUMAN_REVIEW_PREFIX_COLUMNS`: Status, Time, Stage, Skip Status, Skipped Chunks, Inserted Chunks, Phrase, Max Score, Matched Algos Count, Algos Matched
+2. For each `_HUMAN_REVIEW_ALGO_BASE_COLUMNS` entry (Jaccard, Regex+Levenshtein, BM25, Keybert): the name, `Score <name>`, `Threshold <name>`
+3. `_HUMAN_REVIEW_SUFFIX_COLUMNS`: WordCount, Temperature, FilePath, FileType, Language, CreationDate, Chunk, FileHash
+
+A nonempty `_KEYS_FOR_HUMAN_REVIEW_CSV` replaces this list. Changing the columns can break scripts that read the CSV.
 
 ### 🧩 Detection Configuration
 
@@ -1381,7 +1391,7 @@ The top-level container for per-app rules is `_ACTIVE_DETECTION_CONFIG`, which s
 
 #### Per-App Detection Profiles
 
-Each app (RAGLoad, RAGChat, DocClassify) has its own detection profile with:
+Each app (RAGLoad, RAGChat, RAGChatService, DocClassify) has its own detection profile with:
 
 - **MASKING**: Runtime masking toggles
 - **PROMPT_CHECK**: Whether to run prompt-level LLM checks and params
@@ -1394,7 +1404,7 @@ Each app (RAGLoad, RAGChat, DocClassify) has its own detection profile with:
 | `MASKING.APPLY_MASKING` | `True` | If `True`, redact/mask matched spans before storage |
 | `PROMPT_CHECK.Check` | `False` | No LLM prompt-level check during load (content-only) |
 
-##### RAGChat Profile
+##### RAGChat and RAGChatService Profiles
 
 | Key | Value | Purpose |
 | --- | --- | --- |
@@ -1437,17 +1447,15 @@ At startup, configuration guards now validate consensus settings per stage:
 - If a stage has `Check=True`, startup enforces: `REQUIRED_ALGOS_ABOVE_THRESHOLD >= 1`, `REQUIRED_DIFFERENT_ALGOS_HAVE_A_SCORE >= 1`, and enabled algorithms in `ALGOS_TO_PROCESS` are not fewer than either required count.
 - Violations fail fast at startup with remediation guidance.
 
-| Key | RAGLoad (pipeline) | RAGChat (prompt check) | RAGChat (pipeline) | DocClassify (prompt check) | Purpose |
-| --- | --- | --- | --- | --- | --- |
-| `REQUIRED_ALGOS_ABOVE_THRESHOLD` | `3` | `2` | `4` | `4` | How many algos must be above their thresholds to trigger a block |
-| `REQUIRED_DIFFERENT_ALGOS_HAVE_A_SCORE` | `4` | `3` | `4` | `4` | How many different algos must produce a non-zero score |
+| Check | `REQUIRED_ALGOS_ABOVE_THRESHOLD` | `REQUIRED_DIFFERENT_ALGOS_HAVE_A_SCORE` |
+| --- | --- | --- |
+| RAGLoad pipeline | `3` | `4` |
+| RAGChat / RAGChatService prompt check | `2` | `3` |
+| RAGChat / RAGChatService pipeline | `4` | `4` |
+| DocClassify prompt check | `4` | `4` |
+| DocClassify pipeline | `2` | `3` |
 
-**Rationale for different thresholds:**
-
-- **RAGLoad pipeline (3/4)**: Strictest — prevents loading questionable content during ingestion
-- **RAGChat prompt check (2/3)**: Balanced — catches issues at prompt time while maintaining performance
-- **RAGChat pipeline (4/4)**: Strictest — ensures retrieved content is highly reliable
-- **DocClassify prompt check (4/4)**: Strictest — ensures classification prompts are highly reliable
+Lower values flag more content: more violations are caught, with more false positives.
 
 #### Algorithm Thresholds
 
@@ -1521,40 +1529,22 @@ Creates vector representations for semantic search. Used during RAGLoad (once pe
 
 ### 🔄 _LLM/_LLM_CHK Model Combinations
 
-`Config_Models.py` includes configuration entries for the following LLMs. The `_ACTIVE_LLM` and `_ACTIVE_LLM_CHK` variables select which model implementation is used for general LLM queries and compliance checking, respectively. The table below lists all supported combinations:
-
-| `_ACTIVE_LLM` | `_ACTIVE_LLM_CHK` | LLM Model | Compliance Model | Notes |
-| --- | --- | --- | --- | --- |
-| `qwen2_5_7b_instruct` | `llama_guard` | Qwen2.5 7B Instruct | Llama Guard 3 | Default configuration used in this repository. |
-| `qwen2_5_7b_instruct` | `qwen2_5_7b_instruct` | Qwen2.5 7B Instruct | Qwen2.5 7B Instruct | Same model for both roles. |
-| `mistral` | `llama_guard` | Mistral 7B | Llama Guard 3 | General-purpose LLM + dedicated guard model. |
-| `mistral` | `llama` | Mistral 7B | Llama 3.1 8B | General-purpose LLM + Llama as compliance checker. |
-| `mistral` | `mistral` | Mistral 7B | Mistral 7B | Same model for both roles. |
-| `llama` | `llama_guard` | Llama 3.1 8B | Llama Guard 3 | Llama for generation + dedicated guard model. |
-| `llama` | `llama` | Llama 3.1 8B | Llama 3.1 8B | Same model for both roles. |
-| `llama` | `mistral` | Llama 3.1 8B | Mistral 7B | Llama for generation + Mistral as compliance checker. |
+`_ACTIVE_LLM` and `_ACTIVE_LLM_CHK` can be combined freely; the
+[selector table](#-implementation-selectors) lists the allowed values. The default is
+`qwen2_5_14b_instruct` with the dedicated guard model `llama_guard`.
 
 ### _LLM_JUDGE Model
 
-The answer-text judge uses `qwen2.5:14b` with Ollama and the served model name
-`openai/qwen2_5_14b_instruct` with vLLM. Provision the model externally
-(for example, `ollama pull qwen2.5:14b`) and ensure the vLLM endpoint exposes
-that exact served name. The judge call uses its own role's output-token budget
-and `_QUALITY_CONFIDENCE.judge_temperature`. Its context window is resolved
-for the judge model, reduced if the session sets a lower `context_size`.
+| `_ACTIVE_LLM_JUDGE` | Ollama | vLLM | Notes |
+| --- | --- | --- | --- |
+| `qwen2_5_7b_instruct` | `qwen2.5:7b` | `qwen2_5_7b_instruct` | Default. |
+| `qwen2_5_14b_instruct` | `qwen2.5:14b` | `qwen2_5_14b_instruct` | Only if `_ACTIVE_LLM` is another model. |
+| `qwen2_5_1_5b_instruct` | `qwen2.5:1.5b` | `qwen2_5_1_5b_instruct` | For experiments; missed direct contradictions in tests. |
 
-Small models are not suitable judges. With the same prompt, `qwen2.5:1.5b`
-returned identical ratings for clear, self-contradictory, and garbled answers.
-Asked plainly, it did not detect a direct contradiction. `qwen2.5:14b`
-separated those cases correctly. The `qwen2_5_1_5b_instruct` entry
-(`_LLM_JUDGE` only) is kept for experiments and is not recommended.
-
-Qwen2.5-14B-Instruct is licensed under **Apache-2.0**, as confirmed by its
-[official model card](https://huggingface.co/Qwen/Qwen2.5-14B-Instruct).
-The model entry points to the
-[upstream license text](https://huggingface.co/Qwen/Qwen2.5-14B-Instruct/resolve/main/LICENSE)
-for the existing license approval step in RAGChat and RAGChatService.
-Consent is not granted automatically.
+Provision the model on the active endpoint. The judge must differ from `_ACTIVE_LLM`, has
+its own token budget and uses `_QUALITY_CONFIDENCE.judge_temperature`. A lower session
+`context_size` also applies to it. All three models are Apache-2.0 and need the usual
+license consent.
 
 ### ✏️ _LLM_REWRITE_PROMPT Model Options
 
@@ -1566,7 +1556,7 @@ The `_ACTIVE_LLM_REWRITE_PROMPT` selector chooses which model rewrites follow-up
 | `mistral` | Mistral 7B | Apache-2.0. |
 | `llama` | Llama 3.1 8B | Available alternative. Follows multi-rule instructions reliably. |
 
-The rewrite LLM can be freely combined with any `_ACTIVE_LLM` / `_ACTIVE_LLM_CHK` combination from the table above.
+The rewrite LLM can be combined with any `_ACTIVE_LLM` / `_ACTIVE_LLM_CHK`.
 
 > **Note:** `llama_guard` is only valid for `_ACTIVE_LLM_CHK` — it is a dedicated safety model and cannot serve the `_ACTIVE_LLM` (generation) role. For details on the model selector mechanism, see [Model Implementation Selectors in ARCHITECTURE.md](ARCHITECTURE.md#-model-implementation-selectors).
 >
@@ -1612,7 +1602,7 @@ Generates responses (RAGChat) or classification labels (DocClassify). Runs local
 },
 ```
 
-To switch models, change the `_ACTIVE_LLM` selector variable in `Config_Models.py` (e.g. `_ACTIVE_LLM = "llama"` resolves to `_MODELS["llama"]["_LLM"]` for Llama 3.1 8B). See the [_LLM/_LLM_CHK Model Combinations](#-_llm_llm_chk-model-combinations) table above for all supported values.
+To switch models, change the `_ACTIVE_LLM` selector variable in `Config_Models.py` (e.g. `_ACTIVE_LLM = "llama"` resolves to `_MODELS["llama"]["_LLM"]` for Llama 3.1 8B). See the [selector table](#-implementation-selectors) for all values.
 
 **Provider slots.** Model settings that differ between Ollama and vLLM live in the nested `"OLLAMA"` and `"VLLM"` dicts of a role entry. Model-specific values always supersede the global ones: first the model's slot for the active `_ACTIVE_ENDPOINT`, then the model's role-level keys, then the generic endpoint entry (`_OLLAMA`, `_VLLM`) and globals such as `_HF_API_KEY`. For example, `"OLLAMA": {"HF_API_KEY": "hf_..."}` in the `_LLM_REWRITE_PROMPT` entry of `llama` uses that key for this model only while Ollama is active. With `_ACTIVE_ENDPOINT = "vllm"` the entry above resolves to `MODEL = "mistral_7b"`; adding e.g. `"REQUEST_TIMEOUT": 300.0` to its `"VLLM"` slot overrides the endpoint timeout for this model only. Per-model connection overrides use a complete `"CONNECTION"` block in the provider slot, replacing the provider's whole connection block atomically so a model cannot mix its URL with another TLS mode. A partial override such as `"VLLM": {"CONNECTION": {"HTTP": {"BASE_URL": "http://host/..."}}}` does not inherit the provider's `USE_TLS`, HTTPS URL, certificate setting, or CA bundle path; it fails configuration validation. When HTTPS certificate checking is enabled, include an existing `HTTPS.CA_BUNDLE_PATH` PEM bundle in that complete block. Embedder and cross-encoder entries work the same way: the role-level `MODEL` is the Hugging Face id (used for local loading and the tokenizer), `"VLLM": {"MODEL": "snowflake-embedder"}` is the alias served by vLLM/LiteLLM. They share the `_VLLM` connection by default; without an own `"CONNECTION"` block in their `"VLLM"` slot they use the provider's configured server root. Cross-encoders also set `"API_STYLE"` (`"rerank"` or `"score"`) in that slot.
 
@@ -1652,7 +1642,7 @@ history/resolution, or a context mismatch prevents inheritance.
 
 ### 🛡️ Compliance-Check LLM (`_MODELS["llama_guard"]["_LLM_CHK"]`)
 
-A separate LLM used to validate prompts and outputs against compliance rules. Defaults to Llama Guard 3. The impl key is selected by `_ACTIVE_LLM_CHK = "llama_guard"` (default used in this repository), `_ACTIVE_LLM_CHK = "llama"`, or `_ACTIVE_LLM_CHK = "mistral"`.
+A separate LLM used to validate prompts and outputs against compliance rules. Defaults to Llama Guard 3. The impl key is selected by `_ACTIVE_LLM_CHK`: `llama_guard` (default), `llama`, `mistral`, or `qwen2_5_7b_instruct`.
 
 ```python
 "llama_guard": {
@@ -1795,6 +1785,7 @@ private keys in a repository.
 | `PROVIDER` | `"vllm"` | Provider identifier. |
 | `API_KEY` | `""` (set your LiteLLM/vLLM key) | Bearer key for the server; shared by LLM, embedder and cross-encoder calls. |
 | `REQUEST_TIMEOUT` | `600.0` | Seconds per request (per-model `"VLLM"` slot may override). |
+| `BATCH_SIZE` | not set (`64`) | Optional. Texts per embedding or reranking request. |
 | `MODEL_LICENSES_NOTE` | `"Model licenses depend on the served checkpoint."` | Informational note shown with provider license. |
 
 Set `_ACTIVE_ENDPOINT = "vllm"` to switch to vLLM and make sure the selected models (`"VLLM": {"MODEL": ...}` of the active LLM, embedder and cross-encoder entries) are available on that endpoint.
@@ -1864,7 +1855,7 @@ Controls the optional internet retrieval leg added to the RRF pipeline at query 
 | `max_query_length` | `500` | Queries longer than this are truncated before sending. |
 | `block_on_injection` | `True` | Block queries that match prompt-injection / attack patterns. |
 | `default_web_weight` | `0.5` | Default RRF weight for web results relative to local retrievers (Vector/BM25/Graph = 1.0). `0.5` means every local result naturally outranks any web result; raise to `1.0+` for equal or higher web influence. Overridable per-session with `web_weight=<value>`. |
-| `bm25_pre_filter` | `0.10` | Minimum BM25 score (against the query) a web result must reach to survive before entering the rerank pool. `0.0` = disabled (all results pass). Typical useful range: `0.05–0.30`. Only active when `retrieve_mode` includes web results (`web_search=True` or `retrieve_mode=WEB`). |
+| `bm25_pre_filter` | `0.10` | Minimum BM25 score (against the query) a web result must reach to survive before entering the rerank pool. `0.0` = disabled (all results pass). Typical useful range: `0.05–0.30`. Only active for `web_search=local_and_web` or `web_only`. |
 | `cosine_pre_filter` | `0.30` | Minimum cosine similarity (query embedding vs. snippet embedding) a web result must reach to survive. `0.0` = disabled. Runs after `bm25_pre_filter` when both are set. Typical useful range: `0.20–0.50`. Requires the embedding model to be loaded (always true in RAGChat). |
 | `rerank_threshold` | `0.50` | Minimum `sigmoid(raw_rerank_score)` probability for web chunks to survive post-rerank filtering. `0.50` = neutral (sigmoid(0) = 50 % relevance probability) — the `cosine_pre_filter` (`0.30`) is the primary admission gate so this default is intentionally permissive. Lower toward `0.0` to keep weak-scoring web results; raise toward `1.0` for stricter filtering. |
 
@@ -1878,28 +1869,19 @@ Additive-only extensions to the baseline WebSearchFilter entity catalogue and th
 | `entity_categories_extra` | `dict[str, dict]` | Add entirely new entity categories (may NOT shadow baseline category names). Each category has `weight` (int) and `entities` (list[str]). |
 | `threshold_overrides` | `dict[str, int]` | May only LOWER (tighten) the baseline refuse/warn thresholds; higher values are silently ignored. |
 
-**Example:**
+The shipped configuration contains one demo category, `demo_watchlist` (weight `70`, entity
+`zeta-9`). It blocks only that made-up name. Example:
 
 ```python
 WEB_SEARCH_INTENT_EXTENSIONS = {
-    "entity_extensions": {
-        # "illicit_substances": ["new_scheduled_compound"],
-    },
-    "entity_categories_extra": {
-        # "demo_watchlist": {"weight": 70, "entities": ["zeta-9"]},
-    },
-    "threshold_overrides": {
-        # "refuse": 45,  # stricter than baseline 60
-        # "warn":   20,  # stricter than baseline 30
-    },
+    "entity_extensions": {"illicit_substances": ["new_scheduled_compound"]},
+    "entity_categories_extra": {"demo_watchlist": {"weight": 70, "entities": ["zeta-9"]}},
+    "threshold_overrides": {"refuse": 45, "warn": 20},  # baseline: 60 / 30
 }
 ```
 
-**Notes:**
-
-- Uncomment and populate entries as needed for your deployment.
-- Remove before production deployment (demo categories are fictional).
-- See `src/Compliance/WebSearchFilter.py` for baseline entity categories and thresholds.
+Baseline categories and thresholds: `src/Retrievers/WebSearchFilter.py`. After editing, run
+`python src/Scripts/RecalcConfigHashes.py`.
 
 ## 💬 3. Config_RAGChat.py — Retrieval and Response
 
@@ -1924,8 +1906,7 @@ Each strategy is a complete parameter set defined in `_STRATEGIES` (see [Strateg
 | WIDE | 60 | 160 | 0.50 | 14 366 | 20 | Exploratory, high recall |
 | ULTRA_WIDE | 1 500 | 3 000 | 0.45 | 14 366 | 0 | Broad diagnostic retrieval; no coverage guarantee |
 
-The CLI warns immediately after `strategy!` selection (also for `strategy=...`
-and `strategy*preset`) when the estimated retrieved text exceeds the effective
+The CLI warns immediately after a strategy is selected when the estimated retrieved text exceeds the effective
 model window after system/output reserves. Calculation uses the **active session**
 `final_chunks_to_llm` (`context_chunks`), not the preset value or candidate
 `retriever_k` (`fetch_k`). Changing `context_chunks` or `context_size` rechecks it.
@@ -2098,7 +2079,7 @@ Side-by-side flow slot check (configuration slot vs runtime field):
 | `use_keyword_action_splitter` | `enable_keyword_action_splitter` | Decomposition before retrieval gates; session `keyword_action_splitter` / API `enable_keyword_action_splitter` overrides it. Successful splitting uses the resolved subject for local retrieval and suppresses MultiQuery. |
 | `use_pronoun_substitution` | `enable_pronoun_substitution` | Enables pronoun/coreference substitution in rewrite stage. |
 | `run_vector` | `enable_vector_retriever` | Gates vector retriever stage. |
-| `run_hyde` | `enable_hyde_retriever` | Optional hypothetical-document vector search; defaults to `False` in every shipped flow and when omitted. Session: `hyde!`, `hyde=true`, or `hyde=false`. |
+| `run_hyde` | `enable_hyde_retriever` | Optional hypothetical-document vector search; enabled in `MONSTER`, `False` in other shipped flows and when omitted. Session: `hyde=true` or `hyde=false`. |
 | `run_bm25` | `enable_bm25_retriever` | Gates BM25 retriever stage. |
 | `run_graph` | `enable_graph_retriever` | Gates graph retriever stage. |
 | `run_regex` | `enable_regex_retriever` | Gates regex retriever stage. |
@@ -2115,13 +2096,12 @@ Side-by-side contradiction checks (flow intent vs CLI/session knobs):
 | `run_low_score_fallback`, `run_low_recall_rescue` | dependent on the resolved `rerank` state and their own switches | `cli_knob=rerank=0` when rerank is disabled in session CLI |
 | `run_grounding` | `mark_text=false` | `cli_knob=mark_text=false` |
 
-Local/web stage execution is not flow-profile controlled. It is derived from
-`web_search` (`local_only` / `local_and_web` / `web_only`) plus any
-`retrieve_mode=WEB` override.
+`web_search` (`local_only` / `local_and_web` / `web_only`), not the flow, decides whether
+local and web stages run.
 
 `rerank` is the only session/API rerank control (`true`/`false` or `1`/`0`).
 Unset inherits `run_rerank`; a supplied override replaces the flow default,
-including enabling a flow whose default is off. CLI `rerank-` restores inheritance.
+including enabling a flow whose default is off. Restoring the default of `rerank` inherits the flow again.
 The former `rerank_stage` / `enable_rerank` names are no longer supported;
 API requests containing either name return HTTP 400. Flow selection resets
 the rerank control to that flow's default.
@@ -2136,7 +2116,7 @@ and still passes through normal strategy ranking and caps.
 
 Flow selection reapplies defaults but preserves an explicit `query_rewrite`
 mode (`salient`, `salient_fallback`, `last_answer`, `off`), including its rewrite
-enable/disable state. Clear it with `query_rewrite-` before selecting the flow
+enable/disable state. Restore its default before selecting the flow
 to restore the flow's rewrite baseline.
 
 > See [Chat Context](ARCHITECTURE.md#-chat-context) in the architecture guide
@@ -2250,17 +2230,20 @@ are re-parsed. Invalid or stale annotations are reported and the
 original eligible turn is re-parsed. Metadata and debug traces can contain
 conversation content; protect them like chat history.
 
-Under **Chat settings → Query Rewrite**, use `query_rewrite!` to choose
-**Salient referents only**, **Salient referents + latest-answer fallback**,
-**No query rewrite**, or **Latest-answer rewrite only**. Direct values are
+`preferred_response_language=german` sets the answer language for the session;
+its default follows the language of the question. The
+choices come from the active languages.
+
+Enter `query_rewrite` (flow steps F03, F06 and F07) to choose `salient`,
+`salient_fallback`, `last_answer` or `off`. Direct values are
 `query_rewrite=salient`, `salient_fallback`, `off`, or `last_answer`.
 `query_rewrite=true` enables the configured mode (or `salient_fallback` when
 the configured mode is `off`);
 `query_rewrite=false` disables both paths. The flow's rewrite switch applies
 unless overridden for the session.
 
-Under **Chat settings → Referent Resolution**, set
-`referent_confidence_threshold=0.75` and `referent_ambiguity_margin=0.05`.
+At flow step F03, set `referent_confidence_threshold=0.75` and
+`referent_ambiguity_margin=0.05`.
 Each also supports `!` to edit, `?` to show the effective value, and `-` to
 clear the override and inherit configuration again. Overrides persist between
 turns, do not change global configuration, and accept finite numbers from 0 to 1.
@@ -2297,7 +2280,7 @@ _MULTI_QUERY: dict[str, Any] = {
 | `LLM_PARAM.num_predict` | `256` | Max output tokens for the expansion call (the response is a compact JSON array). |
 | `LLM_PARAM.streaming` | `False` | Must be `False` — the JSON response must be parsed in full. |
 
-The prompt template for the expansion call is `PROMPT_QUERY_EXPAND`, configured in `Config_Models.py` under both `mistral._LLM_REWRITE_PROMPT` and `llama._LLM_REWRITE_PROMPT`:
+The prompt template for the expansion call is `PROMPT_QUERY_EXPAND`, configured in every `_LLM_REWRITE_PROMPT` entry of `Config_Models.py`:
 
 ```python
 "PROMPT_QUERY_EXPAND": "_PROMPT_QUERY_EXPAND",
@@ -2328,6 +2311,7 @@ _CHUNK_DEDUP: dict[str, Any] = {
 | --- | --- | --- |
 | `enabled` | `True` | Enable chunk deduplication. When `False`, the full candidate pool is passed to the cross-encoder unchanged. |
 | `threshold` | `0.85` | Jaccard similarity threshold (token-level, on lowercased word tokens). Chunks with similarity ≥ `threshold` to an already-kept chunk are discarded. `1.0` removes only exact duplicates; `0.7` removes near-paraphrases. |
+| `include_web_chunks` | `True` | Also remove near-duplicate web chunks. |
 
 Deduplication runs **after** RRF fusion and **before** cross-encoder reranking.  The highest-ranked chunk (lowest RRF rank, i.e. best retrieval position) is always retained; later candidates that are near-duplicates of it are dropped.  This reduces the number of chunks the cross-encoder must score and prevents the LLM from receiving the same passage multiple times.
 
@@ -2335,21 +2319,22 @@ When at least one chunk is removed, a log entry is written at level `"I"` with t
 
 See [Near-duplicate chunk removal in ARCHITECTURE.md](ARCHITECTURE.md#selection-flow-all-strategies) for the full pipeline description.
 
-### ⚠️ Web Search — Admin Knobs
+### 🚨 Web Search — Admin Knobs
 
 | Key | Location | Default | Purpose |
 | --- | --- | --- | --- |
-| `WEB_SEARCH_MODE` (environment variable) | `Config_Internet_Env.py` | `"0"` in deployment; development settings may differ | **Master switch.** Controls whether web search is permitted. Overrides all other web-search settings, including `_OPENWEB_UI_WEBSEARCH`. Values: `"0"` — web search disabled; `"1"` — internet search enabled (user queries may be sent to DuckDuckGo). Review `LEGAL.md § Web Search` and `SECURITY.md`. |
+| `WEB_SEARCH_MODE` (environment variable) | `Config_Internet_Env.py` | `"1"`; `"0"` in deployment | **Master switch.** Controls whether web search is permitted. Overrides all other web-search settings, including `_OPENWEB_UI_WEBSEARCH`. Values: `"0"` — web search disabled; `"1"` — internet search enabled (user queries may be sent to DuckDuckGo). Review `LEGAL.md § Web Search` and `SECURITY.md`. |
 | `_QUERY_LOG` | `Config_RAGChat.py` / `Config_RAGChatService.py` | `logs/RAGChat/queries.log` | Append-only audit log written for every web search attempt, including blocked ones. Each app writes to its own log subdirectory. Set to `""` to disable logging. |
 | `_INTENT_FILTER_LOG` | `Config_RAGChat.py` / `Config_RAGChatService.py` | `logs/RAGChat/intent_filter.log` | Append-only log for `WebSearchFilter` intent-classifier decisions (ALLOW, BLOCK, ESCALATE). Written for both web and local queries. Each app writes to its own log subdirectory. Set to `""` to disable. |
 
-The per-session knobs (`web_search`, `web_weight`, `web_fetch_k`, `fetch_page_content`) control web retrieval for the active session:
+These settings control web retrieval for the active session:
 
 | Switch | Values | Effect |
 | --- | --- | --- |
 | `web_search` | `'local_only'` / `'local_and_web'` / `'web_only'` | `local_only` — local indexes only (default). `local_and_web` — DuckDuckGo + local retrieval. `web_only` — skip local indexes entirely. Requires `WEB_SEARCH_MODE = "1"`. Session-persistent. |
 | `web_weight` | `None` (config default) / float | RRF weight for web results relative to local retrievers (Vector/BM25/Graph = 1.0). Default `0.5` — every local result naturally outranks any web result. Set to `1.0` for equal influence. Pre-set per strategy via `web_weight` in `_STRATEGIES`. |
 | `web_fetch_k` | `None` (use `_WEB_SEARCH.max_results`) / integer `>= 1` | Override web documents fetched for this session/request. When unset, runtime uses `_WEB_SEARCH.max_results` (default `10`). |
+| `web_rerank_threshold` | `None` (use `_WEB_SEARCH.rerank_threshold`) / float | Minimum reranker score for web chunks. |
 | `fetch_page_content` | `'snippets only'` / `'fetch pages'` | `'snippets only'` uses only the DuckDuckGo snippet. `'fetch pages'` fetches the full page body via `httpx` — richer context at higher latency. In both modes the original snippet is kept in `metadata["snippet"]` for cross-encoder scoring; the full page (when fetched) goes only to the LLM prompt. Session-persistent. |
 
 RAGChat and RAGChatService show a local-only notice in answers when web search
@@ -2357,11 +2342,8 @@ is off. If the administrator's master switch disables web search, the
 administrator-disabled notice is shown instead. Web-enabled answers retain the
 service's internet-access warning.
 
-The status line `▶ Web:` in the chat console shows the current state:
-
-```text
-▶ Web:  web_search='local_only'  web_weight=None  web_fetch_k=10  fetch_page_content='snippets only'
-```
+`chat` shows `web_search`; `flow` shows all of these at F34 (`web_search`, `web_fetch_k`, `fetch_page_content`), F42
+(`web_weight`) and F45 (`web_rerank_threshold`).
 
 #### Topic (context) switch
 
@@ -2380,9 +2362,9 @@ See [ARCHITECTURE.md § Query Rewrite](ARCHITECTURE.md#query-rewrite-coreference
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `_OPENWEB_UI_WEBSEARCH` | `False` in deployment; development settings may differ | Default web-search state for new OpenWebUI sessions. `WEB_SEARCH_MODE` is the **master switch** and overrides this knob: when `WEB_SEARCH_MODE = "0"`, web queries are blocked regardless of this value; when `WEB_SEARCH_MODE = "1"`, `True` auto-enables web search for requests that do not pass an explicit `web_search` parameter. A startup warning is printed at **RAGChatService** startup when this is `True` but the master switch is not `"1"`. |
+| `_OPENWEB_UI_WEBSEARCH` | `True`; `False` in deployment | Default web-search state for new OpenWebUI sessions. `WEB_SEARCH_MODE` is the **master switch** and overrides this knob: when `WEB_SEARCH_MODE = "0"`, web queries are blocked regardless of this value; when `WEB_SEARCH_MODE = "1"`, `True` auto-enables web search for requests that do not pass an explicit `web_search` parameter. A startup warning is printed at **RAGChatService** startup when this is `True` but the master switch is not `"1"`. |
 
-### �️ Visual Markers (`mark_text`)
+### 🎯 Visual Markers (`mark_text`)
 
 When `mark_text` is enabled, RAG-LCC can prepare highlighted copies of local
 source documents in memory. When available, grounded links appear before the
@@ -2395,9 +2377,8 @@ files; see [Visual Markers](ARCHITECTURE.md#-visual-markers).
 #### Per-session toggle
 
 ```text
-🛠️  > mark_text=true     # enable for this session
-🛠️  > mark_text=false    # disable
-🛠️  > mark_text?         # show current value
+🛠️  Settings> mark_text=true     # enable for this session
+🛠️  Settings> mark_text=false    # disable
 ```
 
 #### Highlight colours
@@ -2655,9 +2636,10 @@ ANSWER_DISPLAY = {
 light gray text, without terminal capability detection. The answer body and
 confidence/diagnostics section use the same background.
 
-Set either key to `""` to disable that colour component.
+Set either key to `""` or `None` to disable that colour. An optional `body_bg` sets a separate
+background for the answer body.
 
-### �💾 Chat and Settings History
+### 💾 Chat and Settings History
 
 Chat and settings history are stored in the `history/` directory. The fallback chat identifier is `_DEFAULT_CHAT_NAME = "MyFirstChat"`. Two history files are created:
 
@@ -2666,12 +2648,41 @@ Chat and settings history are stored in the `history/` directory. The fallback c
 
 ## 📝 3c. Config_ContextSummarizer.py — Document Summarization
 
-Used by `ContextSummarizer` (`src/Chat/ContextSummarizer.py`) for map-reduce document summaries.
-Start a summary with `summarize:` or its alias `summary:`, optionally followed
-by an indexed filename or full path. In CLI session settings, use
-`summary_length=long`, `summary_temperature=0.3`, or `chunk_overlap=5`;
-OpenWebUI accepts API fields of the same names in Advanced Parameters.
-See [document selection and examples](HANDS_ON_TOUR.md#summarize-an-indexed-document).
+`summarize:` (alias `summary:`, in RAGChat also `s:`) summarizes one indexed document. It reads
+**all** chunks of the document; top-k, thresholds, reranking, web search and metadata filters
+do not apply. Reload the document if its index is incomplete or outdated.
+
+### Select the document
+
+| Input | RAGChat | OpenWebUI |
+| --- | --- | --- |
+| `summarize: name or path` | Uses this document once; the pinned file stays | Same |
+| `summarize:` with a pinned `file` or `path` | Uses the pinned file | Same; set `file` or `path` in Advanced Parameters |
+| `summarize:` without a pin | Lists all files in the collection, those used in this session first; your choice is pinned | Uses the sources of earlier answers; with several, reply with a number or `cancel` |
+
+- Quotes around a name with spaces are optional.
+- If several files have the same name, enter the full path. Another folder is never used instead.
+- In OpenWebUI, set only one of `file` and `path`. They also limit normal questions, and must be
+  sent with every request.
+- With chat context on, the summary becomes part of the conversation.
+
+### Set the length
+
+`summary_length`, `summary_temperature` and `chunk_overlap` are session settings in `chat`, and
+API fields of the same names in OpenWebUI. The word limits below are instructions to the model,
+not guarantees.
+
+### How it works
+
+- Long documents are summarized in batches, whose summaries are then combined. A progress bar
+  shows each pass.
+- Batch sizes follow the model's context size. Tokens are estimated from the UTF-8 length, so
+  batches can be smaller than necessary, but no text is cut off.
+- The question check is skipped. The summary still passes the answer compliance check, grounding
+  and the confidence evaluation. An unsupported summary is replaced with a no-evidence message.
+- By default, only supporting passages are highlighted. See `_GROUNDING_MARKING.summary_support_only`
+  in [passage marking](#summary-context-chunk-ids-and-passage-marking).
+
 If a structured summary is invalid, its error retains the parsing or schema
 failure. Incomplete output due to the output-token limit is one possible cause,
 not a confirmed diagnosis. Try `summary_length=short`; if the problem persists,
@@ -2710,6 +2721,7 @@ This is the simplest app-specific config:
 | `_CLASSIFICATION_KEYS` | `["Status", "Time", "Stage", ...]` | Columns written to the compliance CSV during ingestion. |
 | `_KEY_BERT.TOP_N_FIRST` | `100` | Keywords from the first KeyBERT pass. |
 | `_KEY_BERT.TOP_N_SECOND` | `60` | Keywords from the second KeyBERT pass. |
+| `SHOW_EXTRACTED_METADATA` | `True` | Print the metadata found in each file. |
 
 ### 🔍 Classify‑then‑Load
 
@@ -2717,19 +2729,19 @@ When a classify CSV path is provided, `RAGLoad` reads the classification CSV pro
 
 | Key | Default used in this repository | Purpose |
 | --- | --- | --- |
-| `LOAD_FROM_CLASSIFY_CSV` | `""` | Path to a `DocClassify` CSV. Accepts a filename (resolved relative to the `logs/` directory) or an absolute path. When non-empty, only documents listed in the CSV are ingested. |
+| `LOAD_FROM_CLASSIFY_CSV` | `""` | Path to a `DocClassify` CSV. Absolute, or relative to the current directory. `DocClassify` writes to `logs/DocClassify/`. When non-empty, only documents listed in the CSV are ingested. |
 | `CLASSIFY_CSV_QUERY` | `""` | Optional SQL WHERE clause applied to the loaded CSV rows. The CSV is loaded into an in-memory SQLite table; only rows satisfying the expression are included. Supports `LIKE`, `AND`, `OR`, `NOT LIKE`, `=`, `!=`, `IN`, etc. Example: `"Mammal LIKE '%Yes%' AND Language = 'English'"`. |
 
 CLI example:
 
 ```bash
-python src/Apps/RAGLoad.py --load-from-classify-csv DocClassify_OK_20260317_111105.csv
+python src/Apps/RAGLoad.py --load-from-classify-csv logs/DocClassify/DocClassify_OK_20260317_111105.csv
 ```
 
 With a query filter:
 
 ```bash
-python src/Apps/RAGLoad.py --load-from-classify-csv DocClassify_OK_20260317_111105.csv --classify-csv-query "Mammal LIKE '%Yes%'"
+python src/Apps/RAGLoad.py --load-from-classify-csv logs/DocClassify/DocClassify_OK_20260317_111105.csv --classify-csv-query "Mammal LIKE '%Yes%'"
 ```
 
 When the classify‑then‑load filter is active, exclusion checks (`USE_EXCLUSIONS`) are bypassed because `DocClassify` already evaluated exclusions during its run.
@@ -2854,21 +2866,21 @@ _YOUR_CLASSIFICATION_KEYS = [
 
 `_CLASSIFICATION_KEYS` is the full column list written to CSV and includes both system columns (`Status`, `Time`, `FilePath`, etc.) and the user-defined keys above.
 
-`CLASSIFICATION_WORD_CNT` is automatically derived from `len(_YOUR_CLASSIFICATION_KEYS)`. `SUMMARY_SENTENCE_CNT` default used in this repositoy is `10`.
+`CLASSIFICATION_WORD_CNT` is automatically derived from `len(_YOUR_CLASSIFICATION_KEYS)`. `SUMMARY_SENTENCE_CNT` default used in this repository is `10`.
 
 `REVERSE_STEMMING = True` post-processes classification values to replace stems with their most matching original surface word.
 
-### � Character Replacement Mapping
+### 🔁 Character Replacement Mapping
 
 | Key | Default used in this repository | Purpose |
 | --- | --- | --- |
 | `_UNWANTED_CHAR_MAP` | `{"ß": "ss"}` | Map of characters to replace in extracted text to normalize tokens. Used before KeyBERT extraction and classification. |
 
-### �📝 Prompt Templates
+### 📝 Prompt Templates
 
 Two prompt templates are included — `_PROMPT_CLASSIFY_MISTRAL` and `_PROMPT_CLASSIFY_LLAMA`. Both instruct the LLM to return a single JSON object with the keys listed in `_YOUR_CLASSIFICATION_KEYS`. Edit the prompt text and key list together to add or remove classification fields.
 
-For a hands-on example, see [Change classification prompts in HANDS_ON_TOUR.md](HANDS_ON_TOUR.md#step-e-change-classification-prompts-where-to-look).
+The compliance check for classification uses `_PROMPT_CHECK_CLASSIFY_MISTRAL` or `_PROMPT_CHECK_CLASSIFY_LLAMA_GUARD` in `Config_Banned_Prompts.py`.
 
 ## 💬 4. Config_RAGChatService.py — HTTP Service Configuration
 
@@ -2892,18 +2904,71 @@ For a hands-on example, see [Change classification prompts in HANDS_ON_TOUR.md](
 
 ### 📨 Per-request Session Fields
 
-`ChatCompletionRequest` (`src/Api/ChatCompletionHandler.py`) accepts these optional fields in addition to the strategy/retrieval knobs; invalid values return **HTTP 400**:
+RAGChat commands and API fields change the same session settings. Enter a name to open the
+setting, or `name=value` to set it. Invalid API values return HTTP 400 or 422.
 
-| Field | Validation | Effect |
+| Command | API field | Default |
 | --- | --- | --- |
-| `file` | Filename only (no directory part, no NUL, not `.`/`..`); surrounding quotes stripped | Restricts retrieval to that file name (`session.file_name`) |
-| `path` | Full document path (no NUL, not `.`/`..`) | Restricts retrieval to that document path (`session.file_path`) |
-| `enable_keyword_action_splitter` | Optional JSON boolean | Overrides the flow's split-query switch for this request; no effect on the dedicated `summarize:` / `summary:` path |
-| `summary_length` | `short`, `medium`, `long`, `very_long` (`ContextSummarizer.validate_setting`) | Overrides `SUMMARY_LENGTH` for the session |
-| `summary_temperature` | Float `0.0`–`1.0` | Overrides `SUMMARY_TEMPERATURE` |
-| `chunk_overlap` | Non-negative integer | Overrides `CHUNK_OVERLAP` |
+| `collection` | `model` | `COLLECTION` |
+| `chat_name` | `chat_name`, else `chat_id` | `_DEFAULT_CHAT_NAME` |
+| `file`, `path` | same; only one of them | — |
+| `metadata` | — | — |
+| `strategy` | same | `_ACTIVE_CHUNK_SELECT_STRATEGY` |
+| `orchestrator_flow` | same | `_DEFAULT_ORCHESTRATION_FLOW` |
+| `fetch_k` | same or `retriever_k` | strategy `retriever_k` |
+| `context_chunks` | same or `final_chunks_to_llm` | strategy `final_chunks_to_llm` |
+| `threshold` | same or `chroma_threshold` | strategy `threshold` |
+| `file_cap` | same or `per_file_limit` | strategy `filelim`; needs `BALANCED_FILE_CAP` |
+| `vector_weight`, `hyde_weight`, `bm25_weight`, `graph_weight`, `regex_weight` | same, clamped to 0–1 | strategy |
+| `web_weight` | same | strategy, else `_WEB_SEARCH.default_web_weight` |
+| `temperature`, `top_p`, `top_k` | same | strategy |
+| `max_output_tokens` | same or `max_tokens` | strategy and token budget |
+| `context_size` | same or `num_ctx` | model limit |
+| `use_chat_context` | same | strategy |
+| `history_keep`, `history_prune`, `rewrite_context` | — | strategy `turns`, `prune_batch`, `max_history_turns` |
+| `preferred_response_language` | — | language of the question |
+| `web_search` | same, or a boolean | `local_only`; service: `_OPENWEB_UI_WEBSEARCH` |
+| `web_fetch_k` | same | `_WEB_SEARCH.max_results` |
+| `web_rerank_threshold` | — | `_WEB_SEARCH.rerank_threshold` |
+| `fetch_page_content` | same, boolean only | snippets only |
+| `main_retrieval_query_source`, `secondary_guardrail_query_source`, `reranking_query_source`, `retrieval_language`, `confidence_evaluation` | same | flow |
+| `rerank` | same | flow `run_rerank` |
+| `referent_confidence_threshold`, `referent_ambiguity_margin` | — | `_REFERENT_RESOLUTION` |
+| `indexed_queries_alternatives` | — | `_INDEXED_QUERY.use_alternates` |
+| `rerank_low_score_fallback` | — | `_RERANK_LOW_SCORE_FALLBACK.enabled` |
+| `summary_length`, `summary_temperature`, `chunk_overlap` | same | `SUMMARY_LENGTH`, `SUMMARY_TEMPERATURE`, `CHUNK_OVERLAP` |
+| `mark_text` | — | on in RAGChat; service: `SERVE_RAGCHATSERVICE_GROUNDED_DOCS` |
+| `flow_visualizer` | — | on |
+| `terminal_line_size` | — | `TERMINAL_LINE_SIZE` |
+| `debug_level`, `debug_mode` | same; `debug_level` is a number | `DEBUG_LEVEL` |
 
-`file` and `path` are mutually exclusive (`"Specify either file or path, not both."`). Switching `collection` clears both selections and metadata filters.
+Flow switches (default: the flow):
+
+| Command | API field |
+| --- | --- |
+| `query_rewrite` | `enable_query_rewrite` |
+| `keyword_action_splitter` | `enable_keyword_action_splitter` |
+| `pronoun_subst` | `enable_pronoun_substitution` |
+| `vector`, `hyde`, `bm25`, `graph`, `regex` | `enable_<name>_retriever` |
+| `secondary_query` | `enable_guardrail_leg` |
+| `orig_lang_vector` | `enable_original_language_vector_leg` |
+| `vector_alternates` | `enable_vector_alternate_queries` |
+| `per_language_indexed_query` | `enable_indexed_query_shaping` |
+| `indexed_translate` | `enable_indexed_query_translation` |
+| `indexed_wordnet` (alias `indexed_synonyms`) | `enable_indexed_query_wordnet_expansion` |
+| `low_score_fallback` | `enable_low_score_fallback` |
+| `low_recall_rescue` | `enable_low_recall_rescue` |
+| `grounding` | `enable_grounding` |
+
+API only, passed to the model:
+
+| Endpoint | Fields |
+| --- | --- |
+| Ollama and vLLM | `seed`, `stop`, `min_p`, `frequency_penalty`, `presence_penalty`, `repeat_penalty`, `think`, `keep_alive`, `format` |
+| Ollama only | `mirostat`, `mirostat_eta`, `mirostat_tau`, `repeat_last_n`, `tfs_z`, `use_mmap`, `use_mlock`, `num_keep`, `num_batch`, `num_thread`, `num_gpu` |
+
+`logit_bias` and `stream_options` are accepted but ignored. `file` takes a filename, `path` a
+full path. Switching the collection clears both, and any metadata filter.
 
 ### 📋 RAGChat-Derived Settings in Service Mode
 
@@ -2945,7 +3010,7 @@ _DEFAULT_ALGOS = [_JACCARD, _BM25, _REGEX, _KEYBERT]
 
 ### 📋 Per-App Detection Profiles
 
-Detection is configured per application inside `_BANNED_DETECT[_ACTIVE_DETECTION_CONFIG]`. Each app (RAGLoad, RAGChat, DocClassify) has three sections:
+Detection is configured per application inside `_BANNED_DETECT[_ACTIVE_DETECTION_CONFIG]`. Each app (RAGLoad, RAGChat, RAGChatService, DocClassify) has three sections:
 
 - **MASKING** — whether to redact matched spans before processing (`APPLY_MASKING`).
 - **PROMPT_CHECK** — whether to run an LLM-based compliance check on the prompt (`Check`), and with which LLM parameters.
@@ -2981,20 +3046,14 @@ Algorithm-specific parameters:
 
 Two parameters control how algorithms vote together (see [Consensus Scoring & Experimentation in ARCHITECTURE.md](ARCHITECTURE.md#-consensus-scoring--experimentation) for details):
 
-| Key | RAGLoad (pipeline) | RAGChat (prompt check) | RAGChat (pipeline) | DocClassify (prompt check) |
-| --- | --- | --- | --- | --- |
-| `REQUIRED_ALGOS_ABOVE_THRESHOLD` | 3 | 2 | 4 | 4 |
-| `REQUIRED_DIFFERENT_ALGOS_HAVE_A_SCORE` | 4 | 3 | 4 | 4 |
+Values per app: see [Consensus Rules](#consensus-rules).
 
 - **`REQUIRED_ALGOS_ABOVE_THRESHOLD`** (Depth) — how many algorithms must score a phrase **above their individual `THRESHOLD`**. Measures strength of signal: a phrase is flagged only when enough algorithms independently consider it a strong match.
 - **`REQUIRED_DIFFERENT_ALGOS_HAVE_A_SCORE`** (Breadth) — how many distinct algorithms must produce a score **above `THRESHOLD_MIN`** for a phrase, regardless of whether that score exceeds the algorithm's primary `THRESHOLD`. Each algorithm already discards scores below its `THRESHOLD_MIN` (noise floor), so only meaningful signals reach the breadth count. Use case: catch variations by requiring multiple algorithms to detect something, even if each individual signal is below the primary threshold.
 
-Note: RAGChat has **two separate compliance pipelines**:
+RAGChat checks prompts (`PROMPT_CHECK`) and retrieved content (`PIPELINE_CHECK`) separately.
 
-- **PROMPT_CHECK** validates user prompts (2/3 thresholds for responsiveness)
-- **PIPELINE_CHECK** validates retrieved content (4/4 thresholds for strictness)
-
-Raising these values makes detection stricter (fewer false positives, more false negatives). Lowering them catches more violations but increases false positives.
+Higher values flag less (fewer false positives, more misses); lower values flag more.
 
 ### 🚫 Banned Words
 
@@ -3020,21 +3079,7 @@ To define a custom masking profile, create a new dictionary (for example, `MY_MA
 
 ### 🌐 Web-Search Intent Filter Extensions
 
-`WEB_SEARCH_INTENT_EXTENSIONS` (in `Config_WebSearch.py`) lets operators
-extend the baseline web-search intent classifier defined in `Config_WebSearch.py`
-without editing that file. Three keys are supported:
-
-| Key | Type | Purpose |
-| --- | --- | --- |
-| `entity_extensions` | `dict[str, list[str]]` | Add terms to the entity lists of existing baseline categories. Key = category name (must match a name in the baseline), value = list of additional terms. |
-| `entity_categories_extra` | `dict[str, dict]` | Define entirely new intent categories not present in the baseline. Each value must follow the same schema as a baseline category entry. |
-| `threshold_overrides` | `dict[str, int]` | Override the score threshold for individual baseline categories. Key = category name, value = new integer threshold. |
-
-All three default to empty dicts — no behavioral change until populated.
-
-> **After editing `WEB_SEARCH_INTENT_EXTENSIONS`**, update `_CRITICAL_CONFIG_HASHES["Config_WebSearch"]`
-> in `Config_Global.py`. Run `python src/Scripts/RecalcConfigHashes.py` to
-> calculate and apply the new hash automatically.
+See [Intent-Filter Extensions](#-intent-filter-extensions-web_search_intent_extensions).
 
 ## 🌐 8. Config_Internet_Env.py — Internet Access and Network Tracing
 
@@ -3044,12 +3089,13 @@ This file controls all internet connectivity and diagnostic toggles. It is descr
 | --- | --- | --- |
 | `LICENSE_DOWNLOAD` | `"0"` | Controls online license fetching. When `"0"`, the Compliance module prompts for per-fetch consent. Defined in `Config_Internet_Env.py`. |
 | `RAG_LCC_NW_TRACE` | `"0"` | Socket-level network tracing (debug). |
-| `RAG_LCC_STACK_TRACE` | varies by deployment | Stack traces on errors. |
-| `WEB_SEARCH_MODE` | `"0"` in deployment | **Master web-search switch.** `"0"` = disabled; `"1"` = internet search enabled (user queries may be sent to DuckDuckGo). Development settings may differ. Review `LEGAL.md § Web Search` and `SECURITY.md`. |
+| `RAG_LCC_STACK_TRACE` | `"1"`; `"0"` in deployment | Stack traces on errors. |
+| `WEB_SEARCH_MODE` | `"1"`; `"0"` in deployment | **Master web-search switch.** `"0"` = disabled; `"1"` = internet search enabled (user queries may be sent to DuckDuckGo). Review `LEGAL.md § Web Search` and `SECURITY.md`. |
 | `TESSERACT_PATH` | `r"C:/Program Files/Tesseract-OCR/tesseract.exe\|/usr/bin/tesseract"` | OS-aware Tesseract OCR path. Format: `"windows_path\|linux_path"`. The framework selects the appropriate half at runtime. Set via `os.environ.setdefault` (only applied when not already set in the environment). |
-| `HF_HUB_OFFLINE` | varies by deployment | Disable Hugging Face Hub downloads when `"1"`; `"0"` allows model downloads. |
+| `HF_HUB_OFFLINE` | `"0"`; `"1"` in deployment | Disable Hugging Face Hub downloads when `"1"`; `"0"` allows model downloads. |
 | `TRANSFORMERS_OFFLINE` | `"1"` | Disable transformers library hub access when `"1"`. |
 | `HF_DATASETS_OFFLINE` | `"1"` | Disable HF datasets hub access when `"1"`. |
+| `HF_XET_HIGH_PERFORMANCE` | `"1"` | Faster Hugging Face downloads through Xet. |
 | `ARGOS_MODEL_PROVIDER` | `"OPENNMT"` | Force Argos Translate to use local packages only. |
 | `SERVE_OPENWEBUI_CHAT` | `"1"` in development; `"0"` in Setup/deployment | Permit RAGChatService startup, binding its configured host/port and accepting incoming API requests (default port `11435`). Turning off document delivery does not stop this listener. |
 | `SERVE_RAGCHATSERVICE_GROUNDED_DOCS` | `"1"` in development; `"0"` in Setup/deployment | Enable `/marked/<document-token>.<ext>?token=<session-token>` document requests on RAGChatService's existing API listener. `"0"` disables document delivery, not the API. See `_SERVE_DOCS` in `Config_RAGChatService.py` for TTL and size limits. Review [security risks and mitigations](SECURITY.md#in-memory-document-servers-risks-and-safe-operation) before enabling. |
@@ -3073,9 +3119,8 @@ config file (`Config_RAGChat.py`, `Config_RAGLoad.py`, `Config_DocClassify.py`,
 `Config_RAGChatService.py`) via the command line. Keys that start with `_` or `$`
 or `INTERNAL_` are rejected. `Config_Load_Retrievers.py` is also in scope for
 RAGLoad, RAGChat and RAGChatService. Keys in `Config_Load_Chunkers.py`,
-`Config_Models.py`, `Config_Languages.py`, `Config_Banned_Detection.py`,
-`Config_Banned_Content.py`, `Config_Banned_Prompts.py`, `Config_WebSearch.py`, and
-`Config_Internet_Env.py` are not available as CLI arguments — edit those files directly.
+`Config_Models.py` and all other modules are not available as CLI arguments; edit those
+files directly.
 
 ```bash
 python ./src/Apps/RAGLoad.py --doc-dir MyDocs --debug-level 3000
@@ -3187,7 +3232,7 @@ python src/Scripts/ArgosTranslatePackages.py remove
 - [ ] Set `RETRIEVAL_STORES_KEEP = True` to preserve embeddings between runs
 - [ ] Use `EMBEDDER_BITS = 16` on GPU for speed (slight quality loss)
 - [ ] Reduce `CHUNK_SIZE` to reduce document processing time
-- [ ] Reduce `REQUEST_TIMEOUT` for faster failure on slow Ollama responses
+- [ ] Reduce `REQUEST_TIMEOUT` in `_OLLAMA` / `_VLLM` to fail faster on slow responses
 - [ ] Use a smaller LLM model
 
 ## ℹ️ Further Information

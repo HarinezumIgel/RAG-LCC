@@ -34,6 +34,7 @@ from Chat.ConfidenceEvaluator import ConfidenceEvaluator
 from Gui.Colors import GREEN, LIGHT_GRAY, ORANGE, RESET, YELLOW
 from Gui.RichAnswerRenderer import ANSWER_META_SEPARATOR
 from Gui.Symbols import Symbols
+from Helpers.FilterConditions import describe
 from Grounding.Grounder import Grounder
 from Grounding.SourceReferences import (
     SUMMARY_SCHEMA,
@@ -117,6 +118,8 @@ def rag() -> Any:
             "_chroma_where",
             "_prepare_session",
             "indexed_file_metadata",
+            "indexed_file_paths",
+            "_session_collection",
         },
         ntpath=ntpath,
         Document=Document,
@@ -1423,7 +1426,7 @@ def test_chat_missing_pin_prints_exact_yellow_warning(rag, session):
     assert success is False
     assert session.indexed_query_error == message
     assert message == (
-        "Summarize: requires a file to be selected. Use path! in session "
+        "Summarize: requires a file to be selected. Enter path in session "
         "settings to select the document, then enter summarize:.\n"
         "If no file can be selected, enter a file name contained in the "
         "collection or issue a query which fills the picker"
@@ -1442,7 +1445,7 @@ def test_service_missing_pin_never_suggests_terminal_pickers(rag, session):
     warning = rag.summary_selection_warning(session)
     assert "Advanced Parameters" in warning
     assert "summarize:" in warning
-    assert all(token not in warning for token in ("b:", "file!", "path!", "picker"))
+    assert all(token not in warning for token in ("b:", "Enter path", "picker"))
     with pytest.raises(ValueError, match="Advanced Parameters"):
         rag.retrieve_summary_documents(session)
     rag.collection.get.assert_not_called()
@@ -1454,7 +1457,18 @@ def test_service_ambiguous_filename_suggests_api_path_not_picker(rag, session):
     with pytest.raises(ValueError) as exc:
         rag.retrieve_summary_documents(session)
     assert "Advanced Parameters" in str(exc.value)
-    assert "path!" not in str(exc.value)
+    assert "Enter path" not in str(exc.value)
+
+
+_PROMPT_METHODS = {
+    "configure_and_query",
+    "_configure",
+    "_ask_question",
+    "_question_command",
+    "_notices",
+    "_load_history",
+    "_save_history",
+}
 
 
 @pytest.mark.parametrize("query", ["What does it say?", "summarize:"])
@@ -1471,14 +1485,19 @@ def test_cli_prompt_identifies_pin_before_query(session, query, pin):
     processor = _shell(
         "src/Chat/CommandProcessor.py",
         "CommandProcessor",
-        {"configure_and_query"},
+        _PROMPT_METHODS,
+        describe=describe,
         os=os,
+        re=re,
         HistoryManager=SimpleNamespace(key=MagicMock(return_value="test")),
         **{
             color: ""
             for color in (
                 "MAGENTA",
                 "ORANGE",
+                "MUTED_ORANGE",
+                "CHAT_COMMAND",
+                "FLOW_COMMAND",
                 "RESET",
                 "BOLD",
                 "RED",
@@ -1489,7 +1508,6 @@ def test_cli_prompt_identifies_pin_before_query(session, query, pin):
     )
     processor.session = session
     processor.queryParts = MagicMock()
-    processor._first_configure = False
     processor.hist = MagicMock()
     processor.hist.prompt.side_effect = ["", query]
     assert processor.configure_and_query() is session
@@ -1498,7 +1516,7 @@ def test_cli_prompt_identifies_pin_before_query(session, query, pin):
         f"Pinned document (chat and summarize): {session.file_path or session.file_name}"
         in prompt
     )
-    assert prompt.index("Pinned document") < prompt.index("Your actual query")
+    assert prompt.index("Pinned document") < prompt.index("Your question")
     assert session.query == query
 
 
@@ -1514,14 +1532,19 @@ def test_cli_query_command_hints_are_separate_lines(session, capsys, use_context
     processor = _shell(
         "src/Chat/CommandProcessor.py",
         "CommandProcessor",
-        {"configure_and_query"},
+        _PROMPT_METHODS,
+        describe=describe,
         os=os,
+        re=re,
         HistoryManager=SimpleNamespace(key=MagicMock(return_value="test")),
         **{
             color: ""
             for color in (
                 "MAGENTA",
                 "ORANGE",
+                "MUTED_ORANGE",
+                "CHAT_COMMAND",
+                "FLOW_COMMAND",
                 "RESET",
                 "BOLD",
                 "RED",
@@ -1532,23 +1555,21 @@ def test_cli_query_command_hints_are_separate_lines(session, capsys, use_context
     )
     processor.session = session
     processor.queryParts = MagicMock()
-    processor._first_configure = False
     processor.hist = MagicMock()
     processor.hist.prompt.side_effect = ["", "question"]
     processor.configure_and_query()
 
     output = capsys.readouterr().out
-    assert ("type new: your question to start a new topic\n" in output) is use_context
-    assert (
-        "type summarize: [file name or path] (alias: summary:) to summarize a file\n"
-        in output
-    )
-    assert (
-        "  No argument: use the pinned document, or open the path picker if none is pinned.\n"
-        in output
-    )
-    assert "clear: clear terminal output  ·  b: back to settings\n" in output
-    assert "↵ to enter query  ·  ↵↵ to quit RAGChat\n" in output
+    assert ("new: your question" in output) is use_context
+    for command in (
+        "summarize: or s:",
+        "chat: or c:",
+        "flow: or f:",
+        "back: or b:",
+        "clear: or cl:",
+    ):
+        assert command in output
+    assert "Settings commands" in output
 
 
 def test_summary_unavailable_settings_collection_reports_error_without_model_call(
@@ -1699,6 +1720,11 @@ def test_cli_unpinned_summary_uses_path_picker_and_continues(rag, session, monke
     files.usage = "File"
     parts = object.__new__(QueryParts)
     parts.fileList = files
+    parts.ragChatImpl = MagicMock()
+    parts.ragChatImpl.indexed_file_paths.return_value = [
+        "D:/docs/other.pdf",
+        "D:/docs/doc.pdf",
+    ]
     prompt = MagicMock()
     prompt.select.return_value.execute.return_value = entry
     monkeypatch.setattr(file_module, "inquirer", prompt)
@@ -1711,29 +1737,14 @@ def test_cli_unpinned_summary_uses_path_picker_and_continues(rag, session, monke
     assert app._process_query() is True
 
     prompt.select.assert_called_once()
-    assert prompt.select.call_args.kwargs["choices"][0]["value"] is entry
+    choices = prompt.select.call_args.kwargs["choices"]
+    assert choices[0]["value"] is entry
+    assert [choice["value"].path for choice in choices[1:-1]] == ["D:/docs/other.pdf"]
     assert session.file_path == entry.path
     assert session.file_name is None
     assert session.file_path_select == "path"
     assert session.query == "summarize:"
     app.chatter.run.assert_called_once_with(session, original_query="summarize:")
-
-
-def test_cli_flow_command_bypasses_document_selection_and_filters(rag, session):
-    import re
-
-    session.query = "flow:"
-    session.file_name = "pinned.pdf"
-    app = _shell("src/Apps/RAGChat.py", "RAGChat", {"_process_query"}, re=re, CYAN="")
-    app.cp = SimpleNamespace(configure_and_query=MagicMock(return_value=session))
-    app.fileSelector = MagicMock()
-    app.chatter = SimpleNamespace(rag=rag, run=MagicMock())
-    app.pretty = MagicMock()
-
-    assert app._process_query() is True
-    app.chatter.run.assert_called_once_with(session, original_query="flow:")
-    app.fileSelector.select.assert_not_called()
-    app.pretty.write.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -2466,6 +2477,27 @@ def test_indexed_file_metadata_returns_raw_collection_metadata(rag, session):
         "where": {"FileName": {"$eq": "doc.pdf"}},
         "include": ["metadatas"],
     }
+
+
+def test_indexed_file_paths_reads_every_page_once(rag, session):
+    session.collection_name = "other"
+    rag.collection.count.return_value = 5002
+    pages = {
+        0: [
+            {"FilePath": "D:/docs/a.pdf"},
+            {"FilePath": "D:/docs/a.pdf"},
+            None,
+            {"FilePath": ""},
+        ],
+        5000: [{"FilePath": "D:/docs/b.pdf"}],
+    }
+    rag.collection.get.side_effect = lambda *, include, limit, offset: {
+        "metadatas": pages[offset]
+    }
+
+    assert rag.indexed_file_paths(session) == ["D:/docs/a.pdf", "D:/docs/b.pdf"]
+    rag._set_vector_store.assert_called_once_with(session)
+    assert not rag._lock.locked()
 
 
 def test_indexed_file_metadata_switches_collection_under_lock(rag, session):

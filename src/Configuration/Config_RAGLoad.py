@@ -24,8 +24,8 @@ _LOG_DIRECTORY = os.path.join(
 # -----------------------------------------------------------------------------
 # Path to a DocClassify CSV to use as an ingestion filter.
 # When non-empty, only file paths listed in this CSV are loaded.
-# Accepts a filename (resolved relative to _LOG_DIRECTORY) or an absolute path.
-# Example: "DocClassify_OK_20260325_141005.csv"
+# Absolute, or relative to the current directory (then to _LOG_DIRECTORY).
+# Example: "logs/DocClassify/DocClassify_OK_20260325_141005.csv"
 # Pass via --load-from-classify-csv on the command line.
 LOAD_FROM_CLASSIFY_CSV = ""
 

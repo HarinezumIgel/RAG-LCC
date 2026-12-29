@@ -103,7 +103,9 @@ Debug levels allow to inspect what is going on. Debug levels can be defined as l
 
 ### Example output
 
-See a [Query Output Example](QUERY_OUTPUT_EXAMPLE.md) at standard debug level. Please not that real output contains more colors for debug content identification. Copy/pasting removed many of the colors.
+See a [Query Output Example](QUERY_OUTPUT_EXAMPLE.md) at standard debug level. Please note that real output contains more colors for debug content identification. Copy/pasting removed many of the colors.
+
+See the [RAGLoad Output Example](RAG_LOAD_OUTPUT_EXAMPLE.md) for a document-ingestion transcript covering startup checks, text extraction and OCR, chunking, compliance filtering, and index updates.
 
 ### Almost everything is a configuration item
 
@@ -114,6 +116,23 @@ The goal of the lab is facilitating quick experimentation. Instead of changing c
 The flow display makes the planned retrieval pipeline visible: compare configurations, identify disabled or conditional stages, and trace unexpected behavior. See [Reading the flow display](ARCHITECTURE.md#reading-the-flow-display) for its benefits and limitations.
 
 ![Retrieval orchestration flow](Documentation/Pics/FlowChart.png)
+
+### Change the flow while you chat
+
+Enter `flow` to change any step of the pipeline without restarting or editing files. Here, HyDE
+is switched on: the editor explains the setting and lists the steps it updated (F30-F33).
+
+![Flow editor with HyDE switched on](Documentation/Pics/FlowEditor.png)
+
+Press `f` to switch to another orchestration flow. Each flow is explained before you choose it.
+
+![Choosing an orchestration flow](Documentation/Pics/OrchestratorFlows_Picker.png)
+
+Enter `chat` for the collection, metadata filters, web search and other chat settings.
+
+![Chat settings](Documentation/Pics/SessionValues.png)
+
+All commands and keys: [Change settings](ORCHESTRATOR.md#change-settings).
 
 ### 📌 OpenWeb UI Example
 
@@ -205,7 +224,7 @@ Each query runs through a staged pipeline:
 10. **[Compliance](LEGAL.md) post‑check** — configured checks may block a generated answer; streaming can emit tokens before the final answer check
 
 - **[Document summarization](HANDS_ON_TOUR.md#summarize-an-indexed-document)** — summarize all indexed chunks of a selected document with `summarize:` or `summary:`. With no CLI pin, the path picker opens directly.
-- **Flow preview** — enter `flow:` in RAGChat or OpenWebUI to show the current effective flow without running retrieval or a model.
+- **Flow preview** — `flow` in RAGChat shows the current effective flow and lets you change it, without running retrieval or a model. In OpenWebUI, `flow:` shows it.
 - **Split-query controls** — `keyword_action_splitter=false` disables splitting for the session; API requests use `"enable_keyword_action_splitter": false`. Selecting a flow resets its switches, so apply session overrides afterwards. Prompts and limits are documented in [keyword/action splitting configuration](CONFIGURATION_REFERENCE.md#optional-keywordaction-splitting).
 
 When grounding is enabled, answers are checked for overlap with retrieved evidence. An internal translated answer can validate cross-language evidence without changing the displayed answer. CLI overlap marks and source-document highlights require matching spans in the original answer; translated validation alone does not authorise local source highlighting.
@@ -387,7 +406,7 @@ A few refinements to keep in mind when reading the pipeline above:
 - **Multilingual HyDE** — its primary vector search uses the generated passage. When indexed query shaping and translation are enabled, eligible additional corpus-language buckets are searched with Argos translations of that passage; missing translation pairs or an uncertain/mixed passage language can skip legs.
 - **Language-scoped reranking** — vector search stays language-agnostic, but its results join indexed results only in matching document-language buckets for local RRF and reranking. Unsplit queries use each bucket's primary language query, not concatenated alternatives. Split queries use the corresponding language-shaped information needs and retain the best raw score per chunk. The highest top raw reranker score chooses the local language passed to the existing threshold/strategy selector; web candidates remain separate and eligible. Missing language-query matches use the existing rerank query with a warning; without a language query plan, the legacy pool is preserved.
 - **Translation and grounding** — indexed query translation failures follow the configured `skip_language` or `stop` policy. Grounding may validate an internal answer translation against evidence without translating the user's displayed answer. Source highlighting is prepared only when the original answer has local matching spans, excluding the Sources section; otherwise stale highlights are cleared and no source-marker preparation messages are emitted.
-- **Metadata filtering** — harvested document metadata (author, title, dates, page labels, …) can be used as retrieval filters via the `metadata!` picker or `metadata=Field:Value`, narrowing local searches, including HyDE.
+- **Metadata filtering** — harvested document metadata (author, title, dates, page labels, …) can be used as retrieval filters via the `metadata` picker or `metadata=Field:Value`, narrowing local searches, including HyDE. See [Filter by metadata](CONFIGURATION_REFERENCE.md#filter-by-metadata).
 - **Correct source pages** — citations and highlighted source documents use the document's *printed* page label (e.g. front-matter `iii`), while highlighting is placed on the true physical page.
 - **Confidence evaluation loop** — the retrieval heuristic and intermediate components (`C_top_score`, `C_mean_top3`, `C_slot_utilization`, `C_local_share`, `C_fallback_penalty`) are emitted per turn. Slot utilization counts filled evidence slots, not answer support; local share indicates provenance, not correctness.
 - **Retrieval and answer diagnostics** — retrieval signals and optional answer-text review are reported separately. The dedicated judge model assesses internal consistency and explanation clarity, not factual accuracy or grounding. Settings and the judge prompt live in [Config_Confidence.py](src/Configuration/Config_Confidence.py). Flat per-turn CSV exports retain individual values and repeated pipeline steps. See [confidence configuration and CSV columns](CONFIGURATION_REFERENCE.md#retrieval-diagnostics).
@@ -450,7 +469,7 @@ Key capabilities organized by application. Full configuration details, defaults,
 ### 💬 RAGChat
 
 - **Retrievers and flows** — select an orchestration flow and adjust its Vector, BM25, Graph, Regex and optional HyDE switches. HyDE uses the existing vector store, not a separate index. BM25, Graph and Regex run per discovered corpus-language bucket; HyDE can also search translated passage legs for eligible buckets. Set `hyde_weight` to adjust its fusion contribution or zero to skip it. See [Retrieval Stores & Search Modes](CONFIGURATION_REFERENCE.md#-retrieval-stores--search-modes).
-- **Optional HyDE retrieval** — an LLM generates a hypothetical passage to search the vector store; only returned corpus chunks are evidence. Off in shipped flows: enable with `hyde!` or `hyde=true` after selecting a flow. It adds model and search costs and can send data to configured endpoints. See [HyDE configuration](CONFIGURATION_REFERENCE.md#optional-hyde-retrieval-config_hydepy).
+- **Optional HyDE retrieval** — an LLM generates a hypothetical passage to search the vector store; only returned corpus chunks are evidence. Enabled in the opt-in `MONSTER` flow and off in other shipped flows; enable with `hyde=true` after selecting another flow. It adds model and search costs and can send data to configured endpoints. See [HyDE configuration](CONFIGURATION_REFERENCE.md#optional-hyde-retrieval-config_hydepy).
 - **5 retrieval strategies** from `NARROW` (20 chunks, threshold 0.60, high precision) to `ULTRA_WIDE` (1 500 chunks, broad diagnostic retrieval); `BALANCED_FILE_CAP` enforces per-file diversity caps
 - **Multi-query expansion** — a dedicated LLM generates N alternate phrasings of the query; each variant runs an additional Vector search merged into the main pool before fusion
 - **Query rewriting / coreference resolution** — a second dedicated LLM resolves pronouns and referents from conversation history (`"are they mammals?"` → `"are hedgehogs mammals?"`); prefix with `new:` to start a new topic and reset the conversation
@@ -507,7 +526,7 @@ deployments. Use it to serve the LLMs, embedder, and reranker required by RAG-LC
 | **Retrieval strategy** | 5 profiles (`NARROW` → `ULTRA_WIDE`): chunk count to LLM, score threshold, per-file limits, retriever-k | Dial precision vs recall: 20 chunks for focused Q&A, 1500 for broad exploratory search; no exhaustive-coverage guarantee |
 | **Reranking** | Cross-encoder on/off per orchestration flow; per-strategy sigmoid score threshold | Neural relevance pass after retrieval — switch off for speed, tune threshold for precision |
 | **Query processing** | Multi-query expansion (N alternate phrasings); context-dependent rewriting; pronoun/referent resolution; meta-descriptor guard | Boost recall via vocabulary diversity; prevent stale chat history from poisoning retrieval |
-| **Chat session** | Turns to keep, history window size, topic summary mode, preferred response language | Control conversational memory budget; reset the conversation with `new:` |
+| **Chat session** | Turns to keep, history window size, preferred response language | Control conversational memory budget; reset the conversation with `new:` |
 | **Models** | Any Ollama or vLLM model; separate roles for generation, query rewriting, and safety checking; central Ollama GPU/CPU switch | Swap models per role — use a large model for generation and a small one for rewriting; set `_MODELS["ollama"]["_OLLAMA"].OLLAMA_USES_GPU` to `False` for Ollama CPU-only inference |
 | **Prompts** | Fully customisable per model and task: chat, classification, safety check, query rewrite, topic detect | Adapt RAG‑LCC to any domain by editing prompts; no code changes needed |
 | **Compliance** | 5-algorithm detection pipeline (Regex+Levenshtein, Jaccard, BM25, KeyBERT); per-app thresholds; masking; consensus count | Fine-tune false-positive/negative tradeoff independently for indexing vs chat |

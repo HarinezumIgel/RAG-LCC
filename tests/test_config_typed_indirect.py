@@ -240,10 +240,7 @@ def test_final_query_check_has_app_specific_algo_results_default(
     cfg.pretty.write.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "prompt_slot", ["_PROMPT_CHAT", "_PROMPT_CHAT_MISTRAL", "_PROMPT_CHAT_LLAMA"]
-)
-def test_chat_runtimes_resolve_the_same_answer_prompt(prompt_slot, monkeypatch) -> None:
+def test_chat_runtimes_resolve_the_same_answer_prompt(monkeypatch) -> None:
     from langchain_core.prompts import PromptTemplate
 
     formatted_prompts: list[str] = []
@@ -251,7 +248,7 @@ def test_chat_runtimes_resolve_the_same_answer_prompt(prompt_slot, monkeypatch) 
         monkeypatch.setattr(cfg_mod.sys, "argv", [f"{app}.py"])
         cfg = object.__new__(cfg_mod.Config)
         cfg.__init__()
-        prompt, _ = cfg.indirect_get(prompt_slot)
+        prompt, _ = cfg.indirect_get("_PROMPT_CHAT")
         formatted_prompts.append(
             PromptTemplate.from_template(prompt).format(
                 context="PCIe 4.0 x8 card slot 6; PCIe 4.0 x16 card slot 5.",

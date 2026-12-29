@@ -183,7 +183,7 @@ There is no **service-level agreement (SLA)**, **maintenance commitment**, or
 
 ---
 
-## ⚖️ Warranty Disclaimer and Limitation of Liability
+## 🚨 Warranty Disclaimer and Limitation of Liability
 
 This software is provided **“as‑is”** and **“as available”**, without warranty of any
 kind, whether express, implied, or statutory, including but not limited to warranties of

@@ -15,6 +15,9 @@ from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
 
 @pytest.fixture
 def query_parts():
+    from types import SimpleNamespace
+    from Orchestrator.OrchestratorOverrides import OrchestratorOverrides
+
     qp = object.__new__(QueryParts)
     qp.session = Session()
     values = {
@@ -27,6 +30,12 @@ def query_parts():
     qp.tokenBudget = Mock()
     qp.prompt_map = QueryParts.COMMAND_SPECS
     qp.allowed_orchestration_flows = list(_ORCHESTRATION_FLOWS)
+    qp._startup_debug = {"debug_level": "3000", "debug_mode": "le"}
+    qp.ragChatImpl = Mock(
+        orchestrator=SimpleNamespace(
+            orchestratorOverrides=OrchestratorOverrides(SimpleNamespace(cfg=qp.cfg))
+        )
+    )
     return qp
 
 
@@ -40,11 +49,10 @@ def ragchat_config(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", QualityDimensionEvaluator.MODES)
-def test_cli_set_show_and_clear(query_parts, mode, capsys):
+def test_cli_set_and_clear(query_parts, mode):
     query_parts._set("confidence_evaluation", mode.upper())
     assert query_parts.session.confidence_evaluation == mode
-    query_parts._show("confidence_evaluation")
-    assert f"[confidence_evaluation] {mode}" in capsys.readouterr().out
+    assert query_parts.session_values()["confidence_evaluation"] == mode
     query_parts._clear("confidence_evaluation")
     assert query_parts.session.confidence_evaluation is None
     assert (
@@ -57,22 +65,6 @@ def test_invalid_cli_mode_preserves_previous_value(query_parts, capsys):
     query_parts.session.confidence_evaluation = "llm"
     query_parts._set("confidence_evaluation", "unknown")
     assert "Invalid confidence_evaluation" in capsys.readouterr().out
-    assert query_parts.session.confidence_evaluation == "llm"
-
-
-def test_picker_offers_exact_modes(query_parts, monkeypatch):
-    picker = Mock()
-    picker.select.return_value.execute.return_value = "llm"
-    monkeypatch.setattr("Chat.QueryParts.inquirer", picker)
-    query_parts._ask("confidence_evaluation")
-    choices = picker.select.call_args.kwargs["choices"]
-    assert choices[:-1] == [
-        "off",
-        "heuristic",
-        "llm",
-        "both",
-    ]
-    assert choices[-1].value is None
     assert query_parts.session.confidence_evaluation == "llm"
 
 

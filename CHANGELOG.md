@@ -6,6 +6,117 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [[Released] — 2026-12-29
+
+### Added - Metadata conditions
+
+- Compare numbers and dates in metadata filters, such as `metadata=WordCount>500`,
+  `metadata=WordCount>=100 <=500` or `metadata=DocCreated>=2026-04`, typed or chosen in the picker.
+
+### Fixed - File and metadata filters
+
+- Find documents with `path=D:\docs\file.pdf`. The collection stores forward slashes, so a
+  typed Windows path matched nothing. This also applies to `path` in OpenWebUI.
+- Find documents by numbers such as `metadata=Pages:2`, which were compared as text.
+- Say so when no document in the collection matches a filter.
+- List all files of the collection when choosing `file`, `path` or a file to summarize, those
+  used in this session first. Previously, the list stayed empty until an answer used a file.
+- Choose metadata with `Enter` alone, and show the values next to each field. Previously, `Enter`
+  without `Space` selected nothing.
+- Name the metadata filter in the settings overview and the help.
+
+### Changed - Settings commands
+
+- Replace the endings `!`, `?`, `-` and `*` by two editors that show and change values:
+  `chat` for collection, pinned file or path, web search, history, summary, display and debug
+  settings, and `flow` for retrieval, reranking and answer settings.
+- Open a single setting by its name, such as `strategy`. `name=value` is unchanged.
+  `name!` and `name?` still open it; `name-` and `name*value` show what to enter instead.
+- Remove `show`. Enter `chat` for these settings and `flow` for the others.
+- Restore a default with `Del` or `↺ default`, and remove file, path and metadata filters in
+  their pickers. Previously `strategy*NAME` also reset the collection and filters.
+- Keep a copy of the values in the terminal with `k`.
+- At the question prompt, add `chat:`, `flow:` and `back:`, and the short forms `c:`, `f:`,
+  `s:`, `cl:` and `b:`. OpenWebUI keeps `flow:`.
+- Explain the selected setting and its choices below the flow, as in `chat`, in pastel yellow.
+- Shorten all explanations, and group `help` by `chat` and `flow` with the step markers.
+  An invalid value no longer prints the whole help.
+- Label the prompts **Settings** and **Your question**, and explain their commands, with
+  `chat` and `flow` in different colors.
+
+### Changed - Flow overview values
+
+- Show effective setting values, such as `bm25_weight=1.0`, in the flow overview
+  and fit it to the window width without the log label.
+- Align the settings of rows with the same step marker in shared columns.
+- Print the affected flow rows with their new status after a settings change.
+
+### Changed - Settings list
+
+- Show referent, retriever tuning, query source, chat history, strategy, web, sampling
+  and output settings at the flow steps that use them, and make them editable there.
+- Show F06 and F07 as off when `use_chat_context` is disabled.
+- Leave settings that `flow` shows, API-only parameters, repeated settings and empty
+  groups out of `chat`, and highlight how to change the rest.
+  OpenWebUI error replies and service logs keep the complete list with step markers.
+- Break lines between settings after at most 100 characters.
+
+### Changed - RAGChat startup
+
+- Stop printing the settings list and the loaded strategy defaults at startup.
+  Enter `chat` or `flow` to see the current values.
+
+### Added - Flow editor
+
+- Change switches, weights and modes directly in the flow overview, or switch to another
+  orchestration flow.
+- Change the chat settings with the same keys. Lists such as collections and files open
+  their existing picker and return to the editor.
+- Mark the current and the default value in different colors in pickers and editors.
+- Name every step a setting can affect, not only those it controls, and count rows that
+  reuse changed settings as updated.
+- Add `preferred_response_language` as a command and flow setting. It was displayed
+  before, but could not be set.
+
+### Removed - Chat prompt aliases
+
+- Remove the unused `_PROMPT_CHAT_MISTRAL` and `_PROMPT_CHAT_LLAMA`. Use `_PROMPT_CHAT`.
+
+### Changed - Documentation
+
+- Check the documentation against the configuration in both directions and correct outdated
+  defaults, file locations, `web_search` values and links.
+- Correct the path of the classification CSV, and describe metadata filters.
+- Show the flow editor, the flow picker and the chat settings in README and on the project page,
+  and renew the flow chart picture.
+- Show the same pictures and the current commands in the presentation and its GIF.
+- Shorten the hands-on tour to one task per stop, and move the summary details to the
+  configuration reference.
+- Rework the hands-on tour for the settings and question prompts, and correct its metadata,
+  collection and reset steps.
+- List all session commands with their API fields and defaults in the configuration reference.
+
+### Fixed - vLLM request parameters
+
+- Pass `stop`, `min_p`, `frequency_penalty`, `presence_penalty` and `repeat_penalty` (as
+  `repetition_penalty`) from API requests to vLLM instead of ignoring them.
+
+### Fixed - Unknown collection
+
+- Keep the current collection and show a message when `collection=NAME` cannot be loaded,
+  instead of ending RAGChat.
+
+### Fixed - Retriever weights
+
+- Reject negative and non-finite values for every retriever weight, not only
+  `hyde_weight`.
+
+### Fixed - Restoring setting defaults
+
+- Restore strategy and application defaults, such as those of `bm25_weight`, `mark_text`,
+  `strategy`, `debug_level`, `terminal_line_size` and `flow_visualizer`.
+- Keep paths that contain a command name, such as `path=D:/chat-file-notes.pdf`, intact.
+
 ## [Released] — 2026-12-24
 
 ### Changed - Retriever controls

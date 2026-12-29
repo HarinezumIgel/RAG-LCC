@@ -148,7 +148,7 @@ Point its **OpenAI API** connection to the `RAGChatService` endpoint (`http://lo
 - GitHub: <https://github.com/open-webui/open-webui>
 - License: **Open WebUI License** — see <https://github.com/open-webui/open-webui/blob/main/LICENSE> (includes a branding-preservation clause; prior contributions retain their original licenses — see `LICENSE_HISTORY`).
 
-## � Performance Optimization: HF Transfer (xet Protocol)
+## 🚀 Performance Optimization: HF Transfer (xet Protocol)
 
 For faster HuggingFace model downloads, enable high performance transfer with Xet:
 
@@ -168,7 +168,7 @@ This requires the `xet` package to be installed. The environment variable is aut
 
 > **Note:** This is automatically configured during deployment. For manual installations, set the environment variable before pulling models.
 
-## �📦 2. Clone and Setup
+## 📦 2. Clone and Setup
 
 > **Important:** RAG-LCC must be installed in its own dedicated directory. Do not clone it into an existing project folder or a shared location. The application uses its installation directory as a trust boundary — file and directory deletions (e.g. ChromaDB collection removal) are restricted to paths inside the project root. Placing RAG-LCC inside another project's tree may cause unintended interactions.
 
@@ -305,7 +305,7 @@ python ./src/Scripts/Setup.py
 > If curl succeeds and returns JSON with your models, connectivity is working - just use that URL in the setup script.
 >
 [!IMPORTANT]
-> If RAG-LCC can't connect to the LLM provider or Open WebUI (optional), it tries a 6-step fallback procedure described in [the endpoint fallback mechanism](ARCHITECTURE.md#endpoint-fallback-mechanism).
+> If RAG-LCC can't connect to the LLM provider or Open WebUI (optional), it tries a 6-step fallback procedure described in [the endpoint fallback mechanism](ARCHITECTURE.md#-endpoint-fallback-mechanism).
 >
 > **GPU note:** GPU support may not be available inside your Docker container, depending on host drivers, runtime, and container toolkit configuration. If GPU is not available in the container, use the host virtual-environment installation path below.
 >
@@ -737,7 +737,7 @@ python tests/RunTests.py -k name   # filter by test name
 
 ## 🤖 LLM, Embedder and Cross Encoder
 
-For details on how model implementations are selected, see [Model Implementation Selectors in ARCHITECTURE.md](ARCHITECTURE.md#model-implementation-selectors).
+For details on how model implementations are selected, see [Model Implementation Selectors in ARCHITECTURE.md](ARCHITECTURE.md#-model-implementation-selectors).
 
 ## 🔌 Define Ollama endpoint
 
@@ -781,7 +781,7 @@ The vLLM endpoint and streaming mode are defined inside the
 
 During setup, you will be prompted for the OpenWebUI BASE_URL. This is used by the Informer to verify OpenWebUI is reachable at startup. **Enter the actual URL where OpenWebUI is accessible from RAGChatService:**
 
-RAG-LCC automatically tries up to **6 fallback candidates** when a configured endpoint is unavailable (configured host, localhost, 127.0.0.1, host.docker.internal with configured port, plus localhost and host.docker.internal with the default port if it differs from the configured port). T See [ARCHITECTURE.md § Endpoint Fallback Mechanism](ARCHITECTURE.md#endpoint-fallback-mechanism) for the complete probe sequence and behavior.
+RAG-LCC automatically tries up to **6 fallback candidates** when a configured endpoint is unavailable (configured host, localhost, 127.0.0.1, host.docker.internal with configured port, plus localhost and host.docker.internal with the default port if it differs from the configured port). See [ARCHITECTURE.md § Endpoint Fallback Mechanism](ARCHITECTURE.md#-endpoint-fallback-mechanism) for the complete probe sequence and behavior.
 
 **Note:** The OpenWebUI URL is bidirectional:
 
@@ -1093,12 +1093,16 @@ to `"1"`; Setup defaults them off and deployment disables them.
 | --- | --- | --- |
 | `LICENSE_DOWNLOAD` | `"0"` | Allow online fetch of model license files defined in `Config_Models.py`. When `"0"`, the Compliance module prompts for per-fetch consent. |
 | `RAG_LCC_NW_TRACE` | `"0"` | Socket-level network tracing (debug). |
-| `RAG_LCC_STACK_TRACE` | varies by deployment | Stack traces on errors. |
-| `WEB_SEARCH_MODE` | `"0"` in deployment | Master switch permitting web search; development settings may differ. |
-| `HF_HUB_OFFLINE` | varies by deployment | Set to `"1"` to disable Hugging Face Hub downloads; `"0"` allows model downloads. |
+| `RAG_LCC_STACK_TRACE` | `"1"`; `"0"` in deployment | Stack traces on errors. |
+| `WEB_SEARCH_MODE` | `"1"`; `"0"` in deployment | Master switch permitting web search. |
+| `HF_HUB_OFFLINE` | `"0"`; `"1"` in deployment | Set to `"1"` to disable Hugging Face Hub downloads; `"0"` allows model downloads. |
 | `TRANSFORMERS_OFFLINE` | `"1"` | Disable transformers library hub access when `"1"`. |
 | `HF_DATASETS_OFFLINE` | `"1"` | Disable HF datasets hub access when `"1"`. |
+| `HF_XET_HIGH_PERFORMANCE` | `"1"` | Faster Hugging Face downloads through Xet. |
+| `HF_HUB_DISABLE_PROGRESS_BARS` | `"0"` | `"1"` hides download progress bars. |
 | `ARGOS_MODEL_PROVIDER` | `"OPENNMT"` | Force Argos Translate to use local packages only. |
+| `TESSERACT_PATH` | Windows and Linux default paths | OCR executable, as `windows_path\|linux_path`. |
+| `TOKENIZERS_PARALLELISM` | `"false"` | Avoid tokenizer warnings. |
 | `SERVE_OPENWEBUI_CHAT` | `"1"` in development; `"0"` in Setup/deployment | Permit `RAGChatService.py` to start its HTTP API listener and accept requests on the configured host/port (default port `11435`). The document-serving switches do not disable this API listener. |
 | `SERVE_RAGCHATSERVICE_GROUNDED_DOCS` | `"1"` in development; `"0"` in Setup/deployment | Enable `/marked` document requests on RAGChatService's existing listener. Complete capability links grant access; the `/v1/` API key does not protect these routes. |
 | `SERVE_RAGCHAT_GROUNDED_DOCS` | `"1"` in development; `"0"` in Setup/deployment | Running RAGChat opens a separate loopback-only HTTP listener for HTML documents/answers (default `127.0.0.1:11436`, configured by `_LOCAL_SERVE_DOCS.port`). Independent of RAGChatService. |
@@ -1116,7 +1120,7 @@ For convenience, these values are displayed at startup.
 ...
 ```
 
-## � Enable Internet (Web) Search (Optional)
+## 🔍 Enable Internet (Web) Search (Optional)
 
 Deployment disables the web-search master switch; development settings may differ.
 When enabled, depending on application and session settings, `RAGChat` / `RAGChatService` may issue outbound HTTPS
@@ -1211,17 +1215,15 @@ is appended to `_QUERY_LOG` (default `logs/RAGChat/queries.log`). Set
 
 ### 7. Extend the intent filter (optional)
 
-The baseline intent classifier (which decides whether a query *looks like* a
-web-search question) lives in `Config_WebSearch.py`. Operators can extend it
-without editing that file by populating `WEB_SEARCH_INTENT_EXTENSIONS` in
-`Config_WebSearch.py` (`entity_extensions`, `entity_categories_extra`,
-`threshold_overrides`). After editing, rerun
-`python src/Scripts/RecalcConfigHashes.py` to refresh `_CRITICAL_CONFIG_HASHES["Config_WebSearch"]`.
+The baseline classifier is in `src/Retrievers/WebSearchFilter.py`. Extend it with
+`WEB_SEARCH_INTENT_EXTENSIONS` in `Config_WebSearch.py` (`entity_extensions`,
+`entity_categories_extra`, `threshold_overrides`), then run
+`python src/Scripts/RecalcConfigHashes.py`.
 
 See also: [Web Search — Admin Knobs in CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md#-web-search--admin-knobs)
-and [Web-Search Intent Filter Extensions in CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md#-web-search-intent-filter-extensions).
+and [Intent-Filter Extensions](CONFIGURATION_REFERENCE.md#-intent-filter-extensions-web_search_intent_extensions).
 
-## �🔌 Socket-Level Network Tracing
+## 🔌 Socket-Level Network Tracing
 
 When `RAG_LCC_NW_TRACE` is set to `"1"`, RAG-LCC monkey-patches Python's `socket.connect` and `socket.getaddrinfo` at startup via `NetworkTracer`. Every DNS resolution and outgoing TCP connection is logged to the console with a timestamp, the destination host/port, resolved IP addresses (forward DNS) or hostname (reverse DNS), and a filtered stack trace showing only project frames (site-packages are excluded). This may assist operators in observing certain Python‑level network activity and associated code paths, but does not guarantee completeness or accuracy. Set `RAG_LCC_STACK_TRACE` to `"1"` alongside it to also get full Python stack traces on errors.
 
@@ -1301,20 +1303,20 @@ or, since `Config_Global.py` defines `DOC_DIR` as "TestDocs"
 python ./src/Apps/DocClassify.py
 ```
 
-The classification results can be viewed in the file ./logs/DocClassify_OK*
+The classification results can be viewed in the file ./logs/DocClassify/DocClassify_OK*
 See also the hints that are displayed by `DocClassify.py` on completion.
 
-For hands-on examples, see [Change provided example prompt in HANDS_ON_TOUR.md](HANDS_ON_TOUR.md#change-provided-example-prompt).
+To change the extracted fields, see [Prompt templates](CONFIGURATION_REFERENCE.md#-prompt-templates).
 
 ## 📂 Load classified documents into the vector database
 
 After classifying documents with `DocClassify`, you can feed only the approved files
 into `RAGLoad` by pointing it at a classification CSV. Pass
-`--load-from-classify-csv` with the CSV filename (resolved relative to the `logs/`
-directory) or an absolute path:
+`--load-from-classify-csv` with the path of the CSV, absolute or relative to the current
+directory:
 
 ```Windows
-python ./src/Apps/RAGLoad.py --load-from-classify-csv DocClassify_OK_20260325_141005.csv
+python ./src/Apps/RAGLoad.py --load-from-classify-csv logs/DocClassify/DocClassify_OK_20260325_141005.csv
 ```
 
 To further narrow ingestion to only rows whose classification columns match a
@@ -1323,17 +1325,17 @@ into an in-memory SQLite table, so standard SQLite syntax is supported (`LIKE`,
 `AND`, `OR`, `NOT LIKE`, `=`, `!=`, `IN`, etc.):
 
 ```Windows
-python ./src/Apps/RAGLoad.py --load-from-classify-csv DocClassify_OK_20260325_141005.csv --classify-csv-query "Mammal LIKE '%%Yes%%'"
+python ./src/Apps/RAGLoad.py --load-from-classify-csv logs/DocClassify/DocClassify_OK_20260325_141005.csv --classify-csv-query "Mammal LIKE '%%Yes%%'"
 ```
 
 ```Windows
-python ./src/Apps/RAGLoad.py --load-from-classify-csv DocClassify_OK_20260325_141005.csv --classify-csv-query "Mammal LIKE '%%Yes%%' AND Language = 'English'"
+python ./src/Apps/RAGLoad.py --load-from-classify-csv logs/DocClassify/DocClassify_OK_20260325_141005.csv --classify-csv-query "Mammal LIKE '%%Yes%%' AND Language = 'English'"
 ```
 
 The same settings can be made permanent in `Config_RAGLoad.py`:
 
 ```python
-LOAD_FROM_CLASSIFY_CSV = "DocClassify_OK_20260325_141005.csv"
+LOAD_FROM_CLASSIFY_CSV = "logs/DocClassify/DocClassify_OK_20260325_141005.csv"
 CLASSIFY_CSV_QUERY = "Mammal LIKE '%Yes%'"  # optional
 ```
 

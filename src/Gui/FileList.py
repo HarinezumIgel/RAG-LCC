@@ -1,4 +1,6 @@
+import ntpath
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
@@ -77,35 +79,59 @@ class FileList(SingletonMixin):
             self.cur = entry
             self.current_store = store
 
-    def get_current(self) -> tuple[str, str]:
-        if self.cur is None:
-            return ("N/A", "N/A")
-        return (self.cur.file, self.cur.path)
-
     def clear_current(self) -> None:
-        """Drop the active file selection so get_current() reports nothing."""
+        """Drop the active file selection."""
         self.cur = None
         self.current_store = None
 
+    def _listed_files(self, store: str, indexed: Iterable[str]) -> List[FileEntry]:
+        """Return the files of the collection, those used in this session first.
+
+        ``indexed`` holds the paths in the collection. Without them, as when it
+        cannot be read, only the files used with this store are known.
+        """
+        used = [e for e in self.entries if e.store == store and e.usage == "File"]
+        remaining = {os.path.normcase(os.path.normpath(path)): path for path in indexed}
+        if not remaining:
+            return used
+        listed = [
+            e
+            for e in used
+            if remaining.pop(os.path.normcase(os.path.normpath(e.path)), None)
+        ]
+        others = [
+            FileEntry(store, ntpath.basename(path), path, "File")
+            for path in remaining.values()
+        ]
+        return listed + sorted(others, key=lambda e: (e.file.lower(), e.path))
+
     def select_filename_inline(
-        self, store: Optional[str] = None
+        self,
+        store: Optional[str] = None,
+        *,
+        removable: bool = False,
+        indexed: Iterable[str] = (),
     ) -> Optional[FileEntry]:
+        """Pick a used or indexed file; raise FilterRemoved if the filter should go."""
         store = store or self.current_store
         if not store:
             raise RuntimeError("No store specified")
         choices: list[dict[str, Any]] = [
             {"name": f"{e.file} @ {e.path}", "value": e}
-            for e in self.entries
-            if e.store == store and e.usage == "File"
+            for e in self._listed_files(store, indexed)
         ]
-        if not choices:
-            print("⚠ No history for store", store)
+        if not choices and not removable:
+            print(
+                "⚠ No files to choose from: this collection lists none, and no answer has used one yet.\n"
+                "  To name one: s: NAME to summarize it, or file=NAME in the settings to pin it."
+            )
             return None
         try:
             return pick_value(
                 inquirer,
-                message=f"Select from history (store={store}):",
+                message="Choose a file (files used in this session come first):",
                 choices=choices,
+                removable=removable,
                 instruction="Use ↑/↓ to navigate, Enter to pick",
             )
         except PickerCancelled:
@@ -190,10 +216,15 @@ class FileList(SingletonMixin):
         store: Optional[str] = None,
         usage: Optional[str] = None,
         start_path: Optional[str] = None,
+        *,
+        removable: bool = False,
+        indexed: Iterable[str] = (),
     ) -> Optional[List[FileEntry]]:
         selected_usage = usage if usage is not None else self.usage
         if selected_usage == "File":
-            pick = self.select_filename_inline(store=store)
+            pick = self.select_filename_inline(
+                store=store, removable=removable, indexed=indexed
+            )
             if pick:
                 self.current_store = store or self.current_store
                 self.set_usage(selected_usage)

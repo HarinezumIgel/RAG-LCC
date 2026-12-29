@@ -20,7 +20,7 @@ import os
 
 from Compliance.path_validation import validate_absolute_path
 
-_VERSION = "v0.6/1755 2026-12-24"
+_VERSION = "v1.0/1780 2026-12-29"
 
 # -----------------------------------------------------------------------------
 # Adjust these hashes when you changed any of these files:
@@ -55,7 +55,7 @@ EMBEDDER_BITS = 32  # 16, 32 !! set to 32 if USE_CPU = TRUE
 # -----------------------------------------------------------------------------
 
 # Auto-detect and validate project root from this file's location
-# (source/Configuration/).
+# (src/Configuration/).
 _ABSOLUTE_PATH = validate_absolute_path(  # pyright: ignore[reportConstantRedefinition]
     os.path.normpath(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
@@ -77,7 +77,7 @@ DOC_DIR = os.path.join(_ABSOLUTE_PATH, "TestDocs")
 # -----------------------------------------------------------------------------
 # Handle exclusions
 # -----------------------------------------------------------------------------
-# The exclusions file can be used to exclude files that contained banned words
+# Exclusion CSV files and their staging temp file must pass the project-root path guard.
 _EXCLUSIONS_DIR = os.path.join(_ABSOLUTE_PATH, r"Exclusions")
 # Omit excluded files from processing
 USE_EXCLUSIONS = False
@@ -175,7 +175,7 @@ TRY_FIX_JSON_LLM_REPLY = True
 LOG_FILE = r"compliance.log"
 
 # Performance event log — set False to suppress all perf_event output.
-# When True, start/stop timestamps are written to logs/Performance/perf.log.
+# When True, start/stop timestamps are written to logs/Performance/<AppName>_Performance_<timestamp>.log.
 PERFORMANCE_LOGGING = True
 
 _LOG_DIRECTORY = os.path.join(_ABSOLUTE_PATH, "logs")
@@ -218,7 +218,7 @@ _LANGUAGE_DETECTION: dict[str, int | float] = {
 
 # -----------------------------------------------------------------------------
 # Terminal line size: characters per output line used for PrettyWriter word-wrap.
-# RAGChat overrides this with a {"debug": …, "no_debug": …} dict (Config_RAGChat.py)
+# RAGChat overrides this with a {"debug": …, "no_debug": …} dict (Config_RAGChat_Display.py)
 # so the width switches automatically when debug_level is toggled in-session.
 # -----------------------------------------------------------------------------
 TERMINAL_LINE_SIZE = 160

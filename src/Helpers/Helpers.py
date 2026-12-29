@@ -6,25 +6,24 @@ import os
 import re
 import shutil
 import sys
-from html import escape
-
 # Third-party imports
 import time
 from collections import OrderedDict
+from html import escape
 from pathlib import Path, PureWindowsPath
 from typing import Any, ClassVar, Mapping, Optional, OrderedDict, Tuple, cast
 from urllib.parse import ParseResult, quote, urlparse
 
 import pytesseract  # type: ignore[reportMissingTypeStubs]
 import torch  # type: ignore[reportMissingImports]
-from langdetect import detect  # type: ignore[reportMissingTypeStubs]  # noqa: F401
+from langdetect import \
+    detect  # type: ignore[reportMissingTypeStubs]  # noqa: F401
 
 # optional dependency: charset-normalizer is more modern; chardet works too
 _USE_CHARSET_NORMALIZER: bool = False  # noqa
 try:
-    from charset_normalizer import (
-        from_bytes as detect_charset,
-    )  # type: ignore[reportMissingImports]
+    from charset_normalizer import \
+        from_bytes as detect_charset  # type: ignore[reportMissingImports]
 
     _USE_CHARSET_NORMALIZER = True  # type: ignore[reportConstantRedefinition]
 except Exception:
@@ -35,35 +34,27 @@ import hashlib
 import nltk  # type: ignore[reportMissingTypeStubs]
 import requests  # type: ignore[reportMissingModuleSource]
 from docx import Document  # type: ignore[reportUnusedImport]  # for Word files
-from nltk.corpus import stopwords  # type: ignore[reportMissingTypeStubs, reportUnusedImport]
+from nltk.corpus import \
+    stopwords  # type: ignore[reportMissingTypeStubs, reportUnusedImport]
 from openpyxl import load_workbook  # type: ignore[reportUnusedImport]
 from pptx import Presentation  # type: ignore[reportUnusedImport]
 
-from Commons.DriveRootGuard import (
-    HomeShorthandPathError, is_drive_root, require_direct_path, resolve_guard_path,
-)
-from Commons.Exceptions import (
-    ConfigurationError,
-    DeviceConfigurationError,
-    DriveRootExecutionError,
-    NoVirtualEnvError,
-    TesseractPathError,
-)
+from Commons.DriveRootGuard import (HomeShorthandPathError, is_drive_root,
+                                    require_direct_path, resolve_guard_path)
+from Commons.Exceptions import (ConfigurationError, DeviceConfigurationError,
+                                DriveRootExecutionError, NoVirtualEnvError,
+                                TesseractPathError)
 from Config.Config import Config
 from Configuration import Config_Global
 from Globals.CounterInstance import FailedCount, ProcessedCount
 from Globals.Globals import Globals
-from Gui.Colors import (
-    BRIGHT_BLUE, BRIGHT_CYAN, BRIGHT_GREEN, BRIGHT_MAGENTA, BRIGHT_RED,
-    BRIGHT_YELLOW, ORANGE, RED, RESET, UNDERLINE, VIOLET,
-)
+from Gui.Colors import (BRIGHT_BLUE, BRIGHT_CYAN, BRIGHT_GREEN, BRIGHT_MAGENTA,
+                        BRIGHT_RED, BRIGHT_YELLOW, ORANGE, RED, RESET,
+                        UNDERLINE, VIOLET)
 from Gui.PrettyWriter import PrettyWriter
 from Helpers.FileUtils import FileUtils, resolve_cache_root_absolute
-from Helpers.ModelSelection import (
-    apply_provider_slot,
-    provider_overrides,
-    resolve_model_entry,
-)
+from Helpers.ModelSelection import (apply_provider_slot, provider_overrides,
+                                    resolve_model_entry)
 from Helpers.SourcePathLinkifier import SourcePathLinkifier
 from Helpers.TLS import resolve_tls_verification, tls_diagnostics
 
@@ -92,7 +83,9 @@ def chunk_id_for_print(doc: Any) -> str:
     return str(metadata.get("chunk_id") or getattr(doc, "id", None) or "<unavailable>")
 
 
-def retrieval_text_preview(text: Any, width: int = RETRIEVAL_TEXT_PREVIEW_LENGTH) -> str:
+def retrieval_text_preview(
+    text: Any, width: int = RETRIEVAL_TEXT_PREVIEW_LENGTH
+) -> str:
     """Return a single-line, bounded preview for retrieval tables."""
     return " ".join(str(text or "").split())[:width]
 
@@ -116,15 +109,18 @@ _RETRIEVER_MARKER = re.compile(
 
 def colorize_retriever_sources(text: str) -> str:
     """Color the first compact retriever marker in already-wrapped output."""
+
     def color_marker(match: re.Match[str]) -> str:
         parts: list[str] = []
         cursor = match.start()
         for index in range(1, 7):
             char = match.group(index)
-            parts.append(text[cursor:match.start(index)])
-            parts.append(f"{_RETRIEVER_COLORS[char]}{char}{RESET}" if char != "-" else char)
+            parts.append(text[cursor : match.start(index)])
+            parts.append(
+                f"{_RETRIEVER_COLORS[char]}{char}{RESET}" if char != "-" else char
+            )
             cursor = match.end(index)
-        parts.append(text[cursor:match.end()])
+        parts.append(text[cursor : match.end()])
         return "".join(parts)
 
     return _RETRIEVER_MARKER.sub(color_marker, text, count=1)
@@ -135,8 +131,7 @@ def colorize_retriever_legend(text: str) -> str:
     return re.sub(
         r"\[([VBGRHW])\]",
         lambda match: (
-            f"{_RETRIEVER_COLORS[match.group(1)]}{UNDERLINE}"
-            f"{match.group(1)}{RESET}"
+            f"{_RETRIEVER_COLORS[match.group(1)]}{UNDERLINE}" f"{match.group(1)}{RESET}"
         ),
         text,
     )
@@ -145,7 +140,9 @@ def colorize_retriever_legend(text: str) -> str:
 def write_retriever_legend(pretty: PrettyWriter, channel: str, severity: str) -> None:
     names = "  ".join(f"[{initial}]{name[1:]}" for name, initial, _ in _RETRIEVER_SLOTS)
     pretty.write(
-        severity, channel, f"Retrievers: {names}  (- = absent; + = other)",
+        severity,
+        channel,
+        f"Retrievers: {names}  (- = absent; + = other)",
         display_formatter=colorize_retriever_legend,
     )
 
@@ -163,10 +160,14 @@ def align_retriever_sources_for_print(
     known_names = {name.lower() for name, _, _ in _RETRIEVER_SLOTS}
 
     if label_set & known_names:
-        marker = "[" + " ".join(
-            initial if name.lower() in label_set else "-"
-            for name, initial, _ in _RETRIEVER_SLOTS
-        ) + "]"
+        marker = (
+            "["
+            + " ".join(
+                initial if name.lower() in label_set else "-"
+                for name, initial, _ in _RETRIEVER_SLOTS
+            )
+            + "]"
+        )
         if label_set - known_names:
             marker += "+"
         return truncate_for_print(marker, width).ljust(width)
@@ -434,7 +435,8 @@ class Helpers:
         page_num: Any = md.get("PageNumber")
         url: str = str(md.get("FilePath", "")).strip()
 
-        from Strategies.Chunkers.ChunkerStrategy import format_pdf_page_reference
+        from Strategies.Chunkers.ChunkerStrategy import \
+            format_pdf_page_reference
 
         page_display = (
             format_pdf_page_reference(int(page_num), str(md.get("PageLabel", "")))
@@ -510,7 +512,11 @@ class Helpers:
             elif file_name:
                 source_key = (
                     "local",
-                    os.path.normcase(os.path.normpath(file_path)) if file_path else file_name,
+                    (
+                        os.path.normcase(os.path.normpath(file_path))
+                        if file_path
+                        else file_name
+                    ),
                 )
             else:
                 continue
@@ -544,7 +550,9 @@ class Helpers:
         source_name_counts: dict[str, int] = {}
         for key in order:
             if key[0] == "local":
-                name = os.path.normcase(str(meta_by_source[key].get("FileName", "")).strip())
+                name = os.path.normcase(
+                    str(meta_by_source[key].get("FileName", "")).strip()
+                )
                 source_name_counts[name] = source_name_counts.get(name, 0) + 1
         marked_by_name: dict[str, list[str]] = {}
         for path in marked_urls_by_path:
@@ -574,8 +582,10 @@ class Helpers:
                     windows_path = PureWindowsPath(path)
                     if os.name != "nt" and windows_path.is_absolute():
                         posix_path = windows_path.as_posix()
-                        uri = "file:" + ("" if posix_path.startswith("//") else "///") + quote(
-                            posix_path, safe="/:"
+                        uri = (
+                            "file:"
+                            + ("" if posix_path.startswith("//") else "///")
+                            + quote(posix_path, safe="/:")
                         )
                     else:
                         uri = Path(path).resolve(strict=False).as_uri()
@@ -598,7 +608,9 @@ class Helpers:
                     details.append(f"{field}: {value}")
             pages = pages_by_source.get(source_key, [])
             if pages:
-                details.append(f"Pages: {', '.join(sorted(pages, key=_page_label_sort_key))}")
+                details.append(
+                    f"Pages: {', '.join(sorted(pages, key=_page_label_sort_key))}"
+                )
             grounded_url = marked_urls_by_path.get(
                 os.path.normcase(os.path.normpath(file_path))
             )
@@ -1096,9 +1108,7 @@ class Helpers:
 
         http_url_value = http_settings.get("BASE_URL")
         https_url_value = https_settings.get("BASE_URL")
-        if not isinstance(http_url_value, str) or not isinstance(
-            https_url_value, str
-        ):
+        if not isinstance(http_url_value, str) or not isinstance(https_url_value, str):
             raise ConfigurationError(
                 "CONNECTION.HTTP.BASE_URL and CONNECTION.HTTPS.BASE_URL are required."
             )

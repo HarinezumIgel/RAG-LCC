@@ -2,22 +2,26 @@
 
 import math
 import os
+from copy import copy
 from typing import Any, Optional
 
 from InquirerPy.validator import ValidationError  # type: ignore[attr-defined]
 
 from AI.TokenBudget import TokenBudget
 from Chat.ContextSummarizer import ContextSummarizer
+from Chat.Query.QueryCommandMetadata import STRATEGY_DEFAULT_TOKENS
 from Chat.Query.QueryRewriteMode import (resolve_rewrite_mode,
                                          validate_rewrite_mode)
 from Chat.Query.ReferentResolver import ReferentResolver
-from Commons.Exceptions import ConfigurationError
+from Commons.Exceptions import (CollectionNotFoundError, ConfigurationError,
+                                InvalidCollectionName)
 from Config.Config import Config
 from Globals.Session import Session
 from Gui.Colors import ORANGE, RESET, YELLOW
 from Gui.HistoryManager import HistoryManager
 from Helpers.DebugHelper import DebugHelper
 from Helpers.FileUtils import FileUtils
+from Helpers.FilterConditions import parse_filter
 from Helpers.Helpers import Helpers
 from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
 from Orchestrator import FlowConfig
@@ -81,16 +85,10 @@ class SessionSettingsApplier:
             return
 
         if tok == "metadata":
-            sep = ":" if ":" in p else ("=" if "=" in p else "")
-            if not sep:
-                print(
-                    "⚠ metadata expects Field:Value (e.g. metadata=Author:python-docx)"
-                )
-                return
-            field, _, value = p.partition(sep)
-            field, value = field.strip(), value.strip().strip("'\"")
-            if not field or not value:
-                print("⚠ metadata expects a non-empty Field and Value")
+            try:
+                field, value = parse_filter(p)
+            except ValueError as error:
+                print(f"⚠ {error}")
                 return
             self.session.metadata_filters[field] = value
             self._print_metadata_filters()
@@ -117,8 +115,7 @@ class SessionSettingsApplier:
             return
         if tok.startswith("enable_"):
             if not hasattr(self.session, tok):
-                print(f"⚠ Invalid command: {tok}")
-                self.help()
+                print(f"⚠ Unknown setting: {tok}")
                 return
             try:
                 self._validate_raw_for_type(p, "bool")
@@ -142,16 +139,7 @@ class SessionSettingsApplier:
             return
 
         if tok == "collection":
-            if self.session.collection_name:
-                self.hist.save(
-                    HistoryManager.key(
-                        self.session.collection_name, self.session.chat_name
-                    ),
-                    "Settings",
-                )
-            self.session.collection_name = p
-            self.ragChatImpl.set_vector_store(self.session)
-            self.reset_things()
+            self._switch_collection(p)
             return
 
         if tok == "terminal_line_size":
@@ -198,28 +186,48 @@ class SessionSettingsApplier:
             try:
                 self._read_and_apply_value(tok, p, from_interactive=False)
             except ValueError as exc:
-                if tok in (
-                    "confidence_evaluation",
-                    "summary_length",
-                    "summary_temperature",
-                    "chunk_overlap",
-                    "referent_confidence_threshold",
-                    "referent_ambiguity_margin",
-                    "indexed_queries_alternatives",
-                    "rerank_low_score_fallback",
-                    "hyde_weight",
-                ):
-                    print(f"\u26a0 {exc}")
-                    return
-                print(f"⚠ Invalid command: {tok}")
-                self.help()
+                text = str(exc)
+                print(f"⚠ {text if tok in text else f'{tok}: {text}'}")
             return
+
+    def _switch_collection(self: Any, name: str) -> None:
+        """Load another collection, or keep the current one if that fails."""
+        s = self.session
+        previous = s.collection_name
+        if previous:
+            self.hist.save(HistoryManager.key(previous, s.chat_name), "Settings")
+        s.collection_name = name
+        try:
+            self.ragChatImpl.set_vector_store(s)
+        except (CollectionNotFoundError, InvalidCollectionName):
+            s.collection_name = previous
+            kept = f" Keeping {previous!r}." if previous else ""
+            print(
+                f"⚠ Collection {name!r} cannot be used.{kept} Enter collection to choose one."
+            )
+            return
+        self.reset_things()
 
     def _clear(self: Any, tok: str):
         s = self.session
         if tok == "flow_visualizer":
-            s.flow_visualizer = False
-            print("[flow_visualizer] disabled")
+            s.flow_visualizer = True
+            print("[flow_visualizer] reset to True")
+        elif tok == "strategy":
+            self._read_and_apply_value(tok, self._default_text(tok))
+            print(f"[strategy] reset to {s.strategy}")
+        elif tok in ("debug_level", "debug_mode"):
+            level = s.debug_level or 0
+            mode = s.debug_mode or "le"
+            if tok == "debug_level":
+                level = int(self._startup_debug[tok])
+            else:
+                mode = self._startup_debug[tok]
+            self._set_debug(level, mode)
+            print(f"[{tok}] reset to {self._startup_debug[tok]}")
+        elif tok == "terminal_line_size":
+            self.cfg.set("TERMINAL_LINE_SIZE", self._startup_line_size, force=True)
+            print(f"[{tok}] reset to {self._resolve_terminal_line_size()}")
         elif tok in (
             "summary_length",
             "summary_temperature",
@@ -231,12 +239,16 @@ class SessionSettingsApplier:
         ):
             setattr(s, self._get_attr_name(tok) or tok, None)
             print(f"[{tok}] override cleared (configuration default will be used)")
+        elif tok == "preferred_response_language":
+            s.preferred_response_language = None
+            print(f"[{tok}] cleared (answers follow the language of the question)")
         elif tok in ("file", "path"):
             s.file_name, s.file_path = None, None
             s.file_path_select = None
+            print("[file] filter removed")
         elif tok == "metadata":
             s.metadata_filters = {}
-            print("[metadata] all metadata filters cleared")
+            print("[metadata] all metadata filters removed")
         elif tok == "max_output_tokens":
             s.max_output_tokens_override = None
             print("[max_output_tokens] override cleared — dynamic budget will be used")
@@ -275,6 +287,38 @@ class SessionSettingsApplier:
         elif tok.startswith("enable_") and hasattr(s, tok):
             setattr(s, tok, None)
             print(f"[{tok}] cleared (flow baseline will be used)")
+        elif tok in STRATEGY_DEFAULT_TOKENS:
+            strategy = self._restore_strategy_default(tok)
+            print(
+                f"[{tok}] reset to {getattr(s, self._get_attr_name(tok))} (strategy {strategy})"
+            )
+            if tok == "context_chunks":
+                self._warn_strategy_context()
+        elif tok == "mark_text":
+            s.mark_text = self.cfg.get_str("_FRIENDLY_NAME") == "RAGChat"
+            print(f"[mark_text] reset to {s.mark_text} (application default)")
+        elif tok == "web_search":
+            self._read_and_apply_value(tok, "local_only")
+            print("[web_search] reset to local_only")
+        elif tok == "fetch_page_content":
+            s.fetch_page_content = False
+            print("[fetch_page_content] reset to snippets only")
+        elif tok == "web_rerank_threshold":
+            s.web_rerank_threshold = None
+            print("[web_rerank_threshold] override cleared (default will be used)")
+        else:
+            print(f"⚠ {tok} has no default to restore.")
+
+    def _restore_strategy_default(self: Any, tok: str) -> str:
+        """Restore one value from the active strategy, and return the strategy's name."""
+        strategy = self.session.strategy or self.cfg.get_str(
+            "_ACTIVE_CHUNK_SELECT_STRATEGY"
+        )
+        defaults = copy(self.session)
+        self._base_defaults(strategy, session=defaults)
+        attr = self._get_attr_name(tok)
+        setattr(self.session, attr, getattr(defaults, attr))
+        return str(defaults.strategy)
 
     def applyStrategyDefaults(
         self: Any, strategy: str, session: "Session | None" = None
@@ -545,10 +589,22 @@ class SessionSettingsApplier:
             self.session.retrieval_language_override = language_mode
             return
 
+        if tok == "preferred_response_language":
+            language = raw.strip().lower()
+            languages = self._response_languages()
+            if language not in languages:
+                msg = f"Invalid {tok} '{raw.strip()}'. Allowed: {', '.join(languages)}"
+                if from_interactive:
+                    raise ValidationError(message=msg)
+                print(f"⚠ {msg}")
+                return
+            self.session.preferred_response_language = language
+            return
+
         # Cast and set
         val_cast = self._cast_value(tok, raw.strip())
-        if tok == "hyde_weight" and (not math.isfinite(val_cast) or val_cast < 0):
-            msg = "hyde_weight must be a finite nonnegative number."
+        if tok.endswith("_weight") and (not math.isfinite(val_cast) or val_cast < 0):
+            msg = f"{tok} must be a finite nonnegative number."
             if from_interactive:
                 raise ValidationError(message=msg)
             raise ValueError(msg)

@@ -114,8 +114,8 @@ Four standard local search engines, called *retrievers*, can take part in a turn
   which is embedded and used to search the existing vector store. Only the
   returned corpus chunks are evidence; the draft is not.
 
-HyDE is off in every shipped flow. After selecting a flow, use `hyde!` in the
-session picker or `hyde=true` to enable it; use `hyde=false` to disable it.
+HyDE is enabled in `MONSTER` and off in the other shipped flows. After selecting a flow, use
+`hyde=true` to enable it; use `hyde=false` to disable it.
 Alternatively set `run_hyde` in a flow. Its results participate in the same
 fusion and reranking as other local candidates.
 
@@ -264,7 +264,7 @@ answering LLM:
   Web scores do not determine the trigger. It bypasses threshold filtering of
   the candidate pool and uses retrieval-score ordering before strategy caps.
   The session command `rerank_low_score_fallback=true/false` overrides
-  `_RERANK_LOW_SCORE_FALLBACK.enabled`; `rerank_low_score_fallback-` restores
+  `_RERANK_LOW_SCORE_FALLBACK.enabled`; its default restores
   the config value. The effective flow `low_score_fallback` and `rerank`
   switches must also allow it.
 - The **low-recall rescue** can restore a bounded number of already-retrieved
@@ -307,6 +307,7 @@ Session overrides, rewrite mode, splitting and runtime gates affect what runs.
 | `ENGLISH_VECTOR` | english | vector only | BM25, Graph and Regex off |
 | `ENGLISH_BM25` | english | BM25 only | Vector, Graph and Regex off |
 | `ORIGINAL_VECTOR` | english | vector only | selects `ORIGINAL_QUERY`; split local retrieval uses normalized information questions |
+| `MONSTER` | english | all four + HyDE | all flow switches enabled, including extra legs and WordNet; runtime gates still apply |
 
 ### NATIVE_ALL – the default
 
@@ -340,9 +341,9 @@ language/need rules above, then fallback, rescue and grounding when applicable.
 
 `NATIVE_ALL` is exactly this flow with `retrieval_language = native`.
 
-### ENGLISH_ALL_MULTILEG – maximum recall
+### ENGLISH_ALL_MULTILEG – extra retrieval legs
 
-*`ENGLISH_ALL` plus both extra legs. The most thorough flow, and the slowest.*
+*`ENGLISH_ALL` plus both extra legs.*
 (Formerly `THOROUGH_QUERY_REWRITE`.)
 
 This enables both the translated-query **secondary leg** and the
@@ -424,6 +425,40 @@ without vector paraphrases.
 This flow differs from `ENGLISH_VECTOR` only in `main_retrieval_query_source`. Comparing
 the two can measure the effect of this selector when splitting is disabled.
 
+### MONSTER - all compatible flow features
+
+Select it with `orchestrator_flow=MONSTER`, in the flow picker, or via the API:
+
+```json
+{ "orchestrator_flow": "MONSTER" }
+```
+
+This opt-in profile enables every flow switch: keyword/action splitting,
+mode-dependent rewriting and reference resolution, vector, HyDE, BM25, Graph
+and Regex retrieval, secondary and original-language legs, eligible vector
+alternates, indexed query shaping and translation, English WordNet expansion,
+reranking, low-score fallback, low-recall rescue and grounding.
+Confidence evaluation is `both`. Indexed alternates retain their shared
+`_INDEXED_QUERY["use_alternates"]` setting, which defaults to true.
+
+English normalization lets WordNet contribute even for non-English requests.
+The main and rerank query sources are `REWRITTEN_QUERY`; the secondary source
+is `TRANSLATED_QUERY`. These are enabled capabilities, not a requirement that
+every stage run on every turn:
+
+- Successful splitting or a recorded reference decision suppresses alternates.
+- Empty or duplicate safety-net queries skip their legs.
+- Low-score fallback runs before rescue; when fallback fires, rescue is skipped.
+- Existing safety checks, model/resource availability and session overrides
+  still apply. WordNet resources and the configured HyDE rewrite model are needed;
+  original-language vector searches need an appropriate multilingual embedder.
+
+Expect more model calls, searches and latency, not guaranteed better answers.
+HyDE sends the query to the configured rewrite-model endpoint; see the privacy
+and logging notes above. The profile does not change models, strategy weights,
+chunk limits, web-search settings or the default flow (`NATIVE_ALL`).
+Set any session overrides after selecting it.
+
 ---
 
 ## How to experiment
@@ -480,8 +515,8 @@ There are three ways to switch, from a quick test to a permanent setup:
    value, so the order matters:
 
    ```text
-   🛠️  > orchestrator_flow=ENGLISH_BM25
-   🛠️  > retrieval_language=native
+   🛠️  Settings> orchestrator_flow=ENGLISH_BM25
+   🛠️  Settings> retrieval_language=native
    ```
 
 2. **For one API request.** Send both fields; the request field overrides the
@@ -518,9 +553,9 @@ Not every flow behaves the same in native mode:
 RAGChatService inherits this value. `Config_RAGChatService.py` contains a
 commented line in case the service should use a different default.
 
-**Selecting a flow.** In the CLI, `orchestrator_flow!` opens a picker,
-`orchestrator_flow=NAME` selects directly, and `orchestrator_flow*NAME` reapplies
-the flow defaults, subject to the rewrite-mode exception below. Via the API, send the
+**Selecting a flow.** In the CLI, `orchestrator_flow` opens the list of
+flows, as `f` does in `flow`. `orchestrator_flow=NAME` selects directly, and reapplies the
+defaults of the active flow, subject to the rewrite-mode exception below. Via the API, send the
 request field `orchestrator_flow`. `_ALLOWED_ORCHESTRATION_FLOWS` can restrict
 which flows users may pick.
 
@@ -533,13 +568,13 @@ can be overridden for the session:
 | Query versions | `main_retrieval_query_source=ORIGINAL_QUERY`, `secondary_guardrail_query_source=…`, `reranking_query_source=…` | same names |
 | Retriever switches | `hyde=true`, `bm25=false` | `enable_hyde_retriever`, `enable_bm25_retriever` |
 | HyDE weight | `hyde_weight=0.5` | `hyde_weight` |
-| Single stages | `query_rewrite=false`, `bm25=false`, `indexed_wordnet=true`, … | — |
+| Single stages | `query_rewrite=false`, `bm25=false`, `indexed_wordnet=true`, … | `enable_*`, see [flow switches](CONFIGURATION_REFERENCE.md#-per-request-session-fields) |
 | Reranking | `rerank=true` / `rerank=false` (`1` / `0` also accepted) | `rerank` |
 | Diagnostics/text review | `confidence_evaluation=llm` | `confidence_evaluation` |
 
 **One rerank control.** The flow's `run_rerank` supplies the default;
-session/API `rerank` overrides it in either direction. `rerank-` clears the CLI
-override and inherits the flow again. The same resolved flag controls
+session/API `rerank` overrides it in either direction. Its default
+inherits the flow again. The same resolved flag controls
 language-scoped fusion, cross-encoder execution and eligibility for fallback/rescue.
 For example, `rerank=true` enables reranking even with `ENGLISH_ALL_NO_RERANK`;
 that flow's separate fallback/rescue defaults remain off.
@@ -555,7 +590,7 @@ Selecting a flow again resets these overrides except an explicit
 `query_rewrite` mode (`salient`, `salient_fallback`, `last_answer` or `off`).
 That mode survives selection and reasserts the rewrite enable/disable state;
 for example, `query_rewrite=off` stays off after selecting `ENGLISH_ALL`.
-Use `query_rewrite-` **before** selecting the flow to clear the named-mode
+Restore its default **before** selecting the flow to clear the named-mode
 override and restore its rewrite baseline. Boolean `query_rewrite=true/false`
 settings do not retain a named-mode override, except when enabling rewriting
 must replace a configured `off` mode with `salient_fallback`.

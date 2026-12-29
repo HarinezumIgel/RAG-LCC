@@ -4,7 +4,7 @@ SPDXID: SPDXRef-DOCUMENT
 DocumentName: RAG-LCC-DEPLOY-Licenses
 DocumentNamespace: http://example.org/spdxdocs/RAG-LCC-DEPLOY-Licenses
 Creator: pip-licenses
-Created: 2026-12-24T01:28:20+01:00
+Created: 2026-12-29T17:04:56+01:00
 
 #####
 PackageName: Jinja2
@@ -99,7 +99,7 @@ PackageLicenseDeclared: MIT
 #####
 PackageName: annotated-types
 SPDXID: SPDXRef-Package-annotated-types
-PackageVersion: 0.8.0
+PackageVersion: 0.9.0
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: MIT
@@ -216,7 +216,7 @@ PackageLicenseDeclared: MIT-0
 #####
 PackageName: chardet
 SPDXID: SPDXRef-Package-chardet
-PackageVersion: 7.7.0
+PackageVersion: 7.8.0
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: 0BSD
@@ -297,7 +297,7 @@ PackageLicenseDeclared: Apache-2.0 OR BSD-3-Clause
 #####
 PackageName: ctranslate2
 SPDXID: SPDXRef-Package-ctranslate2
-PackageVersion: 4.9.4
+PackageVersion: 4.9.5
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: MIT
@@ -315,7 +315,7 @@ PackageLicenseDeclared: MIT; MIT License
 #####
 PackageName: ddgs
 SPDXID: SPDXRef-Package-ddgs
-PackageVersion: 9.16.1
+PackageVersion: 9.16.3
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: MIT
@@ -387,7 +387,7 @@ PackageLicenseDeclared: MIT; MIT License
 #####
 PackageName: fastapi
 SPDXID: SPDXRef-Package-fastapi
-PackageVersion: 0.168.4
+PackageVersion: 0.170.3
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: MIT
@@ -504,7 +504,7 @@ PackageLicenseDeclared: BSD-3-Clause
 #####
 PackageName: httpcore2
 SPDXID: SPDXRef-Package-httpcore2
-PackageVersion: 2.18.2
+PackageVersion: 2.18.4
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: BSD-3-Clause
@@ -531,11 +531,11 @@ PackageLicenseDeclared: BSD-3-Clause
 #####
 PackageName: httpx2
 SPDXID: SPDXRef-Package-httpx2
-PackageVersion: 2.18.2
+PackageVersion: 2.18.4
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
-PackageLicenseConcluded: BSD-3-Clause
-PackageLicenseDeclared: BSD-3-Clause
+PackageLicenseConcluded: BSD-3-Clause AND MIT
+PackageLicenseDeclared: BSD-3-Clause AND MIT
 
 #####
 PackageName: huggingface_hub
@@ -621,7 +621,7 @@ PackageLicenseDeclared: BSD-3-Clause
 #####
 PackageName: json5
 SPDXID: SPDXRef-Package-json5
-PackageVersion: 0.17.3
+PackageVersion: 0.18.0
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: Apache-2.0
@@ -883,7 +883,7 @@ PackageLicenseDeclared: MIT; MIT License
 #####
 PackageName: langchain-core
 SPDXID: SPDXRef-Package-langchain-core
-PackageVersion: 1.9.6
+PackageVersion: 1.9.8
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: MIT; MIT License
@@ -2637,11 +2637,11 @@ PackageLicenseDeclared: Apache License, Version 2.0; Apache Software License
 #####
 PackageName: numpy
 SPDXID: SPDXRef-Package-numpy
-PackageVersion: 2.5.5
+PackageVersion: 2.6.0
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
-PackageLicenseConcluded: BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0
-PackageLicenseDeclared: BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0
+PackageLicenseConcluded: BSD-3-Clause AND 0BSD AND MIT AND CC0-1.0
+PackageLicenseDeclared: BSD-3-Clause AND 0BSD AND MIT AND CC0-1.0
 
 #####
 PackageName: oauthlib
@@ -2907,7 +2907,7 @@ PackageLicenseDeclared: BSD-3-Clause
 #####
 PackageName: primp
 SPDXID: SPDXRef-Package-primp
-PackageVersion: 2.0.2
+PackageVersion: 2.1.0
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: MIT License
@@ -2961,11 +2961,11 @@ PackageLicenseDeclared: MIT; MIT License
 #####
 PackageName: pybase64
 SPDXID: SPDXRef-Package-pybase64
-PackageVersion: 1.5.4
+PackageVersion: 1.6.0
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
-PackageLicenseConcluded: BSD-2-Clause
-PackageLicenseDeclared: BSD-2-Clause
+PackageLicenseConcluded: BSD-2-Clause AND (Apache-2.0 OR MIT)
+PackageLicenseDeclared: BSD-2-Clause AND (Apache-2.0 OR MIT)
 
 #####
 PackageName: pycparser
@@ -3015,7 +3015,7 @@ PackageLicenseDeclared: BSD-3-Clause
 #####
 PackageName: pypdfium2
 SPDXID: SPDXRef-Package-pypdfium2
-PackageVersion: 5.16.0
+PackageVersion: 5.16.1
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: BSD-3-Clause, Apache-2.0, dependency licenses
@@ -3069,7 +3069,7 @@ PackageLicenseDeclared: MIT; MIT License
 #####
 PackageName: python-dotenv
 SPDXID: SPDXRef-Package-python-dotenv
-PackageVersion: 1.2.4
+PackageVersion: 1.2.5
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: BSD-3-Clause
@@ -3114,7 +3114,7 @@ PackageLicenseDeclared: MIT
 #####
 PackageName: regex
 SPDXID: SPDXRef-Package-regex
-PackageVersion: 2026.12.23
+PackageVersion: 2026.12.31
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: Apache-2.0 AND CNRI-Python
@@ -3159,7 +3159,7 @@ PackageLicenseDeclared: MIT; MIT License
 #####
 PackageName: rpds-py
 SPDXID: SPDXRef-Package-rpds-py
-PackageVersion: 2026.9.1
+PackageVersion: 2026.12.2
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: MIT
@@ -5079,7 +5079,7 @@ PackageLicenseDeclared: MIT; MIT License
 #####
 PackageName: smart_open
 SPDXID: SPDXRef-Package-smart_open
-PackageVersion: 10.0.6
+PackageVersion: 10.1.0
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: MIT
@@ -5335,7 +5335,7 @@ PackageLicenseDeclared: MIT
 #####
 PackageName: turbohtml
 SPDXID: SPDXRef-Package-turbohtml
-PackageVersion: 1.17.5
+PackageVersion: 1.18.2
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: MIT
@@ -5344,7 +5344,7 @@ PackageLicenseDeclared: MIT
 #####
 PackageName: typer
 SPDXID: SPDXRef-Package-typer
-PackageVersion: 0.29.5
+PackageVersion: 0.31.0
 PackageDownloadLocation: NOASSERTION
 FilesAnalyzed: false
 PackageLicenseConcluded: MIT

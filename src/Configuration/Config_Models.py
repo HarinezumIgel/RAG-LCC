@@ -182,7 +182,11 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "HF_API_KEY": "",
             "LICENSE": "Apache-2.0",
             "LICENSE_URL": "https://www.apache.org/licenses/LICENSE-2.0.txt",
-            "COMPLIANCE_MSG": "Embedder: Snowflake arctic-embed-l-v2.0 is the newest addition to the suite of embedding models Snowflake has released optimizing for retrieval performance and inference efficiency",
+            "COMPLIANCE_MSG": (
+                "Embedder: Snowflake arctic-embed-l-v2.0 is the newest addition to "
+                "the suite of embedding models Snowflake has released optimizing "
+                "for retrieval performance and inference efficiency"
+            ),
             "MODEL_CARD": "https://huggingface.co/Snowflake/snowflake-arctic-embed-l-v2.0",
             "USED_BY": ["RAGChat", "RAGLoad", "RAGChatService", "DocClassify"],
         },
@@ -201,7 +205,10 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "HF_API_KEY": "",
             "LICENSE": "MIT",
             "LICENSE_URL": "https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/master/LICENSE",
-            "COMPLIANCE_MSG": "Embedder: BAAI BGE-M3 is a multilingual (100+ languages) embedding model supporting inputs up to 8192 tokens. Only its dense mode is used.",
+            "COMPLIANCE_MSG": (
+                "Embedder: BAAI BGE-M3 is a multilingual (100+ languages) embedding "
+                "model supporting inputs up to 8192 tokens. Only its dense mode is used."
+            ),
             "MODEL_CARD": "https://huggingface.co/BAAI/bge-m3",
             "USED_BY": ["RAGChat", "RAGLoad", "RAGChatService", "DocClassify"],
         },
@@ -225,7 +232,10 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "HF_API_KEY": "",
             "LICENSE": "Apache-2.0",
             "LICENSE_URL": "https://www.apache.org/licenses/LICENSE-2.0.txt",
-            "COMPLIANCE_MSG": "Cross Encoder: BAAI bge-reranker-v2-m3 is a lightweight multilingual reranker built on bge-m3.",
+            "COMPLIANCE_MSG": (
+                "Cross Encoder: BAAI bge-reranker-v2-m3 is a lightweight "
+                "multilingual reranker built on bge-m3."
+            ),
             "MODEL_CARD": "https://huggingface.co/BAAI/bge-reranker-v2-m3",
             "USED_BY": ["RAGChat", "RAGChatService"],
         },
@@ -251,7 +261,10 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "HF_API_KEY": "",
             "LICENSE": "Apache-2.0",
             "LICENSE_URL": "https://www.apache.org/licenses/LICENSE-2.0.txt",
-            "COMPLIANCE_MSG": "Cross Encoder: This model was trained on the MMARCO dataset. It is a machine translated version of MS MARCO using Google Translate.",
+            "COMPLIANCE_MSG": (
+                "Cross Encoder: This model was trained on the MMARCO dataset. "
+                "It is a machine translated version of MS MARCO using Google Translate."
+            ),
             "MODEL_CARD": "https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
             "USED_BY": ["RAGChat", "RAGChatService"],
         },
@@ -401,7 +414,10 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "SOURCE": "https://github.com/meta-llama/llama-models/tree/main/models/llama3_1",
             "LICENSE": "LLAMA 3.1 COMMUNITY LICENSE AGREEMENT",
             "LICENSE_URL": "https://raw.githubusercontent.com/meta-llama/llama-models/main/models/llama3_1/LICENSE",
-            "COMPLIANCE_MSG": "Llama 3.1 is licensed under the Llama 3.1 Community License, Copyright © Meta Platforms, Inc. All Rights Reserved",
+            "COMPLIANCE_MSG": (
+                "Llama 3.1 is licensed under the Llama 3.1 Community License, "
+                "Copyright © Meta Platforms, Inc. All Rights Reserved"
+            ),
             "TAG": "Built with Meta Llama 3.",
             "MODEL_CARD": "https://github.com/meta-llama/llama-models/blob/main/models/llama3_1/MODEL_CARD.md",
             "PROMPT_CHAT": "_PROMPT_CHAT",
@@ -421,7 +437,10 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "SOURCE": "https://github.com/meta-llama/llama-models/tree/main/models/llama3_1",
             "LICENSE": "LLAMA 3.1 COMMUNITY LICENSE AGREEMENT",
             "LICENSE_URL": "https://raw.githubusercontent.com/meta-llama/llama-models/main/models/llama3_1/LICENSE",
-            "COMPLIANCE_MSG": "Llama 3.1 is licensed under the Llama 3.1 Community License, Copyright \u00a9 Meta Platforms, Inc. All Rights Reserved",
+            "COMPLIANCE_MSG": (
+                "Llama 3.1 is licensed under the Llama 3.1 Community License, "
+                "Copyright \u00a9 Meta Platforms, Inc. All Rights Reserved"
+            ),
             "TAG": "Built with Meta Llama 3.",
             "MODEL_CARD": "https://github.com/meta-llama/llama-models/blob/main/models/llama3_1/MODEL_CARD.md",
             "PROMPT_TOPIC_DETECT": "_PROMPT_TOPIC_DETECT",
@@ -443,7 +462,10 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "SOURCE": "https://github.com/meta-llama/llama-models/tree/main/models/llama3_1",
             "LICENSE": "LLAMA 3.1 COMMUNITY LICENSE AGREEMENT",
             "LICENSE_URL": "https://raw.githubusercontent.com/meta-llama/llama-models/main/models/llama3_1/LICENSE",
-            "COMPLIANCE_MSG": "Meta Llama 3 is licensed under the Meta Llama 3 Community License, Copyright © Meta Platforms, Inc. All Rights Reserved.",
+            "COMPLIANCE_MSG": (
+                "Meta Llama 3 is licensed under the Meta Llama 3 Community License, "
+                "Copyright © Meta Platforms, Inc. All Rights Reserved."
+            ),
             "TAG": "Built with Meta Llama 3.",
             "MODEL_CARD": "https://github.com/meta-llama/llama-models/blob/main/models/llama3_1/MODEL_CARD.md",
             "PROMPT_CHAT": "_PROMPT_CHECK_CHAT_MISTRAL",
@@ -466,7 +488,10 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "UPSTREAM_SOURCE": "https://huggingface.co/meta-llama/Llama-Guard-3-8B",
             "LICENSE": "LLAMA 3.1 COMMUNITY LICENSE AGREEMENT",
             "LICENSE_URL": "https://huggingface.co/meta-llama/Llama-Guard-3-8B/resolve/main/LICENSE",
-            "COMPLIANCE_MSG": "Llama Guard 3 is licensed under the Llama 3.1 Community License Agreement, Copyright © Meta Platforms, Inc. All Rights Reserved.",
+            "COMPLIANCE_MSG": (
+                "Llama Guard 3 is licensed under the Llama 3.1 Community License "
+                "Agreement, Copyright © Meta Platforms, Inc. All Rights Reserved."
+            ),
             "TAG": "Built with Meta Llama 3.",
             "MODEL_CARD": "https://ollama.com/library/llama-guard3",
             "PROMPT_CHAT": "_PROMPT_CHECK_CHAT_LLAMA_GUARD",
@@ -548,7 +573,9 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             },
             "API_KEY": "",
             "STREAMING_REQ": False,
-            "TRY_FALLBACK_URLS": True,  # True: try localhost/docker fallbacks on failure  False: only probe selected connection URL
+            "TRY_FALLBACK_URLS": True,
+            # True: try localhost/docker fallbacks on failure.
+            # False: only probe the selected connection URL.
             # Central GPU switch for ALL Ollama LLM calls:
             #   True  — let Ollama decide (normally GPU when available)
             #   False — force CPU-only inference (num_gpu=0 on every call)
@@ -585,7 +612,9 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             # Bearer token for the vLLM / LiteLLM server (might need sk- prefix).
             "API_KEY": "",
             "STREAMING_REQ": False,
-            "TRY_FALLBACK_URLS": True,  # True: try localhost/docker fallbacks on failure  False: only probe selected connection URL
+            "TRY_FALLBACK_URLS": True,
+            # True: try localhost/docker fallbacks on failure.
+            # False: only probe the selected connection URL.
             "REQUEST_TIMEOUT": 600.0,
             "LICENSE": "Apache-2.0",
             "LICENSE_URL": "https://raw.githubusercontent.com/vllm-project/vllm/main/LICENSE",
@@ -602,7 +631,11 @@ _MODELS: dict[str, dict[str, dict[str, Any]]] = {
             "BASE_URL": "http://<openwebui host>:3000",  # server IP, localhost or Docker host.docker.internalc
             "LICENSE": "Modified BSD-3-Clause (with branding clause)",
             "LICENSE_URL": "https://raw.githubusercontent.com/open-webui/open-webui/main/LICENSE",
-            "COMPLIANCE_MSG": "OpenWebUI is licensed under a modified BSD 3-Clause license with a branding-preservation clause. See LICENSE and LICENSE_HISTORY in the Open WebUI repository.",
+            "COMPLIANCE_MSG": (
+                "OpenWebUI is licensed under a modified BSD 3-Clause license with "
+                "a branding-preservation clause. See LICENSE and LICENSE_HISTORY "
+                "in the Open WebUI repository."
+            ),
             "MODEL_CARD": "https://github.com/open-webui/open-webui#readme",
             "USED_BY": ["RAGChatService"],
         },

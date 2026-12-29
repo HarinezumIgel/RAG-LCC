@@ -237,6 +237,7 @@ def test_ragchat_rejects_missing_collection_without_creating_it(
     rag = object.__new__(RAGChatImpl)
     rag.chromaDBHelper = helper
     rag.pretty = helper.pretty
+    rag.collection = collection  # loaded before
     rag.bm25_retriever = MagicMock(INDEX_FILENAME=index_filename)
     rag.graph_retriever = MagicMock(INDEX_FILENAME=index_filename)
     rag.regex_retriever = MagicMock(INDEX_FILENAME=index_filename)
@@ -249,6 +250,7 @@ def test_ragchat_rejects_missing_collection_without_creating_it(
             rag._set_vector_store(Session())
         create.assert_not_called()
 
+    assert rag.collection is None
     assert [item.name for item in client.list_collections()] == ["DocsToLoadOrClassify"]
     assert client.get_collection("DocsToLoadOrClassify").count() == 1
     assert isinstance(helper.pretty, MagicMock)

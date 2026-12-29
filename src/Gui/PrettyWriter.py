@@ -2,7 +2,7 @@ import logging
 import re
 import textwrap
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -42,7 +42,7 @@ class PrettyWriter:
 
     @staticmethod
     @contextmanager
-    def suppress_info() -> Iterator[None]:
+    def suppress_info() -> Generator[None, None, None]:
         """Quiet informational output in this execution context, not other requests."""
         token = _SUPPRESS_INFO.set(True)
         try:
@@ -202,7 +202,36 @@ class PrettyWriter:
         else:
             print(f"{color}{formatted}{RESET}")
 
-        # ——— Emit to runlog if logger was provided ———
+        self._log(severity, label, message)
+        return formatted
+
+    def write_plain(
+        self,
+        severity: str,
+        label: str,
+        message: str,
+        *,
+        display_formatter: Callable[[str], str] | None = None,
+    ) -> str:
+        """
+        Print a message without icon, label or wrapping, for output that needs
+        the full line width. It is always shown, like ``write(force=True)``;
+        ``severity`` and ``label`` are used only for the log entry.
+        """
+        if _SUPPRESS_INFO.get() and severity.strip().upper() not in {
+            "E",
+            "ERROR",
+            "W",
+            "WARNING",
+        }:
+            return ""
+        message = mask_sensitive_data(message)
+        print(display_formatter(message) if display_formatter is not None else message)
+        self._log(severity, label, message)
+        return message
+
+    def _log(self, severity: str, label: str, message: str) -> None:
+        """Emit to the runlog if a logger is available."""
         if self.logger is None:
             self.logger = self.globalsInstance.get_logger()
         if self.logger:
@@ -227,5 +256,3 @@ class PrettyWriter:
             log_level: int = level_map.get(lvl, logging.INFO)
             # log just the label + message (icons aren’t needed in file)
             self.logger.log(log_level, f"{label}: {message}")
-
-        return formatted

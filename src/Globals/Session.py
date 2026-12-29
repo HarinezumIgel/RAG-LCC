@@ -38,8 +38,8 @@ class Session:
             None  # Internal flag only, will not be shown to user
         )
         # Interactive metadata filters ({field: value}) applied as an extra
-        # ChromaDB `where` condition during retrieval (metadata! / metadata= /
-        # metadata- in-chat commands).
+        # ChromaDB `where` condition during retrieval (``metadata``
+        # at the settings prompt).
         self.metadata_filters: dict[str, str] = {}
         self.query: str | None = None
         # API input before command removal and operator-system-prompt composition.

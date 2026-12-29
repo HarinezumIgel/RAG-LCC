@@ -8,521 +8,372 @@ from Orchestrator.FlowConfig import FLOW_SWITCH_KEY_TO_FIELD
 COMMAND_SPECS: dict[str, dict[str, Any]] = {
     "referent_confidence_threshold": {
         "section": "Chat settings",
-        "prompt": "Minimum referent score (exclusive), from 0 to 1; unset inherits configuration.",
+        "prompt": "Minimum score for resolving a reference such as 'it', from 0 to 1. Higher is stricter.",
         "mode": "normal",
         "type": "float",
         "attr": "referent_confidence_threshold",
     },
     "referent_ambiguity_margin": {
         "section": "Chat settings",
-        "prompt": "Minimum lead over the next candidate, from 0 to 1; unset inherits configuration.",
+        "prompt": "Minimum lead over the next candidate for resolving a reference, from 0 to 1.",
         "mode": "normal",
         "type": "float",
         "attr": "referent_ambiguity_margin",
     },
+    "preferred_response_language": {
+        "section": "Chat settings",
+        "prompt": "Language of the answer, e.g. german. By default, the language of the question.",
+        "mode": "preferred_response_language",
+        "type": "str",
+        "attr": "preferred_response_language",
+    },
     "summary_length": {
         "section": "Summarize settings",
-        "prompt": "Summary detail: short, medium, long, very_long. Applies to every summary stage.",
+        "prompt": "Detail of summaries: short, medium, long or very_long.",
         "mode": "summary_length",
         "type": "str",
         "attr": "summary_length",
     },
     "summary_temperature": {
         "section": "Summarize settings",
-        "prompt": "Shared temperature for all summary stages, from 0 to 1.",
+        "prompt": "Randomness of summaries, from 0 to 1.",
         "mode": "normal",
         "type": "float",
         "attr": "summary_temperature",
     },
     "chunk_overlap": {
         "section": "Summarize settings",
-        "prompt": "Non-negative number of whole chunks to overlap between summary batches.",
+        "prompt": "Number of chunks that neighbouring summary batches share.",
         "mode": "normal",
         "type": "int",
         "attr": "chunk_overlap",
     },
     "collection": {
         "section": "Talk with",
-        "prompt": (
-            "Selects the active knowledge base or document collection. "
-            "This determines which embeddings, files, and Chat Context are used for retrieval. "
-            "Changing the collection resets file selections and context."
-        ),
+        "prompt": "Document collection to search. Changing it removes the pinned file and the metadata filters.",
         "mode": "normal",
         "type": "str",
         "attr": "collection_name",
     },
     "chat_name": {
         "section": "Talk with",
-        "prompt": (
-            "Sets the chat_name used for storing and retrieving Chat Context. "
-            "Useful when multiple people share the same environment or when you want isolated histories."
-        ),
+        "prompt": "Name of this chat, with its own history. Changing it removes the pinned file and metadata filters.",
         "mode": "chat_name",
         "type": "str",
         "attr": "chat_name",
     },
     "strategy": {
         "section": "Retrieval",
-        "prompt": (
-            "Chooses a predefined retrieval configuration (narrow, balanced_file_cap, wide, default). "
-            "Each strategy sets defaults for chunk selection, thresholds, and sampling parameters. "
-            "Use this when you want consistent behavior without manually tuning every value."
-        ),
+        "prompt": "Preset for chunk limits, threshold, weights and sampling. Choosing another replaces these values.",
         "mode": "strategy",
         "type": "string",
         "attr": "strategy",
     },
     "orchestrator_flow": {
         "section": "Retrieval",
-        "prompt": (
-            "Chooses a predefined retrieval-orchestration flow profile. "
-            "Flow profiles are configured in Config_Orchestrator.py and can enable/disable "
-            "query sources, guardrail legs, retriever switches, and shaping behavior. "
-            "Local/web stage execution is controlled by web_search/retrieve_mode. "
-            "Use orchestrator_flow! to pick one of the predefined profiles."
-        ),
+        "prompt": "Preset for the steps of a query. Choosing another replaces the switches, but keeps the weights.",
         "mode": "orchestrator_flow",
         "type": "string",
         "attr": "orchestrator_flow",
     },
     "flow_visualizer": {
         "section": "Retrieval",
-        "prompt": "Show the planned flow and searchable execution markers at debug level 3000.",
+        "prompt": "Show the flow and its steps during a query (debug level 3000), and the steps updated by a change.",
         "mode": "normal",
         "type": "bool",
         "attr": "flow_visualizer",
     },
     "indexed_queries_alternatives": {
         "section": "Retrieval",
-        "prompt": "Allow indexed retrievers to search generated query alternatives; unset inherits _INDEXED_QUERY.use_alternates.",
+        "prompt": "Also run BM25, graph and regex search with alternative wordings.",
         "mode": "normal",
         "type": "bool",
         "attr": "indexed_queries_alternatives",
     },
     "rerank_low_score_fallback": {
         "section": "Retrieval",
-        "prompt": "Allow low-score rerank fallback; unset inherits _RERANK_LOW_SCORE_FALLBACK.enabled. The flow and rerank gates also apply.",
+        "prompt": "Second switch for low_score_fallback; both must be on.",
         "mode": "normal",
         "type": "bool",
         "attr": "rerank_low_score_fallback",
     },
     "confidence_evaluation": {
         "section": "Confidence",
-        "prompt": (
-            "Retrieval diagnostics / answer-text review: off, heuristic, llm, or both. "
-            "Both shows separate sections without averaging. "
-            "Unset inherits the orchestration flow. Baseline HIGH/MEDIUM/LOW "
-            "confidence remains visible even when evaluation is off."
-        ),
+        "prompt": "Additional answer checks. The HIGH/MEDIUM/LOW rating is always shown.",
         "mode": "confidence_evaluation",
         "type": "str",
         "attr": "confidence_evaluation",
     },
     "main_retrieval_query_source": {
         "section": "Retrieval",
-        "prompt": (
-            "Primary retrieval query source selector. "
-            "Allowed values: REWRITTEN_QUERY | TRANSLATED_QUERY | ORIGINAL_QUERY."
-        ),
+        "prompt": "Version of the question used for the main search.",
         "mode": "normal",
         "type": "str",
         "attr": "main_retrieval_query_source",
     },
     "secondary_guardrail_query_source": {
         "section": "Retrieval",
-        "prompt": (
-            "Secondary retrieval query source selector. "
-            "Allowed values: REWRITTEN_QUERY | TRANSLATED_QUERY | ORIGINAL_QUERY."
-        ),
+        "prompt": "Version of the question used for the second search (secondary_query).",
         "mode": "normal",
         "type": "str",
         "attr": "secondary_guardrail_query_source",
     },
     "reranking_query_source": {
         "section": "Retrieval",
-        "prompt": (
-            "Query version the cross-encoder reranker scores against. "
-            "Allowed values: REWRITTEN_QUERY | TRANSLATED_QUERY | ORIGINAL_QUERY "
-            "(ORIGINAL_QUERY only with a multilingual reranker)."
-        ),
+        "prompt": "Version of the question used for reranking. ORIGINAL_QUERY needs a multilingual reranker.",
         "mode": "normal",
         "type": "str",
         "attr": "reranking_query_source",
     },
     "retrieval_language": {
         "section": "Retrieval",
-        "prompt": (
-            "Retrieval language: english (translate the question to English before "
-            "rewrite/retrieval) or native (keep the user's language; needs a "
-            "multilingual embedder and reranker). Overrides the flow for this session."
-        ),
+        "prompt": "Search in English, or in the language of the question.",
         "mode": "normal",
         "type": "str",
         "attr": "retrieval_language_override",
     },
     "rerank": {
         "section": "Retrieval",
-        "prompt": (
-            "Enables or disables the reranker (true/false or 1/0). "
-            "Flow profile run_rerank provides the baseline; this session switch overrides it. "
-            "Use rerank- to inherit the flow. "
-            "When enabled, retrieved chunks are re\u2011scored using a more accurate cross\u2011encoder. "
-            "This improves relevance at the cost of additional computation."
-        ),
+        "prompt": "Sort the chunks again with a more accurate but slower model.",
         "mode": "normal",
         "type": "bool",
         "attr": "rerank",
     },
     "vector_weight": {
         "section": "Retrieval",
-        "prompt": (
-            "Weight applied to vector (embedding) retrieval scores before RRF fusion. "
-            "Set to 0.0 to effectively disable vector retrieval in the merged ranking. "
-            "Relative to bm25_weight, graph_weight, and regex_weight."
-        ),
+        "prompt": "Weight of vector search when results are merged; 0 turns it off.",
         "mode": "normal",
         "type": "float",
         "attr": "vector_weight",
     },
     "hyde_weight": {
         "section": "Retrieval",
-        "prompt": "HyDE RRF weight; 0 skips hypothetical passage generation and search.",
+        "prompt": "Weight of HyDE search when results are merged; 0 turns it off.",
         "mode": "normal",
         "type": "float",
         "attr": "hyde_weight",
     },
     "bm25_weight": {
         "section": "Retrieval",
-        "prompt": (
-            "Weight applied to BM25 keyword retrieval scores before RRF fusion. "
-            "Set to 0.0 to effectively disable BM25 in the merged ranking. "
-            "Relative to vector_weight, graph_weight, and regex_weight."
-        ),
+        "prompt": "Weight of BM25 search when results are merged; 0 turns it off.",
         "mode": "normal",
         "type": "float",
         "attr": "bm25_weight",
     },
     "graph_weight": {
         "section": "Retrieval",
-        "prompt": (
-            "Weight applied to graph (entity co-occurrence) retrieval scores before RRF fusion. "
-            "Set to 0.0 to effectively disable graph retrieval in the merged ranking. "
-            "Relative to vector_weight, bm25_weight, and regex_weight."
-        ),
+        "prompt": "Weight of graph search when results are merged; 0 turns it off.",
         "mode": "normal",
         "type": "float",
         "attr": "graph_weight",
     },
     "regex_weight": {
         "section": "Retrieval",
-        "prompt": (
-            "Weight applied to regex (content verb/noun) retrieval scores before RRF fusion. "
-            "Set to 0.0 to effectively disable regex retrieval in the merged ranking. "
-            "Relative to vector_weight, bm25_weight, and graph_weight."
-        ),
+        "prompt": "Weight of regex search when results are merged; 0 turns it off.",
         "mode": "normal",
         "type": "float",
         "attr": "regex_weight",
     },
     "web_search": {
         "section": "Retrieval",
-        "prompt": (
-            "Control web search mode. "
-            "local_only = use only local indexes. "
-            "local_and_web = query the web via DuckDuckGo and merge results with local retrieval. "
-            "web_only = skip all local indexes; use web search only. "
-            "Can be set permanently for a model via OpenWebUI → Admin → Models → Advanced Parameters (web_search=local_and_web)."
-        ),
+        "prompt": "Where to search: your documents, the web, or both. Web search sends your question to the internet.",
         "mode": "web_search",
         "type": "str",
         "attr": "web_search",
     },
     "web_weight": {
         "section": "Retrieval",
-        "prompt": (
-            "Weight applied to web search results before RRF fusion. "
-            "Set to 0.0 to exclude web results from the merged ranking. "
-            "Relative to vector_weight, bm25_weight, graph_weight, and regex_weight. "
-            "Can be set permanently for a model via OpenWebUI → Admin → Models → Advanced Parameters (e.g. web_weight=0.5)."
-        ),
+        "prompt": "Weight of web results when results are merged; 0 excludes them.",
         "mode": "normal",
         "type": "float",
         "attr": "web_weight",
     },
     "fetch_page_content": {
         "section": "Retrieval",
-        "prompt": (
-            "Controls how web results are used. "
-            "'snippets only' = use the search snippet as the document text (fast, default). "
-            "'fetch pages' = fetch the full page and extract main text (slower, more content). "
-            "Can be set permanently for a model via OpenWebUI → Admin → Models → Advanced Parameters (fetch_page_content=true)."
-        ),
+        "prompt": "Use only the snippets of the search results (fast), or fetch the full pages (slower).",
         "mode": "fetch_page_content",
         "type": "str",
         "attr": "fetch_page_content",
     },
     "web_fetch_k": {
         "section": "Retrieval",
-        "prompt": (
-            "Number of web documents fetched per query when web search is enabled. "
-            "Overrides _WEB_SEARCH.max_results for this session only. "
-            "Can be set permanently for a model via OpenWebUI → Admin → Models → "
-            "Advanced Parameters (web_fetch_k=10)."
-        ),
+        "prompt": "Number of web results fetched per query.",
         "mode": "normal",
         "type": "int",
         "attr": "web_fetch_k",
     },
     "web_rerank_threshold": {
         "section": "Retrieval",
-        "prompt": (
-            "Minimum cross-encoder score a web result must reach after reranking. "
-            "0.0 = no additional filtering (default \u2014 web results are already "
-            "quality-gated by bm25_pre_filter and cosine_pre_filter). "
-            "Raise for stricter post-rerank filtering (e.g. web_rerank_threshold=0.05). "
-            "Unlike threshold, this applies only to web-sourced chunks."
-        ),
+        "prompt": "Minimum rerank score of a web result; 0 keeps all.",
         "mode": "normal",
         "type": "float",
         "attr": "web_rerank_threshold",
     },
     "fetch_k": {
         "section": "Retrieval",
-        "prompt": (
-            "Defines how many chunks each retriever (vector, BM25, graph, regex) fetches before filtering and fusion. "
-            "Higher values increase recall but may introduce noise. "
-            "Lower values improve precision but risk missing relevant context."
-        ),
+        "prompt": "Number of chunks each retriever fetches. More finds more, but adds noise.",
         "mode": "normal",
         "type": "int",
         "attr": "retriever_k",
     },
     "context_chunks": {
         "section": "Retrieval",
-        "prompt": (
-            "Sets the maximum number of chunks kept after all filters and reranking. "
-            "This controls how much context the model sees. "
-            "A larger value helps with broad questions; a smaller one keeps responses focused."
-        ),
+        "prompt": "Maximum number of chunks given to the model after filtering and reranking.",
         "mode": "normal",
         "type": "int",
         "attr": "final_chunks_to_llm",
     },
     "threshold": {
         "section": "Retrieval",
-        "prompt": (
-            "Minimum similarity score a chunk must meet to be considered relevant. "
-            "Raising the threshold increases precision but may drop borderline‑useful chunks. "
-            "Lowering it increases recall but risks including irrelevant text."
-        ),
+        "prompt": "Minimum relevance of a chunk, from 0 to 1. Higher is stricter.",
         "mode": "normal",
         "type": "float",
         "attr": "chroma_threshold",
     },
     "max_output_tokens": {
         "section": "Retrieval",
-        "prompt": (
-            "Cap the number of output tokens the model may generate in its reply. "
-            "Leave unset to use the fully dynamic budget. "
-            "A warning is shown if the value exceeds the computed budget; "
-            "Ollama will then receive the dynamic value instead "
-            "(e.g. max_output_tokens=512 for short answers)."
-        ),
+        "prompt": "Maximum length of the answer in tokens. By default, calculated for each question.",
         "mode": "normal",
         "type": "int",
         "attr": "max_output_tokens_override",
     },
     "context_size": {
         "section": "Retrieval",
-        "prompt": (
-            "KV-cache / context window size sent to Ollama as num_ctx. "
-            "Leave unset to use the auto-detected model limit (capped by TOKEN_BUDGET_CONTEXT_CAP). "
-            "Setting this higher than the hardware cap is ignored with a warning. "
-            "Use a lower value to reduce VRAM usage on constrained hardware "
-            "(e.g. context_size=4096)."
-        ),
+        "prompt": "Context window in tokens. By default, the limit of the model.",
         "mode": "normal",
         "type": "int",
         "attr": "context_size_override",
     },
     "terminal_line_size": {
         "section": "Retrieval",
-        "prompt": (
-            "Width (in characters) used for wrapping terminal output. "
-            "Increase for wide terminals to reduce line wrapping in debug tables; "
-            "decrease for narrow windows (e.g. terminal_line_size=120)."
-        ),
+        "prompt": "Width of the terminal output in characters, at least 40.",
         "mode": "terminal_line_size",
         "type": "int",
     },
     "temperature": {
         "section": "Retrieval",
-        "prompt": (
-            "Controls randomness in the model’s generation. "
-            "Lower values produce deterministic, factual answers; higher values increase creativity and variation. "
-            "Use low temperature for compliance, code, and precise Q&A; use higher values for brainstorming."
-        ),
+        "prompt": "Randomness of the answer. Lower values make it more predictable.",
         "mode": "normal",
         "type": "float",
         "attr": "temperature",
     },
     "top_p": {
         "section": "Retrieval",
-        "prompt": (
-            "Nucleus sampling threshold that limits token selection to the smallest set whose cumulative probability reaches p. "
-            "Lower values restrict generation to highly probable tokens; higher values allow more diverse outputs. "
-            "This is a softer, more adaptive alternative to top_k."
-        ),
+        "prompt": "Choose only among the most likely tokens whose probabilities add up to this value.",
         "mode": "normal",
         "type": "float",
         "attr": "top_p",
     },
     "top_k": {
         "section": "Retrieval",
-        "prompt": (
-            "Limits generation to the top k most likely next tokens. "
-            "Smaller values reduce noise and hallucination risk; larger values increase creativity. "
-            "Use this together with top_p to shape the model’s output behavior."
-        ),
+        "prompt": "Choose only among this many most likely tokens.",
         "mode": "normal",
         "type": "int",
         "attr": "top_k",
     },
     "file": {
         "section": "File Input",
-        "prompt": (
-            "Selects a specific file from the active collection to query. "
-            "Useful when you want to restrict retrieval to a single document. "
-            "The file picker helps you avoid typos and path issues."
-        ),
+        "prompt": "Search only this file, given by name.",
         "mode": "file",
         "type": "string",
         "attr": "file_name",
     },
     "path": {
         "section": "File Input",
-        "prompt": (
-            "Same as 'file', but allows selecting by full path. "
-            "Useful when working with external or newly added files."
-        ),
+        "prompt": "Search only this file, given by full path.",
         "mode": "path",
         "type": "string",
         "attr": "path_name",
     },
     "metadata": {
         "section": "File Input",
-        "prompt": (
-            "Filters retrieval to chunks whose metadata matches selected "
-            "field=value pairs (author, dates, page label, file size, …). "
-            "metadata! opens a picker to select multiple fields/values; "
-            "metadata=Field:Value assigns one directly; metadata- clears all."
-        ),
+        "prompt": "Search only chunks with this metadata, e.g. metadata=Language:en or metadata=WordCount>500. Enter metadata to list the fields.",
         "mode": "metadata",
         "type": "string",
         "attr": "metadata_filters",
     },
     "file_cap": {
         "section": "File Input",
-        "prompt": (
-            "Sets the maximum number of chunks allowed per file (balanced_file_cap / default strategy). "
-            "Prevents large files from dominating retrieval. "
-            "Helps maintain balanced context across multiple documents."
-        ),
+        "prompt": "Maximum number of chunks per file. Used only by the BALANCED_FILE_CAP strategy.",
         "mode": "normal",
         "type": "int",
         "attr": "per_file_limit",
     },
     "use_chat_context": {
         "section": "Chat Context",
-        "prompt": (
-            "Enables or disables retrieval from previous chat messages. "
-            "When enabled, the system treats past conversation turns as additional context chunks. "
-            "Useful for multi‑turn reasoning or long workflows."
-        ),
+        "prompt": "Use earlier questions and answers of this chat.",
         "mode": "normal",
         "type": "bool",
         "attr": "use_chat_context",
     },
     "history_keep": {
         "section": "Chat Context",
-        "prompt": (
-            "Pruning threshold per chat, file filter and query language. "
-            "When the count exceeds this value, the oldest `history_prune` entries "
-            "are joined into one entry before the next turn is added."
-        ),
+        "prompt": "Maximum number of history entries. Beyond it, the oldest entries are joined.",
         "mode": "normal",
         "type": "int",
         "attr": "turns",
     },
     "history_prune": {
         "section": "Chat Context",
-        "prompt": (
-            "Pruning granularity: number of oldest entries joined into one "
-            "entry per pruning pass. The original text is retained."
-        ),
+        "prompt": "Number of oldest history entries joined into one. Their text is kept.",
         "mode": "normal",
         "type": "int",
         "attr": "prune_batch",
     },
     "rewrite_context": {
         "section": "Chat Context",
-        "prompt": (
-            "Number of most recent chat turns considered for salient referent "
-            "analysis. 0 uses all fetched turns. Latest-answer rewriting uses "
-            "only the newest compatible answer regardless of this setting."
-        ),
+        "prompt": "Number of recent turns considered when resolving references; 0 means all.",
         "mode": "normal",
         "type": "int",
         "attr": "max_history_turns",
     },
     "debug_level": {
         "section": "Chat Context",
-        "prompt": (
-            "Sets the verbosity of debug output. "
-            "Accepts a plain level number (e.g. '3000') for <= mode, "
-            "'ge 3000' for explicit >= mode, 'is 3000' for exact-match mode, "
-            "or 'le 3000' for <= mode (this level and all below). "
-            "Higher levels show internal decisions, scoring, and filtering steps. "
-            "Useful for diagnosing retrieval behavior or teaching how the pipeline works."
-        ),
+        "prompt": "Detail of the debug output; 0 is silent. debug_mode sets which levels are shown.",
         "mode": "debug",
         "type": "debug_level",
         "attr": "debug_level",
     },
     "debug_mode": {
         "section": "Chat Context",
-        "prompt": (
-            "Sets the comparison mode for debug_level. "
-            "'ge' activates the selected level and all above it (>=). "
-            "'is' activates that exact level only (==). "
-            "'le' activates that level and all below it (<=)."
-        ),
+        "prompt": "Debug levels to show: up to debug_level (le), from it upwards (ge), or only it (is).",
         "mode": "debug_mode",
         "type": "str",
         "attr": "debug_mode",
     },
     "help": {
         "section": "General",
-        "prompt": (
-            "Displays detailed help for all available commands. "
-            "Use help? to show this information at any time."
-        ),
+        "prompt": "Explain the commands and all settings.",
         "mode": "help",
     },
     "mark_text": {
         "section": "Visual",
-        "prompt": (
-            "When enabled, every retrieved local PDF source is highlighted "
-            "in memory and opened from a short-lived temp file (auto-deleted "
-            "on exit). The original files are not modified. "
-            "Currently supports PDF only; other document types are "
-            "skipped silently."
-        ),
+        "prompt": "Highlight the supporting passages in the answer and in copies of the source documents.",
         "mode": "normal",
         "type": "bool",
         "attr": "mark_text",
     },
+}
+
+# Explanations of the flow switches, which have no entry of their own above.
+FLOW_SWITCH_PROMPTS: dict[str, str] = {
+    "query_rewrite": "How a follow-up question is completed from the chat before searching.",
+    "keyword_action_splitter": "Separate what to search for from what to do with it, e.g. 'create a table'.",
+    "pronoun_subst": "Replace pronouns such as 'it' by what they refer to.",
+    "secondary_query": "Also search with a second version of the question.",
+    "per_language_indexed_query": "Adapt BM25, graph and regex queries to each language of the documents.",
+    "indexed_translate": "Translate BM25, graph and regex queries into the languages of the documents.",
+    "indexed_wordnet": "Add WordNet synonyms to BM25, graph and regex queries.",
+    "orig_lang_vector": "Also search with the original, untranslated question.",
+    "vector_alternates": "Also run vector search with alternative wordings.",
+    "vector": "Search by meaning, using embeddings.",
+    "hyde": "Search with a passage that the model writes as a possible answer. It is never used as evidence.",
+    "bm25": "Search by keywords.",
+    "graph": "Search by entities that occur together.",
+    "regex": "Search by the verbs and nouns of the question.",
+    "low_score_fallback": "If reranking scores all chunks low, keep the best ones in search order.",
+    "low_recall_rescue": "If too few chunks remain, add back relevant ones that were already found.",
+    "grounding": "Check whether the sources support the answer.",
 }
 
 FLOW_SWITCH_TO_SESSION_ATTR: dict[str, str] = {
@@ -553,52 +404,13 @@ FRIENDLY_TOKEN_MAP: dict[str, str] = {
     "grounding": "enable_grounding",
 }
 
-PARSER_ONLY_TOKENS: list[str] = ["show"]
-
-EXTRA_TOKENS: list[str] = ["context"]
-
-ASK_DIRECT_VALUE_TOKENS: set[str] = {
-    "flow_visualizer",
-    "referent_confidence_threshold",
-    "referent_ambiguity_margin",
-    "summary_temperature",
-    "chunk_overlap",
-    "confidence_evaluation",
-    "fetch_k",
-    "window",
-    "threshold",
-    "max_output_tokens",
-    "context_size",
-    "temperature",
-    "top_p",
-    "top_k",
-    "file_cap",
-    "rerank",
-    "vector_weight",
-    "hyde_weight",
-    "bm25_weight",
-    "graph_weight",
-    "regex_weight",
-    "web_weight",
-    "web_fetch_k",
-    "web_rerank_threshold",
-    "use_chat_context",
-    "history_keep",
-    "history_prune",
-    "rewrite_context",
-    "main_retrieval_query_source",
-    "secondary_guardrail_query_source",
-    "reranking_query_source",
-    "retrieval_language",
-    "mark_text",
-}
-
 SET_DIRECT_VALUE_TOKENS: set[str] = {
     "flow_visualizer",
     "indexed_queries_alternatives",
     "rerank_low_score_fallback",
     "referent_confidence_threshold",
     "referent_ambiguity_margin",
+    "preferred_response_language",
     "summary_length",
     "summary_temperature",
     "chunk_overlap",
@@ -636,9 +448,34 @@ SET_DIRECT_VALUE_TOKENS: set[str] = {
     "mark_text",
 }
 
+# Settings whose baseline comes from the active strategy.
+STRATEGY_DEFAULT_TOKENS: frozenset[str] = frozenset(
+    {
+        "fetch_k",
+        "context_chunks",
+        "threshold",
+        "temperature",
+        "top_p",
+        "top_k",
+        "vector_weight",
+        "hyde_weight",
+        "bm25_weight",
+        "graph_weight",
+        "regex_weight",
+        "web_weight",
+        "file_cap",
+        "use_chat_context",
+        "history_keep",
+        "history_prune",
+        "rewrite_context",
+    }
+)
+
 SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
     "Chat settings": {
-        "Debug": ("debug_level", "debug_mode"),
+        "Talk with": ("collection", "chat_name"),
+        "Pinned file/metadata": ("file", "path", "metadata", "file_cap"),
+        "Web search": ("web_search",),
         "Chat Context": (
             "use_chat_context",
             "history_keep",
@@ -652,11 +489,10 @@ SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
             "referent_confidence_threshold",
             "referent_ambiguity_margin",
         ),
-        "Talk with": ("collection", "chat_name"),
-        "File Input": ("file", "path", "metadata", "file_cap"),
         "Visual": ("mark_text",),
         "Response": ("preferred_response_language",),
-        "Commands": ("help",),
+        "Display": ("terminal_line_size", "flow_visualizer"),
+        "Debug": ("debug_level", "debug_mode"),
     },
     "Summarize settings": {
         "Summary": ("summary_length", "summary_temperature", "chunk_overlap"),
@@ -681,7 +517,7 @@ SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
             "history_prune",
             "rewrite_context",
         ),
-        "Output": ("max_output_tokens", "context_size", "terminal_line_size"),
+        "Output": ("max_output_tokens", "context_size"),
         "API passthrough": ("extra_ollama_options", "ollama_top_level_params"),
         "Web": (
             "web_search",
@@ -693,7 +529,7 @@ SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]] = {
         ),
     },
     "Orchestration settings": {
-        "Orchestration strategy": ("orchestrator_flow", "flow_visualizer"),
+        "Orchestration strategy": ("orchestrator_flow",),
         "Orchestrator overrides": (),
         "Confidence": ("confidence_evaluation",),
         "Flow selectors": (

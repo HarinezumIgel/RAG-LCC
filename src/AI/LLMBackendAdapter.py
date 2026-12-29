@@ -263,6 +263,12 @@ class VllmBackendAdapter(LLMBackendAdapter):
             "top_k": options.get("top_k"),
             "max_tokens": options.get("num_predict"),
             "seed": options.get("seed"),
+            "stop": options.get("stop"),
+            "min_p": options.get("min_p"),
+            "frequency_penalty": options.get("frequency_penalty"),
+            "presence_penalty": options.get("presence_penalty"),
+            # vLLM uses its own name for Ollama's repeat_penalty.
+            "repetition_penalty": options.get("repeat_penalty"),
         }
         if top_level_params:
             payload.update(top_level_params)

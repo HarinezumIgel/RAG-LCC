@@ -82,7 +82,7 @@ class _Shell:
 # ===========================================================================
 
 _OSC8_POSITIVE_ENVS: list[dict[str, str]] = [
-    {"WT_SESSION": "some-uuid"},                        # Windows Terminal
+    {"WT_SESSION": "some-uuid"},  # Windows Terminal
     {"TERM_PROGRAM": "iTerm.app"},
     {"TERM_PROGRAM": "vscode"},
     {"TERM_PROGRAM": "WezTerm"},
@@ -98,12 +98,12 @@ _OSC8_POSITIVE_ENVS: list[dict[str, str]] = [
 ]
 
 _OSC8_NEGATIVE_ENVS: list[dict[str, str]] = [
-    {},                                                 # bare environment
-    {"TERM": "xterm-256color"},                        # generic xterm — no OSC 8
+    {},  # bare environment
+    {"TERM": "xterm-256color"},  # generic xterm — no OSC 8
     {"TERM": "screen"},
-    {"VTE_VERSION": "4999"},                           # too old
+    {"VTE_VERSION": "4999"},  # too old
     {"VTE_VERSION": "0"},
-    {"VTE_VERSION": "bad"},                            # non-numeric — shouldn't crash
+    {"VTE_VERSION": "bad"},  # non-numeric — shouldn't crash
     {"TERM_PROGRAM": "someunknownterminal"},
 ]
 
@@ -113,8 +113,15 @@ class TestSupportsOsc8:
     def test_returns_true_for_known_osc8_terminals(self, env, monkeypatch):
         from Chat.MarkedDocsViewer import supports_osc8
 
-        for key in ("WT_SESSION", "TERM_PROGRAM", "WEZTERM_EXECUTABLE",
-                    "KITTY_WINDOW_ID", "TERM", "GHOSTTY_RESOURCES_DIR", "VTE_VERSION"):
+        for key in (
+            "WT_SESSION",
+            "TERM_PROGRAM",
+            "WEZTERM_EXECUTABLE",
+            "KITTY_WINDOW_ID",
+            "TERM",
+            "GHOSTTY_RESOURCES_DIR",
+            "VTE_VERSION",
+        ):
             monkeypatch.delenv(key, raising=False)
         for k, v in env.items():
             monkeypatch.setenv(k, v)
@@ -124,8 +131,15 @@ class TestSupportsOsc8:
     def test_returns_false_for_unsupported_terminals(self, env, monkeypatch):
         from Chat.MarkedDocsViewer import supports_osc8
 
-        for key in ("WT_SESSION", "TERM_PROGRAM", "WEZTERM_EXECUTABLE",
-                    "KITTY_WINDOW_ID", "TERM", "GHOSTTY_RESOURCES_DIR", "VTE_VERSION"):
+        for key in (
+            "WT_SESSION",
+            "TERM_PROGRAM",
+            "WEZTERM_EXECUTABLE",
+            "KITTY_WINDOW_ID",
+            "TERM",
+            "GHOSTTY_RESOURCES_DIR",
+            "VTE_VERSION",
+        ):
             monkeypatch.delenv(key, raising=False)
         for k, v in env.items():
             monkeypatch.setenv(k, v)
@@ -135,6 +149,7 @@ class TestSupportsOsc8:
 # ===========================================================================
 # _open_marked_documents — OSC 8 path
 # ===========================================================================
+
 
 class TestOpenMarkedDocumentsOsc8:
     def _make_marked(self, tmp_path: Path) -> list[tuple[str, bytes]]:
@@ -164,7 +179,9 @@ class TestOpenMarkedDocumentsOsc8:
         shell = _Shell()
         shell._open_marked_documents(self._make_marked(tmp_path))
 
-    def test_osc8_path_includes_filename_in_link_text(self, tmp_path, monkeypatch, capsys):
+    def test_osc8_path_includes_filename_in_link_text(
+        self, tmp_path, monkeypatch, capsys
+    ):
         monkeypatch.setenv("WT_SESSION", "test-uuid")
         monkeypatch.setattr("atexit.register", _noop)
 
@@ -179,10 +196,18 @@ class TestOpenMarkedDocumentsOsc8:
 # _open_marked_documents — picker path
 # ===========================================================================
 
+
 class TestOpenMarkedDocumentsPicker:
     def _clean_osc8_env(self, monkeypatch):
-        for key in ("WT_SESSION", "TERM_PROGRAM", "WEZTERM_EXECUTABLE",
-                    "KITTY_WINDOW_ID", "TERM", "GHOSTTY_RESOURCES_DIR", "VTE_VERSION"):
+        for key in (
+            "WT_SESSION",
+            "TERM_PROGRAM",
+            "WEZTERM_EXECUTABLE",
+            "KITTY_WINDOW_ID",
+            "TERM",
+            "GHOSTTY_RESOURCES_DIR",
+            "VTE_VERSION",
+        ):
             monkeypatch.delenv(key, raising=False)
 
     def _make_marked(self, tmp_path: Path) -> list[tuple[str, bytes]]:
@@ -217,8 +242,10 @@ class TestOpenMarkedDocumentsPicker:
         opened: list[str] = []
         monkeypatch.setattr("builtins.input", _noop_str)
         import Chat.MarkedDocsViewer as _mdv
+
         def _record(p: Path) -> None:
             opened.append(str(p))
+
         monkeypatch.setattr(_mdv, "_open_with_os", _record)
 
         shell = _Shell()
@@ -233,8 +260,10 @@ class TestOpenMarkedDocumentsPicker:
         responses = iter(["1", ""])  # choose 1, then Enter to exit
         monkeypatch.setattr("builtins.input", lambda *a: next(responses))  # type: ignore[reportUnknownParameterType]
         import Chat.MarkedDocsViewer as _mdv
+
         def _record(p: Path) -> None:
             opened.append(str(p))
+
         monkeypatch.setattr(_mdv, "_open_with_os", _record)
 
         shell = _Shell()
@@ -250,8 +279,10 @@ class TestOpenMarkedDocumentsPicker:
         responses = iter(["99", "abc", "1", ""])
         monkeypatch.setattr("builtins.input", lambda *a: next(responses))  # type: ignore[reportUnknownParameterType]
         import Chat.MarkedDocsViewer as _mdv
+
         def _record(p: Path) -> None:
             opened.append(str(p))
+
         monkeypatch.setattr(_mdv, "_open_with_os", _record)
 
         shell = _Shell()
@@ -296,6 +327,7 @@ class TestOpenMarkedDocumentsPicker:
 class TestCleanupDir:
     def test_raises_when_project_root_is_empty(self, tmp_path):
         import Chat.MarkedDocsViewer as _mdv
+
         d = tmp_path / "rag_marked_test"
         d.mkdir()
         with pytest.raises(RuntimeError, match="project_root is not set"):
@@ -303,6 +335,7 @@ class TestCleanupDir:
 
     def test_raises_when_project_root_is_missing(self, tmp_path):
         import Chat.MarkedDocsViewer as _mdv
+
         d = tmp_path / "rag_marked_test"
         d.mkdir()
         with pytest.raises(RuntimeError, match="project_root is not set"):
@@ -310,6 +343,7 @@ class TestCleanupDir:
 
     def test_raises_when_path_outside_project_root(self, tmp_path):
         import Chat.MarkedDocsViewer as _mdv
+
         project_root = tmp_path / "project"
         project_root.mkdir()
         outside = tmp_path / "outside"
@@ -340,6 +374,7 @@ class TestCleanupDir:
 
     def test_deletes_dir_within_project_root(self, tmp_path):
         import Chat.MarkedDocsViewer as _mdv
+
         project_root = tmp_path / "project"
         project_root.mkdir()
         d = project_root / "tmp" / "ragchat" / "rag_marked_xyz"
@@ -362,7 +397,8 @@ class TestCleanupDir:
         monkeypatch.setenv("USERPROFILE", str(home))
         with pytest.raises(ValueError, match="Home shorthand"):
             _mdv._cleanup_dir(
-                str(target), project_root=os.path.join("~", "project"),
+                str(target),
+                project_root=os.path.join("~", "project"),
                 file_utils=_FileUtilsGuard(),
             )
         assert target.exists()
@@ -413,7 +449,9 @@ class TestCleanupDir:
         # rmtree is mocked so a drive/fs root is never actually deleted; if the
         # guard is bypassed the AssertionError fails the test loudly.
         def _fail_rmtree(*a: Any, **kw: Any) -> None:
-            raise AssertionError("shutil.rmtree reached with drive root — guard failed!")
+            raise AssertionError(
+                "shutil.rmtree reached with drive root — guard failed!"
+            )
 
         monkeypatch.setattr("shutil.rmtree", _fail_rmtree)
 
@@ -429,7 +467,9 @@ class TestCleanupDir:
         import Chat.MarkedDocsViewer as _mdv
 
         def _fail_rmtree(*a: Any, **kw: Any) -> None:
-            raise AssertionError("shutil.rmtree reached with drive root — guard failed!")
+            raise AssertionError(
+                "shutil.rmtree reached with drive root — guard failed!"
+            )
 
         monkeypatch.setattr("shutil.rmtree", _fail_rmtree)
         monkeypatch.setattr(_mdv.os.path, "exists", lambda _path: True)
@@ -457,7 +497,9 @@ class TestCleanupDir:
             )
 
     def test_process_cleanup_removes_only_its_ragchat_temp_directory(
-        self, tmp_path, monkeypatch,
+        self,
+        tmp_path,
+        monkeypatch,
     ):
         import Chat.MarkedDocsViewer as _mdv
 
@@ -576,15 +618,19 @@ class TestStartupSweep:
 
 
 class TestOpenGroundedAnswerHtml:
-    def test_disabled_listener_warns_without_writing_or_opening(self, monkeypatch, capsys):
+    def test_disabled_listener_warns_without_writing_or_opening(
+        self, monkeypatch, capsys
+    ):
         import Chat.MarkedDocsViewer as _mdv
 
         monkeypatch.setattr(
-            _mdv.tempfile, "mkdtemp",
+            _mdv.tempfile,
+            "mkdtemp",
             lambda **kwargs: pytest.fail("HTML temp file created"),
         )
         monkeypatch.setattr(
-            _mdv, "_open_with_os",
+            _mdv,
+            "_open_with_os",
             lambda path: pytest.fail("OS viewer opened without a click"),
         )
         pretty = _PrettyRecorder()
@@ -601,12 +647,16 @@ class TestOpenGroundedAnswerHtml:
 
     @pytest.mark.parametrize("suffix", [".html", ".htm", ".HTML"])
     def test_disabled_html_sources_warn_without_file_links_or_picker(
-        self, suffix, monkeypatch, capsys,
+        self,
+        suffix,
+        monkeypatch,
+        capsys,
     ):
         import Chat.MarkedDocsViewer as _mdv
 
         monkeypatch.setattr(
-            _mdv.tempfile, "mkdtemp",
+            _mdv.tempfile,
+            "mkdtemp",
             lambda **kwargs: pytest.fail("HTML temp file created"),
         )
         monkeypatch.setattr(

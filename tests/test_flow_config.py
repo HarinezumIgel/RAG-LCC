@@ -86,7 +86,8 @@ class TestShippedCatalog:
     def test_hyde_is_opt_in_for_shipped_and_older_custom_flows(self):
         assert all(
             profile["run_hyde"] is False
-            for profile in Config_Orchestrator._ORCHESTRATION_FLOWS.values()
+            for name, profile in Config_Orchestrator._ORCHESTRATION_FLOWS.items()
+            if name != "MONSTER"
         )
         cfg = _shipped_cfg(
             _ORCHESTRATION_FLOWS={"CUSTOM": {"run_vector": True}},
@@ -96,6 +97,21 @@ class TestShippedCatalog:
             SimpleNamespace(cfg=cfg)
         ).resolve_orchestration_flow_profile(_session(orchestrator_flow="CUSTOM"))
         assert profile.enable_hyde_retriever is False
+
+    def test_monster_resolves_all_flow_switches(self) -> None:
+        cfg = _shipped_cfg()
+        assert FlowConfig.select_flow_name(cfg, "monster") == "MONSTER"
+        profile = OrchestratorOverrides(
+            SimpleNamespace(cfg=cfg)
+        ).resolve_orchestration_flow_profile(_session(orchestrator_flow="MONSTER"))
+        assert profile.name == "MONSTER"
+        for field in FlowConfig.FLOW_SWITCH_KEY_TO_FIELD.values():
+            assert getattr(profile, field) is True, field
+        assert profile.retrieval_language_mode == "ENGLISH"
+        assert profile.main_retrieval_query_source == "REWRITTEN_QUERY"
+        assert profile.secondary_guardrail_query_source == "TRANSLATED_QUERY"
+        assert profile.reranking_query_source == "REWRITTEN_QUERY"
+        assert profile.confidence_evaluation == "both"
 
     @pytest.mark.parametrize(
         "legacy, current",

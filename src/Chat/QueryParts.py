@@ -1,25 +1,27 @@
 # Local module imports
+import io
 import os
 # Standard library imports
 import re
 import shutil
-from typing import Any, List
+import sys
+from contextlib import AbstractContextManager, redirect_stdout
+from copy import copy
+from typing import Any, Callable, List
 
 from InquirerPy import inquirer as _inquirer  # type: ignore[attr-defined]
 
 inquirer: Any = _inquirer
 from InquirerPy.base.control import Choice  # type: ignore[attr-defined]
-from InquirerPy.validator import ValidationError  # type: ignore[attr-defined]
-from rich.console import Console
-from rich.text import Text
 
 from AI.TokenBudget import TokenBudget
 from Chat.ContextSummarizer import ContextSummarizer
 from Chat.Query.QueryCommandMetadata import COMMAND_SPECS as _COMMAND_SPECS
-from Chat.Query.QueryCommandMetadata import EXTRA_TOKENS
-from Chat.Query.QueryRewriteMode import resolve_rewrite_mode
-from Chat.Query.ReferentResolver import ReferentResolver
-from Chat.QuerySettingsPresenter import QuerySettingsPresenter
+from Chat.Query.QueryCommandMetadata import (FLOW_SWITCH_PROMPTS,
+                                             STRATEGY_DEFAULT_TOKENS)
+from Chat.Query.QueryRewriteMode import REWRITE_MODES
+from Chat.QuerySettingsPresenter import (SETTINGS_LINE_WIDTH,
+                                         QuerySettingsPresenter)
 from Chat.RAGChatImpl import RAGChatImpl
 from Chat.SessionSettingsApplier import SessionSettingsApplier
 from Commons.SingletonMixin import SingletonMixin
@@ -27,16 +29,25 @@ from Config.Config import Config
 from Configuration.Config_QueryCommand import QUERY_COMMAND_CONFIG
 from Globals.Session import Session
 from Gui.CollectionPicker import CollectionPicker
+from Gui.Colors import GREEN, RESET
 from Gui.FileList import FileList
+from Gui.FlowEditor import FlowEditor
 from Gui.HistoryManager import HistoryManager
 from Gui.MetadataPicker import MetadataPicker
-from Gui.Picker import PickerCancelled, pick_value
+from Gui.Picker import (FilterRemoved, PickerCancelled, marked_values,
+                        pick_value)
 from Gui.PrettyWriter import PrettyWriter
+from Gui.SettingsEditor import SettingsListEditor
+from Helpers.FilterConditions import describe
 from Helpers.Helpers import Helpers
 from Helpers.LanguageConfig import (get_active_language_codes,
                                     get_lang_code_to_name)
 from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
 from Orchestrator import FlowConfig
+from Orchestrator.FlowVisionalizer import FlowRow, FlowVisionalizer
+
+# Settings chosen from stored data; they have no default value.
+_LIST_PICKERS = frozenset({"collection", "chat_name", "file", "path", "metadata"})
 
 
 # ——— Command & Cmd types ———
@@ -48,9 +59,20 @@ class Cmd:
 
 
 class QuerySettingsPicker:
-    def _pick_file(self: Any, session: Session, mode: str) -> bool:
+    """Pickers for settings that are chosen from stored data."""
+
+    def _pick_file(
+        self: Any, session: Session, mode: str, *, removable: bool = False
+    ) -> bool:
         store = f"{session.collection_name}_{session.chat_name}"
-        entries = self.fileList.select(store, "File")
+        try:
+            indexed = self.ragChatImpl.indexed_file_paths(session)
+        except Exception as exc:
+            print(f"⚠ Could not list the files of this collection: {exc}")
+            indexed = []
+        entries = self.fileList.select(
+            store, "File", removable=removable, indexed=indexed
+        )
         if not entries:
             return False
         entry = entries[0]
@@ -60,222 +82,27 @@ class QuerySettingsPicker:
         session.file_path_select = mode
         return True
 
-    def _pick_debug_mode(self: Any, level: int) -> str:
-        return pick_value(
-            inquirer,
-            message="Choose comparison mode (level 0 is silent):",
-            choices=[
-                Choice(
-                    name=f"le — show messages at or below the selected level (<= {level})",
-                    value="le",
-                ),
-                Choice(
-                    name=f"ge — show messages at or above the selected level (>= {level})",
-                    value="ge",
-                ),
-                Choice(
-                    name=f"is — show messages at the selected level only (== {level})",
-                    value="is",
-                ),
-            ],
-            default=self.session.debug_mode or "le",
-        )
-
-    def _ask_value(self: Any, tok: str):
+    def _pick_listed(self: Any, tok: str) -> None:
         s = self.session
-        spec = self.COMMAND_SPECS.get(tok, {})
 
-        mode = spec.get("mode", "normal")
-
-        if tok == "enable_query_rewrite":
-            choice = pick_value(
-                inquirer,
-                message="Choose query rewriting:",
-                choices=[
-                    Choice(name="Salient referents only", value="salient"),
-                    Choice(
-                        name="Salient referents + latest-answer fallback",
-                        value="salient_fallback",
-                    ),
-                    Choice(name="No query rewrite", value="off"),
-                    Choice(name="Latest-answer rewrite only", value="last_answer"),
-                ],
-                default=resolve_rewrite_mode(self.cfg, s),
-            )
-            self._set(tok, str(choice))
-            return
-
-        if mode == "summary_length":
-            choice = pick_value(
-                inquirer,
-                message="Choose summary length:",
-                choices=list(ContextSummarizer.LENGTH_INSTRUCTIONS),
-                default=s.summary_length or self.cfg.get_str("SUMMARY_LENGTH"),
-            )
-            self._read_and_apply_value(tok, str(choice), from_interactive=True)
-            return
-
-        if mode == "confidence_evaluation":
-            choice = pick_value(
-                inquirer,
-                message="Choose confidence evaluation:",
-                choices=list(QualityDimensionEvaluator.MODES),
-                default=QualityDimensionEvaluator.resolve_mode(self.cfg, s),
-            )
-            self._read_and_apply_value(tok, str(choice), from_interactive=True)
-            return
-
-        if tok in (
-            "rerank",
-            "flow_visualizer",
-            "indexed_queries_alternatives",
-            "rerank_low_score_fallback",
-        ) or (tok.startswith("enable_") and hasattr(s, tok)):
-            current_value = getattr(s, tok, None)
-            default_enabled = (
-                bool(self.session_values()[tok])
-                if current_value is None
-                and tok in ("indexed_queries_alternatives", "rerank_low_score_fallback")
-                else True if current_value is None else bool(current_value)
-            )
-            enabled = pick_value(
-                inquirer,
-                message=f"Set {tok}:",
-                choices=[
-                    Choice(name="true", value=True),
-                    Choice(name="false", value=False),
-                ],
-                default=0 if default_enabled else 1,
-            )
-            setattr(s, tok, bool(enabled))
-            return
-
-        if mode == "metadata":
+        if tok == "metadata":
             s.metadata_filters = self.metadataPicker.pick(
                 s.collection_name, dict(s.metadata_filters or {})
             )
             self._print_metadata_filters()
             return
 
-        if mode in ("file", "path"):
-            self._pick_file(s, mode)
-            return
-
-        if mode == "strategy":
-            choice = pick_value(
-                inquirer,
-                message="Choose strategy:",
-                choices=self.allowed_strategies,
-                default=s.strategy,
-            )
-            s.strategy = choice
-            self._base_defaults(choice)
-            self._warn_strategy_context()
-            return
-
-        if mode == "orchestrator_flow":
-            if not self.allowed_orchestration_flows:
-                print(
-                    "⚠ No orchestration flows are configured. "
-                    "Define _ORCHESTRATION_FLOWS in Config_Orchestrator.py first."
-                )
-                return
-            choice = pick_value(
-                inquirer,
-                message="Choose orchestration flow:",
-                choices=self._orchestration_flow_choices(),
-                default=s.orchestrator_flow or self._default_orchestration_flow(),
-                multiline=True,
-                max_height="100%",
-            )
-            self.applyOrchestrationFlowDefaults(choice)
-            return
-
-        if tok in (
-            "main_retrieval_query_source",
-            "secondary_guardrail_query_source",
-            "reranking_query_source",
-        ):
-            allowed_sources: list[str] = FlowConfig.allowed_query_sources(self.cfg)
-            current_source = str(getattr(s, tok, "") or "").strip().upper()
-            choice = pick_value(
-                inquirer,
-                message=f"Choose {tok}:",
-                choices=allowed_sources,
-                default=(
-                    current_source
-                    if current_source in allowed_sources
-                    else allowed_sources[0]
-                ),
-            )
-            self._read_and_apply_value(tok, str(choice), from_interactive=True)
-            return
-
-        if tok == "retrieval_language":
-            choices = [mode.lower() for mode in FlowConfig.RETRIEVAL_LANGUAGE_MODES]
-            current = str(getattr(s, "retrieval_language_override", "") or "").lower()
-            choice = pick_value(
-                inquirer,
-                message="Choose retrieval_language:",
-                choices=choices,
-                default=current if current in choices else choices[0],
-            )
-            self._read_and_apply_value(tok, str(choice), from_interactive=True)
-            return
-
-        if mode == "debug":
-            choices = [
-                Choice(name=label, value=value)
-                for label, value in self.allowed_debug_levels.items()
-            ]
-            choice_value = pick_value(
-                inquirer,
-                message="Choose debug level:",
-                choices=choices,
-                default=s.debug_level,
-            )
-            mode_choice = self._pick_debug_mode(choice_value)
-            self._set_debug(choice_value, mode_choice)
-            return
-
-        if mode == "debug_mode":
-            mode_choice = self._pick_debug_mode(s.debug_level or 0)
-            self._set_debug(s.debug_level or 0, mode_choice)
-            return
-
-        if mode == "preferred_response_language":
-            # Build the language list from ACTIVE_LANGUAGES so all language-aware
-            # modules share the same activation source of truth.
-            lang_map: dict[str, str] = get_lang_code_to_name(self.cfg)
-            iso_codes: set[str] = set(get_active_language_codes(self.cfg))
-            names: list[str] = sorted(
-                {lang_map.get(code, code).lower() for code in iso_codes}
-            )
-            if "english" not in names:
-                names.insert(0, "english")
-            choice = pick_value(
-                inquirer,
-                message="Choose your preferred response language:",
-                choices=names,
-                default=s.preferred_response_language or "english",
-            )
-            s.preferred_response_language = choice
+        if tok in ("file", "path"):
+            self._pick_file(s, tok, removable=bool(s.file_name or s.file_path))
             return
 
         if tok == "collection":
             collection = self.collectionPicker.pick_collection(s.collection_name)
-            if collection is None:
-                return
-            if s.collection_name:
-                self.hist.save(
-                    HistoryManager.key(s.collection_name, s.chat_name), "Settings"
-                )
-            s.collection_name = collection
-            self.ragChatImpl.set_vector_store(s)
-            self.reset_things()
+            if collection is not None:
+                self._switch_collection(collection)
             return
 
-        if mode == "chat_name":
+        if tok == "chat_name":
             existing = self._list_chat_names(s.collection_name or "")
             if existing:
                 choices: list[Any] = [Choice(name=n, value=n) for n in existing]
@@ -301,135 +128,6 @@ class QuerySettingsPicker:
             self._read_and_apply_value(tok, picked, from_interactive=True)
             return
 
-        if mode == "help":
-            self.help()
-            return
-
-        if tok == "terminal_line_size":
-            current = self._resolve_terminal_line_size()
-
-            def _tls_validator(text: str) -> bool:
-                if not text.strip():
-                    return True
-                try:
-                    v = int(text)
-                    if v < 40:
-                        raise ValidationError(
-                            message="terminal_line_size must be at least 40."
-                        )
-                    return True
-                except ValueError:
-                    raise ValidationError(
-                        message="terminal_line_size must be an integer."
-                    )
-
-            val_str = (
-                inquirer.text(
-                    message=f"Enter terminal_line_size (current={current}, empty to keep)> ",
-                    validate=_tls_validator,
-                )
-                .execute()
-                .strip()
-            )
-            if not val_str:
-                return
-            self.cfg.set("TERMINAL_LINE_SIZE", int(val_str), force=True)
-            return
-
-        if mode == "web_search":
-            _ws_current = (
-                "web_only"
-                if getattr(s, "retrieve_mode", None) == "WEB"
-                else ("local_and_web" if s.web_search else "local_only")
-            )
-            _ws_choices = [
-                Choice(name="local_only    — local indexes only", value="local_only"),
-                Choice(
-                    name="local_and_web — web + local retrieval", value="local_and_web"
-                ),
-                Choice(
-                    name="web_only      — web only, skip local indexes",
-                    value="web_only",
-                ),
-            ]
-            ws_choice = pick_value(
-                inquirer,
-                message="Choose web search mode:",
-                choices=_ws_choices,
-                default=_ws_current,
-            )
-            self._read_and_apply_value(tok, ws_choice, from_interactive=True)
-            return
-
-        if mode == "fetch_page_content":
-            _allowed_fpc = ["snippets only", "fetch pages"]
-            choice = pick_value(
-                inquirer,
-                message="Choose web result mode:",
-                choices=_allowed_fpc,
-                default="fetch pages" if s.fetch_page_content else "snippets only",
-            )
-            self._read_and_apply_value(tok, choice, from_interactive=True)
-            return
-
-        if tok in self._ASK_DIRECT_VALUE_TOKENS:
-            spec = self.COMMAND_SPECS.get(tok, {})
-            expected_type = spec.get("type", "str")
-            attr = spec.get("attr")
-            current = getattr(s, attr, None) if attr else None
-            if tok in ("referent_confidence_threshold", "referent_ambiguity_margin"):
-                current = self.session_values()[tok]
-
-            # For override attributes, show override vs auto info
-            if tok == "max_output_tokens":
-                override = s.max_output_tokens_override
-                if override is not None:
-                    prompt = f"Enter {tok} (override={override}, last_used={s.max_output_tokens})> "
-                else:
-                    prompt = f"Enter {tok} (current={s.max_output_tokens}, dynamic)> "
-            elif tok == "context_size":
-                override = s.context_size_override
-                auto = self.tokenBudget.get_context_limit()
-                if override is not None:
-                    prompt = f"Enter {tok} (override={override}, auto={auto})> "
-                else:
-                    prompt = f"Enter {tok} (current={auto}, auto)> "
-            else:
-                prompt = f"Enter {tok} (current={current})> "
-
-            def validator(text: str) -> bool:
-                if not text.strip():
-                    return True
-                try:
-                    if tok in ("summary_temperature", "chunk_overlap"):
-                        ContextSummarizer.validate_setting(tok, text)
-                    if tok in (
-                        "referent_confidence_threshold",
-                        "referent_ambiguity_margin",
-                    ):
-                        ReferentResolver.validate_setting(
-                            tok.removeprefix("referent_"), text
-                        )
-                    self._validate_raw_for_type(text, expected_type)
-                    return True
-                except ValueError as e:
-                    raise ValidationError(message=str(e))
-
-            val = (
-                inquirer.text(
-                    message=prompt,
-                    instruction="Enter an empty value to return without changing the setting",
-                    validate=validator,
-                )
-                .execute()
-                .strip()
-            )
-            if not val:
-                return
-            # apply via helper
-            self._read_and_apply_value(tok, val, from_interactive=True)
-            return
-
 
 class QueryParts(
     QuerySettingsPresenter, QuerySettingsPicker, SessionSettingsApplier, SingletonMixin
@@ -438,9 +136,6 @@ class QueryParts(
     COMMAND_SPECS = _COMMAND_SPECS
     _FLOW_SWITCH_TO_SESSION_ATTR = QUERY_COMMAND_CONFIG.flow_switch_to_session_attr
     _FRIENDLY_TOKEN_MAP = QUERY_COMMAND_CONFIG.friendly_token_map
-    _PARSER_ONLY_TOKENS = QUERY_COMMAND_CONFIG.parser_only_tokens
-    EXTRA_TOKENS = EXTRA_TOKENS
-    _ASK_DIRECT_VALUE_TOKENS = QUERY_COMMAND_CONFIG.ask_direct_value_tokens
     _SET_DIRECT_VALUE_TOKENS = QUERY_COMMAND_CONFIG.set_direct_value_tokens
     _SETTINGS_LAYOUT = QUERY_COMMAND_CONFIG.settings_layout
 
@@ -462,20 +157,25 @@ class QueryParts(
         # Build token list for regexes
         tokens: list[str] = (
             list(self.COMMAND_SPECS.keys())
-            + self.EXTRA_TOKENS
             + list(self._FRIENDLY_TOKEN_MAP.keys())
-            + self._PARSER_ONLY_TOKENS
+            + ["enable_[a-z_]+"]
         )
         token_alt: str = "|".join(tokens)
 
-        # Keep original behavior, including the old "treshold" typo in CMD_RX
+        # A name counts only at the start of a word, so that values such as
+        # "path=D:/chat-file-notes.pdf" stay intact.
         self.split_regex: re.Pattern[str] = re.compile(
-            rf"(?=\b({token_alt}|enable_[a-z_]+)\b\s*[\?\!\=\-\*])",
-            re.IGNORECASE,
+            rf"(?=(?<!\S)(?:{token_alt})\s*=)", re.IGNORECASE
         )
-        self.compiled_regex: re.Pattern[str] = re.compile(
-            rf"^\s*\b({token_alt}|enable_[a-z_]+)\b\s*([\?\!\=\-\*])\s*(.*)$",
-            re.IGNORECASE,
+        self.assign_regex: re.Pattern[str] = re.compile(
+            rf"({token_alt})\s*=\s*(.*)", re.IGNORECASE
+        )
+        # Endings of earlier versions, such as "flow!" and "strategy?", are ignored.
+        self.name_regex: re.Pattern[str] = re.compile(
+            rf"({token_alt}|flow|chat)\s*[?!:]?|([cfh]):", re.IGNORECASE
+        )
+        self.removed_regex: re.Pattern[str] = re.compile(
+            rf"(?:({token_alt})\s*([*-])|(f\d{{2}})(?!\w)).*", re.IGNORECASE
         )
 
         self.hist: HistoryManager = HistoryManager()
@@ -508,48 +208,74 @@ class QueryParts(
         }
 
         # initial defaults
-        self._defaults(
-            "strategy", self.cfg.get_str("_ACTIVE_CHUNK_SELECT_STRATEGY"), True
-        )
+        self._load_startup_strategy()
         self.applyOrchestrationFlowDefaults(
             self._default_orchestration_flow(),
             session=self.session,
         )
+        # Later changes overwrite the configured level, so keep it as the default.
+        self._startup_debug: dict[str, str] = {
+            "debug_level": str(self.session.debug_level or 0),
+            "debug_mode": self.session.debug_mode or "le",
+        }
+        self._startup_line_size: Any = self.cfg.get("TERMINAL_LINE_SIZE")
+
+    def _load_startup_strategy(self) -> None:
+        """Load the configured strategy, including its collection."""
+        strategy = (
+            str(self.cfg.get_str("_ACTIVE_CHUNK_SELECT_STRATEGY") or "").strip().upper()
+        )
+        if strategy not in self.allowed_strategies:
+            print(
+                f"⚠ Invalid _ACTIVE_CHUNK_SELECT_STRATEGY {strategy!r}. "
+                f"Allowed: {self.allowed_strategies}"
+            )
+            return
+        self.session.collection_name = self._base_defaults(strategy)
+        self._warn_strategy_context()
+        self.reset_things()
 
     def _default_orchestration_flow(self) -> str:
         return FlowConfig.default_flow_name(
             self.cfg, list(self.allowed_orchestration_flows) or None
         )
 
-    def _orchestration_flow_choices(self) -> list[Any]:
-        flow_map = FlowConfig.load_flow_map(self.cfg)
-        choices: list[Any] = []
-        width = max(1, shutil.get_terminal_size().columns - 4)
-        console = Console(width=width)
-        for flow_name in self.allowed_orchestration_flows:
-            explanation = str(
-                flow_map.get(flow_name, {}).get("explanation", "")
-            ).strip()
-            label = f"{flow_name} — {explanation}" if explanation else flow_name
-            lines = Text(label).wrap(console, width, overflow="fold")
-            label = "\n".join(
-                ("  " if index else "") + line.plain for index, line in enumerate(lines)
-            )
-            choices.append(Choice(name=label, value=flow_name))
-        return choices
+    def _response_languages(self) -> list[str]:
+        # Build the language list from ACTIVE_LANGUAGES so all language-aware
+        # modules share the same activation source of truth.
+        lang_map: dict[str, str] = get_lang_code_to_name(self.cfg)
+        iso_codes: set[str] = set(get_active_language_codes(self.cfg))
+        names: list[str] = sorted(
+            {lang_map.get(code, code).lower() for code in iso_codes}
+        )
+        if "english" not in names:
+            names.insert(0, "english")
+        return names
 
     # ——— Utility: type casting ———
 
     # ——— Printing current values ———
 
-    def _print_settings(
-        self, content: dict[str, Any], *, descriptions: bool = False
-    ) -> None:
-        print(self._format_settings(content, descriptions=descriptions))
-
     def print_values(self, session: Session | None = None) -> None:
-        self._print_settings(self.session_values(session))
+        """Print all settings, for service logs without a flow editor."""
+        print(self._format_settings(self.session_values(session)))
         print()
+
+    def show_settings(self) -> None:
+        """Print the settings that the flow does not show, as listed by ``chat``."""
+        print(
+            self._format_settings(
+                self.session_values(),
+                flow_settings=False,
+                line_width=self._line_width(),
+            )
+        )
+        print()
+
+    @staticmethod
+    def _line_width() -> int:
+        columns = shutil.get_terminal_size((SETTINGS_LINE_WIDTH + 1, 24)).columns - 1
+        return min(SETTINGS_LINE_WIDTH, columns)
 
     def format_session_snapshot(self, session: Session | None = None) -> str:
         """Format user-facing settings only, using the same layout as the CLI."""
@@ -562,14 +288,75 @@ class QueryParts(
 
     # ——— Asking for values interactively ———
 
-    def _ask(self, tok: str):
+    def _marks(self, tok: str) -> AbstractContextManager[None]:
+        """Mark the setting's current and default value in the pickers opened inside."""
+        return marked_values(lambda: (self._value_text(tok), self._default_text(tok)))
+
+    def _flow_name(self, tok: str) -> str:
+        """Return the name under which the flow shows a setting, or an empty string."""
+        names = [
+            alias for alias, name in self._FRIENDLY_TOKEN_MAP.items() if name == tok
+        ]
+        return next(
+            (name for name in (tok, *names) if FlowVisionalizer.setting_steps(name)), ""
+        )
+
+    def _value_text(self, tok: str) -> str:
+        """Return the effective value of a setting as the editors show it."""
+        tok = self._normalize_token(tok)
+        if name := self._flow_name(tok):
+            return FlowVisionalizer.setting_text(name, *self._effective_flow())
+        value = self.session_values().get(tok)
+        return (
+            ""
+            if value is None
+            else str(value).lower() if isinstance(value, bool) else str(value)
+        )
+
+    def _default_text(self, tok: str) -> str:
+        """Return the value that a setting has without session changes, if it has one."""
+        tok = self._normalize_token(tok)
+        if tok in self._startup_debug:
+            return self._startup_debug[tok]
+        if tok == "strategy":
+            return str(self.cfg.get_str("_ACTIVE_CHUNK_SELECT_STRATEGY") or "").upper()
+        if tok == "terminal_line_size":
+            return str(self._resolve_terminal_line_size(raw=self._startup_line_size))
+        if tok in _LIST_PICKERS:
+            return ""
+        session = self.session
+        self.session = copy(session)
         try:
-            self._ask_value(tok)
-        except PickerCancelled:
-            return
+            with redirect_stdout(io.StringIO()):
+                if tok in STRATEGY_DEFAULT_TOKENS:
+                    self._restore_strategy_default(tok)
+                else:
+                    self._clear(tok)
+                return self._value_text(tok)
+        finally:
+            self.session = session
+
+    def _open(self, tok: str) -> None:
+        """Open one setting: a list has its own picker, others are changed in an editor."""
+        if tok in _LIST_PICKERS:
+            try:
+                with self._marks(tok):
+                    self._pick_listed(tok)
+            except PickerCancelled:
+                return
+            except FilterRemoved:
+                self._clear(tok)
+        elif tok == "orchestrator_flow":
+            self.edit_flow(tok)
+        elif tok != "web_search" and (name := self._flow_name(tok)):
+            self.edit_flow(name)
+        elif tok in self.COMMAND_SPECS:
+            self.edit_settings(tok)
+        else:
+            print(f"⚠ Unknown setting: {tok}")
 
     def pick_path(self, session: Session) -> bool:
-        """Open the same path picker used by path!, applying only a selection."""
+        """Open the path picker for a summary, applying only a selection."""
         return self._pick_file(session, "path")
 
     # ——— Chat name discovery ———
@@ -605,85 +392,256 @@ class QueryParts(
     # ——— Parsing and applying commands ———
 
     def handle(self, raw: str) -> List[Cmd]:
-        parts = [s.strip() for s in self.split_regex.split(raw) if s.strip()]
+        """Parse ``name``, alone on the line, or one or more ``name=value``."""
+        line = raw.strip()
+        if match := self.name_regex.fullmatch(line):
+            name = self._normalize_token(match.group(1) or match.group(2))
+            return [Cmd({"c": "chat", "f": "flow", "h": "help"}.get(name, name), "!")]
         out: List[Cmd] = []
-        for seg in parts:
-            m = self.compiled_regex.match(seg)
-            if not m:
-                continue
-            tok, op, pay = m.group(1).lower(), m.group(2), m.group(3).strip()
-            tok = self._normalize_token(tok)
-            pay = pay.strip("'\"")
-            out.append(Cmd(tok, op, pay))
+        for part in self.split_regex.split(line):
+            if match := self.assign_regex.fullmatch(part.strip()):
+                value = match.group(2).strip().strip("'\"")
+                out.append(Cmd(self._normalize_token(match.group(1)), "=", value))
         return out
 
-    def apply(self, cmd: Cmd):
-        """Apply a parsed settings command."""
+    def hint(self, raw: str) -> str:
+        """Say what to enter instead of a line that handle() does not accept."""
+        match = self.removed_regex.fullmatch(raw.strip())
+        if match is None:
+            return "Enter chat, flow, the name of a setting, name=value or help. For a question, press ↵ first."
+        name, operator, _ = match.groups()
+        if name is None:
+            return "Flow steps are changed in flow."
+        if operator == "*":
+            return f"Enter {name} to choose a value, or {name}=VALUE."
+        return f"Enter {name} to restore its default or remove its filter."
+
+    def apply(self, cmd: Cmd) -> None:
+        """Apply a parsed command: set (=), restore (-) or open (!) a setting."""
         tok = self._normalize_token(cmd.token)
-        if cmd.op == "?":
-            if tok == "show":
-                self.print_values()
-                return
-            return self._show(tok)
         if cmd.op == "=":
-            return self._set(tok, cmd.payload)
-        if cmd.op == "!":
-            return self._ask(tok)
-        if cmd.op == "-":
-            return self._clear(tok)
-        if cmd.op == "*":
-            return self._defaults(tok, cmd.payload)
-
-    # ——— Showing current values ———
-
-    def _show(self, tok: str):
-        if tok == "help":
+            self._set(tok, cmd.payload)
+        elif cmd.op == "-":
+            self._clear(tok)
+        elif tok == "flow":
+            self.edit_flow()
+        elif tok == "chat":
+            self.edit_settings()
+        elif tok == "help":
             self.help()
+        else:
+            self._open(tok)
+
+    # ——— Editors for the flow and the chat settings ———
+
+    def show_flow(self) -> None:
+        """Print the flow chart with the current settings, without running a query."""
+        profile, preview = self._effective_flow()
+        FlowVisionalizer(self.pretty, include_answer=True).chart(profile, preview)
+
+    def edit_flow(self, setting: str = "") -> None:
+        """Open the flow in an editor, at one of its settings if given."""
+        if not self._can_edit():
+            self.show_flow()
             return
 
-        s = self.session
-        if tok in ("summary_length", "summary_temperature", "chunk_overlap"):
-            value = getattr(s, tok)
-            if value is None:
-                if tok == "summary_length":
-                    value = self.cfg.get_str("SUMMARY_LENGTH")
-                elif tok == "summary_temperature":
-                    value = self.cfg.get_float("SUMMARY_TEMPERATURE")
-                else:
-                    value = self.cfg.get_int("CHUNK_OVERLAP")
-            print(f"[{tok}] {value}")
-            return
-        if tok == "file":
-            fn, fp = self.fileList.get_current()
-            print(f"[file] File: {fn} Path: {fp}")
-            return
-        if tok == "path":
-            _, fp = self.fileList.get_current()
-            print(f"[path] Path: {fp}")
-            return
-        if tok == "metadata":
-            self._print_metadata_filters()
-            return
+        def flow() -> str:
+            with redirect_stdout(io.StringIO()):
+                return str(self._effective_flow()[0].name)
 
-        if tok == "enable_query_rewrite":
-            print(f"[query_rewrite] {resolve_rewrite_mode(self.cfg, s)}")
-            return
-        if tok in ("indexed_queries_alternatives", "rerank_low_score_fallback"):
-            source = "config" if getattr(s, tok) is None else "session"
-            print(f"[{tok}] {self.session_values()[tok]} ({source})")
-            return
-        if tok.startswith("enable_") and hasattr(s, tok):
-            print(f"[{tok}] {getattr(s, tok)}")
-            return
+        editor = FlowEditor(
+            flow=flow,
+            rows=self._quietly(self.flow_rows),
+            renderer=lambda width: FlowVisionalizer(
+                self.pretty, include_answer=True, width=width
+            ),
+            **self._editor_actions(),
+        )
+        if setting:
+            editor.open_at(setting)
+        editor.run()
+        if editor.keep:
+            self.show_flow()
 
-        handlers = self._build_show_handlers()
-        handler = handlers.get(tok)
-        if handler is not None:
-            handler()
+    def edit_settings(self, setting: str = "") -> None:
+        """Open the chat settings in an editor, at one of them if given."""
+        if not self._can_edit():
+            self.show_settings()
             return
+        editor = SettingsListEditor(
+            rows=self._quietly(self.settings_rows),
+            pickers=_LIST_PICKERS,
+            **self._editor_actions(),
+        )
+        if setting:
+            editor.open_at(setting)
+        while name := editor.run():
+            self.apply(Cmd(name, "!"))
+            editor.refresh()
+        if editor.keep:
+            self.show_settings()
 
-        print(f"⚠ Invalid command: {tok}")
-        self.help()
+    @staticmethod
+    def _can_edit() -> bool:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            return True
+        print(
+            "⚠ Changing settings here needs an interactive terminal; showing the values instead."
+        )
+        return False
+
+    @staticmethod
+    def _quietly(load: Callable[[], list[Any]]) -> Callable[[], list[Any]]:
+        """Drop console output, which would corrupt the full-screen display."""
+
+        def loaded() -> list[Any]:
+            with redirect_stdout(io.StringIO()):
+                return load()
+
+        return loaded
+
+    def _editor_actions(self) -> dict[str, Any]:
+        """Return the actions shared by the settings and flow editors."""
+        query_sources = tuple(FlowConfig.allowed_query_sources(self.cfg))
+        options: dict[str, tuple[str, ...]] = {
+            "main_retrieval_query_source": query_sources,
+            "secondary_guardrail_query_source": query_sources,
+            "reranking_query_source": query_sources,
+            "fetch_page_content": ("snippets only", "fetch pages"),
+            "orchestrator_flow": tuple(self.allowed_orchestration_flows),
+            "strategy": tuple(self.allowed_strategies),
+            "query_rewrite": REWRITE_MODES,
+            "retrieval_language": tuple(
+                mode.lower() for mode in FlowConfig.RETRIEVAL_LANGUAGE_MODES
+            ),
+            "preferred_response_language": tuple(self._response_languages()),
+            "confidence_evaluation": QualityDimensionEvaluator.MODES,
+            "web_search": ("local_only", "local_and_web", "web_only"),
+            "summary_length": tuple(ContextSummarizer.LENGTH_INSTRUCTIONS),
+            "debug_level": tuple(
+                str(level) for level in self.allowed_debug_levels.values()
+            ),
+            "debug_mode": ("le", "ge", "is"),
+        }
+        descriptions: dict[tuple[str, str], str] = {
+            ("debug_mode", "le"): "Show messages at or below the selected level.",
+            ("debug_mode", "ge"): "Show messages at or above the selected level.",
+            ("debug_mode", "is"): "Show messages at the selected level only.",
+            ("web_search", "local_only"): "Search only your documents.",
+            (
+                "web_search",
+                "local_and_web",
+            ): "Search your documents and the web (DuckDuckGo). Your question is sent to the internet.",
+            (
+                "web_search",
+                "web_only",
+            ): "Search only the web (DuckDuckGo). Your question is sent to the internet.",
+            (
+                "query_rewrite",
+                "salient",
+            ): "Resolve references such as 'it' from the chat.",
+            (
+                "query_rewrite",
+                "salient_fallback",
+            ): "Resolve references from the chat; if that fails, try the latest answer.",
+            (
+                "query_rewrite",
+                "last_answer",
+            ): "Complete the question from the latest answer only.",
+            ("query_rewrite", "off"): "Search with the question as entered.",
+            (
+                "retrieval_language",
+                "english",
+            ): "Translate the question to English before searching.",
+            (
+                "retrieval_language",
+                "native",
+            ): "Keep the language of the question. Needs a multilingual embedder and reranker.",
+            ("confidence_evaluation", "off"): "No additional checks.",
+            (
+                "confidence_evaluation",
+                "heuristic",
+            ): "Show measurements of the search results; no model call.",
+            (
+                "confidence_evaluation",
+                "llm",
+            ): "Let a model rate the text of the answer.",
+            (
+                "confidence_evaluation",
+                "both",
+            ): "Show the measurements and the rating by a model.",
+            (
+                "fetch_page_content",
+                "snippets only",
+            ): "Use only the snippets of the search results; fast.",
+            (
+                "fetch_page_content",
+                "fetch pages",
+            ): "Fetch the full pages found; slower, but more content.",
+            (
+                "flow",
+                "",
+            ): "Retrieval, reranking and answer settings are shown at the flow step they affect.",
+        }
+        for label, level in self.allowed_debug_levels.items():
+            descriptions["debug_level", str(level)] = str(label)
+        for name in self.allowed_strategies:
+            preset = self.cfg.get_dict(f"_STRATEGIES.{name}", {})
+            descriptions["strategy", str(name)] = (
+                f"Sets context_chunks={preset.get('final_chunks_to_llm')}, "
+                f"fetch_k={preset.get('retriever_k')}, threshold={preset.get('threshold')}, "
+                f"file_cap={preset.get('filelim')}, the weights, sampling and history values."
+            )
+        texts = self._explanations()
+        for name, profile in FlowConfig.load_flow_map(self.cfg).items():
+            descriptions["orchestrator_flow", name] = str(
+                profile.get("explanation", "")
+            ).strip()
+
+        def apply(name: str, operator: str, value: str) -> str:
+            if name == "debug_level" and operator == "=":
+                # A bare level would reset the comparison mode.
+                value = f"{self.session.debug_mode or 'le'} {value}"
+            printed = io.StringIO()
+            with redirect_stdout(printed):
+                self.apply(Cmd(name, operator, value))
+            text = re.sub(r"\x1b\[[0-9;]*m", "", printed.getvalue()).strip()
+            return text.split("\n", 1)[0]
+
+        def choices(name: str) -> tuple[str, ...]:
+            return options.get(name, ())
+
+        def explain(name: str, value: str) -> str:
+            return descriptions.get((name, value)) or texts.get(name, "")
+
+        return {
+            "apply": apply,
+            "choices": choices,
+            "explain": explain,
+            "default": self._default_text,
+        }
+
+    def flow_rows(self) -> list[FlowRow]:
+        """Return the current flow rows, for comparison with show_flow_changes()."""
+        return FlowVisionalizer(self.pretty, include_answer=True).rows(
+            *self._effective_flow()
+        )
+
+    def show_flow_changes(self, before: list[FlowRow]) -> None:
+        """Print the flow rows that changed since ``before``, unless the overview is off."""
+        if self.session.flow_visualizer:
+            FlowVisionalizer(self.pretty, include_answer=True).show_changes(
+                before, self.flow_rows()
+            )
+
+    def _effective_flow(self) -> tuple[Any, Session]:
+        """Resolve the flow as the next turn would, without changing the session."""
+        preview = copy(self.session)
+        overrides = self.ragChatImpl.orchestrator.orchestratorOverrides
+        profile = overrides.resolve_effective_flow_profile_for_session(
+            preview, overrides.resolve_orchestration_flow_profile(preview)
+        )
+        return profile, preview
 
     # ——— Resetting on collection change ———
 
@@ -692,7 +650,7 @@ class QueryParts(
         if not mf:
             print("[metadata] (none)")
         else:
-            pairs = "  ".join(f"{k}={v}" for k, v in mf.items())
+            pairs = "  ".join(describe(k, v) for k, v in mf.items())
             print(f"[metadata] {pairs}")
 
     def reset_things(self):
@@ -715,179 +673,38 @@ class QueryParts(
             "Settings",
         )
 
-    # ——— Setting values via "=" ———
-
-    # ——— Clearing values ———
-
-    # ——— Defaults loader for strategies ———
-
-    def _defaults(self, tok: str, p: str, init_once: bool = True):
-        try:
-            self._pick_defaults(tok, p, init_once)
-        except PickerCancelled:
-            return
-
-    def _pick_defaults(self, tok: str, p: str, init_once: bool = True):
-        if tok == "strategy":
-            strategy_input = str(p or "").strip().upper()
-            if not strategy_input:
-                if not self.allowed_strategies:
-                    print("⚠ No strategies are configured in _ALLOWED_STRATEGIES")
-                    return
-                current_strategy = (
-                    str(
-                        self.session.strategy
-                        or self.cfg.get_str("_ACTIVE_CHUNK_SELECT_STRATEGY")
-                        or self.allowed_strategies[0]
-                    )
-                    .strip()
-                    .upper()
-                )
-                strategy_input = (
-                    str(
-                        pick_value(
-                            inquirer,
-                            message="Choose strategy defaults:",
-                            choices=self.allowed_strategies,
-                            default=(
-                                current_strategy
-                                if current_strategy in self.allowed_strategies
-                                else self.allowed_strategies[0]
-                            ),
-                        )
-                    )
-                    .strip()
-                    .upper()
-                )
-
-            if strategy_input not in self.allowed_strategies:
-                print(
-                    f"⚠ Invalid value {strategy_input}. Defaults can be set only for strategies. Allowed: {self.allowed_strategies}"
-                )
-                return
-
-            self.session.strategy = strategy_input
-            cn = self._base_defaults(strategy_input)
-            self._warn_strategy_context()
-
-            if self.session.collection_name and self.session.chat_name:
-                self.hist.save(
-                    HistoryManager.key(
-                        self.session.collection_name, self.session.chat_name
-                    ),
-                    "Settings",
-                )
-            self.session.collection_name = cn
-            self.reset_things()
-
-            if init_once:
-                print(f"→ Loaded defaults for '{strategy_input}':")
-                self.print_values()
-        elif tok == "orchestrator_flow":
-            flow_input = FlowConfig.resolve_flow_alias(p, self.cfg)
-            if not flow_input:
-                if not self.allowed_orchestration_flows:
-                    print(
-                        "⚠ No orchestration flows are configured. "
-                        "Define _ORCHESTRATION_FLOWS in Config_Orchestrator.py first."
-                    )
-                    return
-                current_flow = (
-                    str(
-                        self.session.orchestrator_flow
-                        or self._default_orchestration_flow()
-                    )
-                    .strip()
-                    .upper()
-                )
-                flow_input = (
-                    str(
-                        pick_value(
-                            inquirer,
-                            message="Choose orchestration flow defaults:",
-                            choices=self._orchestration_flow_choices(),
-                            multiline=True,
-                            max_height="100%",
-                            default=(
-                                current_flow
-                                if current_flow in self.allowed_orchestration_flows
-                                else self.allowed_orchestration_flows[0]
-                            ),
-                        )
-                    )
-                    .strip()
-                    .upper()
-                )
-
-            if (
-                self.allowed_orchestration_flows
-                and flow_input not in self.allowed_orchestration_flows
-            ):
-                print(
-                    f"⚠ Invalid value {flow_input}. "
-                    "Defaults can be set only for configured orchestration flows. "
-                    f"Allowed: {self.allowed_orchestration_flows}"
-                )
-                return
-
-            resolved_flow = self.applyOrchestrationFlowDefaults(
-                flow_input,
-                session=self.session,
-            )
-            print(f"→ Loaded flow defaults for '{resolved_flow}':")
-            self.print_values()
-        else:
-            print(
-                "⚠ Default (*) only allowed for strategy or orchestrator_flow. "
-                "Use e.g. strategy*default or orchestrator_flow*ENGLISH_ALL"
-            )
-        return
-
     # ——— Help ———
 
-    def command_help(self):
-        print(
-            "\n  ▶ Usage\n"
-            "    ▶ help? explains commands; show? displays grouped current values.\n"
-            "    ▶ key? shows a value; key=value sets it; key! opens a picker; key- clears it.\n"
-            "    ▶ strategy! / orchestrator_flow! open inline pickers.\n"
-            "    ▶ strategy* / orchestrator_flow* list defaults; "
-            "strategy*name / orchestrator_flow*FLOW apply defaults.\n"
-            "    ▶ file! / path! open history pickers.\n"
-            "    ▶ Quick defaults: narrow*, balanced_file_cap*, default*, wide*.\n"
-            "    ▶ Flow overrides accept ?, =, ! and - (restore baseline where applicable).\n"
-            "    ▶ Press Enter on an empty settings line to proceed to the query prompt."
-        )
-
-    def help(self):
-        # Keep explanations in the command registry, but present them in the
-        # same hierarchy as print_values() rather than alphabetic sections.
-        flow_prompts = {
-            "secondary_query": "Run a second local retrieval leg with the secondary query.",
-            "per_language_indexed_query": "Shape BM25/Graph/Regex queries per indexed language.",
-            "indexed_translate": "Allow translation during indexed query shaping.",
-            "indexed_wordnet": "Append WordNet synonyms to indexed queries.",
-            "orig_lang_vector": "Run the original-language vector retrieval leg.",
-            "vector_alternates": "Enable MultiQuery alternate fanout for vector retrieval.",
-            "vector": "Enable the vector local retriever leg.",
-            "hyde": "Enable hypothetical-document vector retrieval; generated text is not evidence.",
-            "bm25": "Enable the BM25 local retriever leg.",
-            "graph": "Enable the graph local retriever leg.",
-            "regex": "Enable the regex local retriever leg.",
-            "query_rewrite": "Choose salient, salient_fallback, last_answer or off; true/false remain supported.",
-            "keyword_action_splitter": "Split local retrieval needs/keywords from answer operations; web and history stay unchanged.",
-            "pronoun_subst": "Enable pronoun referent substitution during rewriting.",
-            "low_score_fallback": "Allow low-score reranking fallback to retrieval order.",
-            "low_recall_rescue": "Rescue query-overlap local chunks when hits are sparse; reserve the best retrieval-ranked table if no table survived.",
-            "grounding": "Enable answer grounding and visual marking.",
+    def _explanations(self) -> dict[str, str]:
+        """Return the explanation of every setting, for the editors and ``help``."""
+        return {
+            **FLOW_SWITCH_PROMPTS,
+            **{
+                key: meta["prompt"]
+                for key, meta in self.prompt_map.items()
+                if key != "help"
+            },
         }
-        for key, meta in self.prompt_map.items():
-            if "section" not in meta:
-                raise ValueError(f"Missing 'section' for key: {key}")
 
-        prompts = dict(flow_prompts)
-        prompts.update({key: meta["prompt"] for key, meta in self.prompt_map.items()})
-        self._print_settings(prompts, descriptions=True)
-        self.command_help()
+    def help(self) -> None:
+        """Explain all settings and commands; the commands come last to stay visible."""
+        print(self._format_help(self._explanations(), self._line_width()))
+        print(
+            f"\n  ▶ {GREEN}Settings commands{RESET}\n"
+            "      chat or c:     show and change the settings in chat\n"
+            "      flow or f:     show and change the settings in flow; [F23] marks a step\n"
+            "      name           open one setting, e.g. strategy\n"
+            "      name=value     set it directly, e.g. top_k=20 temperature=0.2\n"
+            "      ↵              back to entering questions\n"
+            f"\n  ▶ {GREEN}Keys in chat and flow{RESET}\n"
+            "      Enter change   Del default or remove   k keep in terminal   Esc close\n"
+            f"\n  ▶ {GREEN}Commands instead of a question{RESET}\n"
+            "      new: question                  start a new topic\n"
+            "      summarize: or s: [file]        summarize a file; summary: is the same\n"
+            "      chat: or c:   flow: or f:      change settings\n"
+            "      back: or b:                    back to the settings commands\n"
+            "      clear: or cl:                  clear the terminal\n"
+            "      help: or h:                    show this help\n"
+        )
 
     # ——— Bool helpers ———

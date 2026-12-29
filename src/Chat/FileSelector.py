@@ -9,7 +9,7 @@ Resolution order:
    RAGChatService uses source documents of earlier answers; a single candidate
    is used automatically, several candidates require a choice.
 
-RAGChat uses the same picker as ``path!`` in session settings.
+RAGChat uses the same picker as ``path`` in session settings.
 RAGChatService replies with a numbered list because OpenWebUI cannot show a
 picker. The service keeps no server-side state; the list is read back from the
 conversation history that OpenWebUI sends with every request.
@@ -210,7 +210,7 @@ class FileSelector:
 
 
 class CliFileSelector(FileSelector):
-    """RAGChat: open path! directly when no target or pin is available."""
+    """RAGChat: open the path picker directly when no target or pin is available."""
 
     def __init__(self, path_picker: Callable[[Session], bool]) -> None:
         self.path_picker = path_picker

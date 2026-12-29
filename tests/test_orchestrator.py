@@ -38,12 +38,16 @@ from Gui.Colors import BROWN, BRIGHT_GREEN, CYAN, PASTEL_GREEN_WHITE, YELLOW
 
 
 class StubPretty:
+    terminal_line_size = 200
+
     def __init__(self) -> None:
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.always_on = False
 
     def write(self, *a: Any, **k: Any) -> None:
         self.calls.append((a, k))
+
+    write_plain = write
 
 
 class StubPerfLogger:
@@ -798,6 +802,7 @@ class HostStub:
         self.gate_result = gate_result
 
         self.pretty = StubPretty()
+        self.collection = None
         self.perf_logger = StubPerfLogger()
         self.promptRewrite = MagicMock()
         self.chatContext = SimpleNamespace(conversation_id=None)

@@ -27,7 +27,6 @@ from Commons.StartupCommons import StartupCommons
 ctx = StartupCommons.common_start("RAGChat", "RAGChat – all Constants become CLI flags")
 cfg = ctx.cfg  # typed as Config args = ctx.args
 
-import re
 from pprint import pprint
 from typing import Any, Dict, cast
 
@@ -51,6 +50,7 @@ from Gui.Informer import Informer
 from Gui.PrettyWriter import PrettyWriter
 from Helpers.DebugHelper import DebugHelper
 from Helpers.FileUtils import FileUtils
+from Helpers.FilterConditions import describe
 from Helpers.Helpers import Helpers
 from Orchestrator import FlowConfig
 
@@ -141,8 +141,6 @@ class RAGChat:
         self.session = self.cp.configure_and_query()
         if not self.session.query:
             return False
-        elif re.fullmatch(r"^b:$", self.session.query.strip()):
-            return True
 
         if not self.session.query.strip():
             return False
@@ -155,9 +153,6 @@ class RAGChat:
 
         original_query = self.session.query
         command, target = self.chatter.rag.parse_chat_command(self.session.query)
-        if command == "flow":
-            self.chatter.run(self.session, original_query=original_query)
-            return True
         if command == "summarize":
             selection = self.fileSelector.select(self.session, target)
             if selection.stops_summary:
@@ -196,7 +191,7 @@ class RAGChat:
                 self.pretty.write(
                     "W",
                     "",
-                    f"Using Chat Context as filter. Use file- or path- to reset it.",
+                    f"Using Chat Context as filter. Enter file at the settings prompt to remove it.",
                 )
                 self.pretty.write(
                     "W",
@@ -220,7 +215,7 @@ class RAGChat:
                 "I",
                 "Modified query:",
                 "Filtering on metadata: "
-                + "  ".join(f"{k}={v}" for k, v in meta_filters.items()),
+                + "  ".join(describe(k, v) for k, v in meta_filters.items()),
                 color=CYAN,
             )
 
@@ -230,7 +225,12 @@ class RAGChat:
         active_filter = base_kwargs.get("filter")
         if active_filter:
             filter_desc = "  ".join(
-                f"{k}={cast(Dict[str, Any], v).get('$eq') if isinstance(v, dict) else v}"
+                describe(
+                    k,
+                    str(
+                        cast(Dict[str, Any], v).get("$eq") if isinstance(v, dict) else v
+                    ),
+                )
                 for k, v in active_filter.items()
             )
             self.pretty.write("I", "Active filter", filter_desc, color=TURQUOISE)

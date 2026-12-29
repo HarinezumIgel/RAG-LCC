@@ -4,7 +4,7 @@ A *flow* is a named recipe that tells the orchestrator, for every user turn,
 which version of the question to search with, which search engines to run and
 which post-processing steps (rerank, rescue, grounding, ...) to apply.
 
-Users pick one flow per session (CLI: ``orchestrator_flow!`` / API field
+Users pick one flow per session (CLI: ``orchestrator_flow`` / API field
 ``orchestrator_flow``).  Individual knobs of the selected flow can still be
 overridden per session afterwards (CLI ``<knob>=value``, API request fields).
 Flows are defined only here; the GUI picker never invents new flows.
@@ -205,7 +205,8 @@ ENGLISH_ALL is the reference ("baseline"). ENGLISH_ALL_* flows change one
 feature group: MULTILEG enables two legs, NO_REWRITE also disables pronoun
 substitution, and NO_RERANK also disables its dependent fallback and rescue.
 ENGLISH_VECTOR / ENGLISH_BM25 / ORIGINAL_VECTOR are single-retriever
-baselines. NATIVE_ALL is the multilingual-model setup.
+baselines. NATIVE_ALL is the multilingual-model setup. MONSTER combines all
+flow switches, including HyDE, extra legs and WordNet; runtime gates still apply.
 
 ===============================================================================
 MAKING A FLOW MULTILINGUAL (running the ENGLISH_* experiments natively)
@@ -387,7 +388,7 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
     },
     # =========================================================================
     # ENGLISH_ALL_MULTILEG
-    # = ENGLISH_ALL + two extra legs.  Maximum recall, slowest.
+    # = ENGLISH_ALL + two extra legs.
     # Enables the translated-query secondary leg and original-language leg for
     # active vector and indexed retrievers. Either can be skipped by its runtime
     # gates; splitting can cause the secondary seed to coincide with the main query.
@@ -657,6 +658,46 @@ _ORCHESTRATION_FLOWS: dict[str, dict[str, str | bool]] = {
         "run_bm25": False,
         "run_graph": False,
         "run_regex": False,
+        "run_rerank": True,
+        "reranking_query_source": "REWRITTEN_QUERY",
+        "run_low_score_fallback": True,
+        "run_low_recall_rescue": True,
+        "run_grounding": True,
+        "confidence_evaluation": "both",
+    },
+    # =========================================================================
+    # MONSTER - all compatible flow switches, with runtime gates preserved.
+    # English normalization makes WordNet useful for non-English requests too.
+    # =========================================================================
+    "MONSTER": {
+        "explanation": (
+            "Normalize queries to English; enable splitting, reference resolution "
+            "and rewriting according to the active rewrite mode. Search with vector, "
+            "HyDE, BM25, graph and regex. Enable secondary and original-language "
+            "legs, eligible vector alternates, indexed query shaping, translation "
+            "and English WordNet expansion. Enable reranking, low-score fallback, "
+            "low-recall rescue, grounding and both confidence modes. Runtime gates "
+            "still suppress duplicate legs, alternates after splitting or reference "
+            "decisions, and rescue when fallback fires. Expect extra model calls "
+            "and retrieval latency."
+        ),
+        "retrieval_language": "english",
+        "main_retrieval_query_source": "REWRITTEN_QUERY",
+        "secondary_guardrail_query_source": "TRANSLATED_QUERY",
+        "use_secondary_query": True,
+        "use_original_language_vector": True,
+        "shape_indexed_queries": True,
+        "translate_indexed_queries": True,
+        "expand_indexed_queries_with_synonyms": True,
+        "use_vector_alternates": True,
+        "use_query_rewrite": True,
+        "use_keyword_action_splitter": True,
+        "use_pronoun_substitution": True,
+        "run_vector": True,
+        "run_hyde": True,
+        "run_bm25": True,
+        "run_graph": True,
+        "run_regex": True,
         "run_rerank": True,
         "reranking_query_source": "REWRITTEN_QUERY",
         "run_low_score_fallback": True,

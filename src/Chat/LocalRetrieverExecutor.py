@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import ntpath
 import time
 from collections.abc import Callable
 from typing import Any, cast
 
+from chromadb.api import Collection  # type: ignore[attr-defined]
+
 from Algos.Synonyms import Synonyms
+from Chat.FileSelector import FileSelector
 from Chat.RagRetrievalContext import RagRetrievalContext
 from Commons.Exceptions import QueryTranslationError
 from Globals.Session import Session
 from Gui.Colors import YELLOW
+from Gui.PrettyWriter import PrettyWriter
 from Helpers.DebugHelper import DebugHelper
+from Helpers.FilterConditions import describe, matches
 from Orchestrator import FlowConfig
 from Orchestrator.FlowVisionalizer import FlowVisionalizer
 from Orchestrator.OrchestratorHelper import OrchestratorHelper
@@ -50,6 +56,75 @@ class LocalRetrieverExecutor(RagRetrievalContext):
         if mySession.base_kwargs and "filter" in mySession.base_kwargs:
             return mySession.base_kwargs["filter"]
         return None
+
+    @staticmethod
+    def use_stored_filter_values(
+        mySession: Session, collection: Collection, pretty: PrettyWriter
+    ) -> None:
+        """Replace typed filter values by the matching values stored in the collection.
+
+        Chroma and the indexed retrievers compare literally, but ingestion stores
+        paths with forward slashes, page or word counts as numbers and dates as
+        text. Chroma compares only numbers, so conditions become a list of values.
+        """
+        base_kwargs = mySession.base_kwargs or {}
+        active = cast(dict[str, Any], base_kwargs.get("filter") or {})
+        stored: dict[str, Any] = {}
+        for field, condition in active.items():
+            typed = (
+                cast(dict[str, Any], condition).get("$eq")
+                if isinstance(condition, dict)
+                else condition
+            )
+            stored[field] = condition
+            if not isinstance(typed, str) or typed == "Chat Context":
+                continue
+            values = LocalRetrieverExecutor._stored_values(collection, field, typed)
+            if not values:
+                pretty.write(
+                    "W",
+                    "Active filter",
+                    f"No document in this collection has {describe(field, typed)}. "
+                    "Upper and lower case must match.",
+                )
+            else:
+                stored[field] = (
+                    {"$eq": values[0]} if len(values) == 1 else {"$in": values}
+                )
+        if stored:
+            mySession.base_kwargs = {**base_kwargs, "filter": stored}
+
+    @staticmethod
+    def _stored_values(collection: Collection, field: str, typed: str) -> list[Any]:
+        """Return the distinct stored values that match a typed value or condition."""
+        if collection.get(where={field: {"$eq": typed}}, limit=1, include=[])["ids"]:
+            return [typed]
+        if field == "FilePath":
+            same_name = collection.get(
+                where={"FileName": {"$eq": ntpath.basename(typed)}},
+                include=["metadatas"],
+            )
+            identity = FileSelector.path_identity(typed)
+            paths = (
+                str(meta.get("FilePath", "")) for meta in same_name["metadatas"] or []
+            )
+            return [
+                path
+                for path in dict.fromkeys(paths)
+                if FileSelector.path_identity(path) == identity
+            ]
+        values: dict[Any, None] = {}
+        batch = 5000  # Chroma cannot return a large collection at once
+        for offset in range(0, collection.count(), batch):
+            page = collection.get(include=["metadatas"], limit=batch, offset=offset)
+            values.update(
+                dict.fromkeys(
+                    meta[field]
+                    for meta in page["metadatas"] or []
+                    if meta and meta.get(field) is not None
+                )
+            )
+        return [value for value in values if matches(value, typed)]
 
     def _query_language_label(
         self,

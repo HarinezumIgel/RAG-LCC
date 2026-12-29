@@ -808,6 +808,8 @@ class BM25Retriever(SingletonMixin, RetrieverBase):
                 for op, val in cast(Dict[str, Any], condition).items():
                     if op == "$eq" and meta.get(key) != val:
                         return False
+                    if op == "$in" and meta.get(key) not in val:
+                        return False
             else:
                 if meta.get(key) != condition:
                     return False

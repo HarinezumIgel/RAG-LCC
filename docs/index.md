@@ -169,6 +169,10 @@ Most RAG stacks optimize only retrieval score. RAG-LCC also optimizes context qu
   retrieval settings, configurable orchestration decisions, rerank diagnostics,
   grounding, and confidence-evaluation output.
 
+- [RAG_LOAD_OUTPUT_EXAMPLE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/RAG_LOAD_OUTPUT_EXAMPLE.md)
+  CLI transcript of a RAGLoad run, including startup checks, text extraction
+  and OCR, chunking, compliance filtering, and index updates.
+
 - [Gentle tuning showcase for dev.io](https://dev.to/harinezumigel/how-i-tune-rag-pipelines-with-rag-lcc-a-hands-on-local-guide-l8l)
   Beginner-friendly article that explains the RAG-LCC mental model,
   query-output reading, practical tuning paths across all four apps,
@@ -180,6 +184,23 @@ Most RAG stacks optimize only retrieval score. RAG-LCC also optimizes context qu
 The flow display helps compare configurations, identify disabled or conditional stages, and trace unexpected behavior. See [Reading the flow display](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ARCHITECTURE.md#reading-the-flow-display) for its benefits and limitations.
 
 ![Retrieval orchestration flow](https://raw.githubusercontent.com/HarinezumIgel/RAG-LCC/main/Documentation/Pics/FlowChart.png)
+
+### Change the flow while you chat
+
+Enter `flow` to change any step of the pipeline without restarting or editing files. Here, HyDE
+is switched on: the editor explains the setting and lists the steps it updated (F30-F33).
+
+![Flow editor with HyDE switched on](https://raw.githubusercontent.com/HarinezumIgel/RAG-LCC/main/Documentation/Pics/FlowEditor.png)
+
+Press `f` to switch to another orchestration flow. Each flow is explained before you choose it.
+
+![Choosing an orchestration flow](https://raw.githubusercontent.com/HarinezumIgel/RAG-LCC/main/Documentation/Pics/OrchestratorFlows_Picker.png)
+
+Enter `chat` for the collection, metadata filters, web search and other chat settings.
+
+![Chat settings](https://raw.githubusercontent.com/HarinezumIgel/RAG-LCC/main/Documentation/Pics/SessionValues.png)
+
+All commands and keys: [Change settings](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ORCHESTRATOR.md#change-settings).
 
 ### CLI grounding example: hedgehog query
 
@@ -224,6 +245,8 @@ evidence links, not just CLI output; matching text is not proof of accuracy.
   [ORCHESTRATOR.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/ORCHESTRATION_FLOWS.md)
 - Query output walkthrough
   [QUERY_OUTPUT_EXAMPLE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/QUERY_OUTPUT_EXAMPLE.md)
+- Document ingestion output
+  [RAG_LOAD_OUTPUT_EXAMPLE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/RAG_LOAD_OUTPUT_EXAMPLE.md)
 - Hands-on tour
   [HANDS_ON_TOUR.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/HANDS_ON_TOUR.md)
 - Legal and compliance notes

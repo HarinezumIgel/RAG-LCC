@@ -11,6 +11,7 @@ MAGENTA = "\033[35m"
 CYAN = "\033[36m"
 WHITE = "\033[37m"
 ORANGE = "\033[38;2;255;165;0m"
+MUTED_ORANGE = "\033[38;2;205;133;63m"
 BROWN = "\033[38;2;165;105;55m"
 VIOLET = "\033[38;2;138;43;226m"
 TURQUOISE = "\033[38;2;64;224;208m"
@@ -36,6 +37,14 @@ FLOW_STATUS_COLORS = {
     "? conditional": "\033[38;5;114m",
     "– off": "\033[38;5;250m",
 }
+# Selected entry in the flow editor: black on pastel yellow, unlike any step marker
+FLOW_SELECTION = "\033[30;48;2;255;240;170m"
+# The chat and flow commands in the prompt texts
+CHAT_COMMAND = "\033[38;2;110;170;255m"
+FLOW_COMMAND = "\033[38;2;120;200;120m"
+# Choices in pickers and editors
+CHOICE_CURRENT = ORANGE
+CHOICE_DEFAULT = TURQUOISE
 FLOW_MARKER_BACKGROUNDS = {
     "query": "\033[48;5;153;30m",
     "gate": "\033[48;5;210;30m",

@@ -1,13 +1,35 @@
 """Presentation helpers for current query and session settings."""
 
-from typing import Any, Callable
+import textwrap
+from typing import Any
 
 from AI.TokenBudget import TokenBudget
 from Chat.Query.QueryRewriteMode import resolve_rewrite_mode
 from Config.Config import Config
 from Globals.Session import Session
-from Gui.Colors import CYAN, GREEN, RESET, YELLOW
+from Gui.Colors import BOLD, CYAN, GREEN, ORANGE, RESET, YELLOW
+from Gui.SettingsEditor import Cell, SettingsRow, fill_lines
+from Helpers.FilterConditions import describe
 from Helpers.QualityDimensionEvaluator import QualityDimensionEvaluator
+from Orchestrator.FlowVisionalizer import FlowVisionalizer, compact_markers
+
+SETTINGS_LINE_WIDTH = 100
+_DISPLAY_NAMES = {
+    "strategy": "retrieval strategy",
+    "extra_ollama_options": "extraOllamaOptions",
+    "ollama_top_level_params": "ollamaTopLevelParams",
+}
+# Only API requests can set these; no command changes them.
+_API_ONLY = {"extra_ollama_options", "ollama_top_level_params"}
+
+
+def _listed_in_chat(key: str) -> bool:
+    """Return whether ``chat`` shows a setting; web search is shown there and in the flow."""
+    return key == "web_search" or not (
+        key in _API_ONLY
+        or key == "orchestrator_flow"
+        or FlowVisionalizer.shows_setting(key)
+    )
 
 
 class QuerySettingsPresenter:
@@ -19,10 +41,14 @@ class QuerySettingsPresenter:
     _SETTINGS_LAYOUT: dict[str, dict[str, tuple[str, ...]]]
     _FRIENDLY_TOKEN_MAP: dict[str, str]
 
-    def _format_settings(
-        self, content: dict[str, Any], *, descriptions: bool = False
-    ) -> str:
-        lines: list[str] = []
+    def _setting_groups(
+        self,
+        content: dict[str, Any],
+        *,
+        once: bool = False,
+        flow_settings: bool = True,
+    ) -> list[tuple[str, list[tuple[str, list[str]]]]]:
+        """Return the visible settings by section and group, optionally each only once."""
         layout = {
             section: dict(groups) for section, groups in self._SETTINGS_LAYOUT.items()
         }
@@ -37,59 +63,130 @@ class QuerySettingsPresenter:
         )
         if extra:
             layout["Chat settings"]["Other commands"] = extra
-        width = max(len(group) for groups in layout.values() for group in groups)
         seen: set[str] = set()
-        display_names = {
-            "strategy": "retrieval strategy",
-            "extra_ollama_options": "extraOllamaOptions",
-            "ollama_top_level_params": "ollamaTopLevelParams",
-        }
+        sections: list[tuple[str, list[tuple[str, list[str]]]]] = []
         for section, groups in layout.items():
-            lines.append(f"\n  ▶ {GREEN}{section:<{width}}{RESET}")
+            shown: list[tuple[str, list[str]]] = []
             for group, keys in groups.items():
                 visible = [
                     key
                     for key in keys
-                    if key in content and (not descriptions or key not in seen)
+                    if key in content
+                    and (not once or key not in seen)
+                    and (flow_settings or _listed_in_chat(key))
                 ]
-                if not visible and (keys or descriptions):
+                if not visible and (keys or once):
                     continue
+                seen.update(visible)
+                shown.append((group, visible))
+            if shown or not once:
+                sections.append((section, shown))
+        return sections
+
+    def _format_settings(
+        self,
+        content: dict[str, Any],
+        *,
+        flow_settings: bool = True,
+        line_width: int = SETTINGS_LINE_WIDTH,
+    ) -> str:
+        """Lay out settings by section, breaking lines only between settings.
+
+        Without ``flow_settings``, those shown in the flow overview are left out,
+        and so are repeated settings, empty groups and API-only parameters.
+        """
+        lines: list[str] = []
+        width = max(
+            len(group) for groups in self._SETTINGS_LAYOUT.values() for group in groups
+        )
+        for section, groups in self._setting_groups(
+            content,
+            once=not flow_settings,
+            flow_settings=flow_settings,
+        ):
+            lines.append(f"\n  ▶ {GREEN}{section:<{width}}{RESET}")
+            for group, keys in groups:
                 color = (
                     YELLOW
                     if group in ("Retrieval strategy", "Orchestration strategy")
                     else CYAN
                 )
                 header = f"    ▶ {color}{group:<{width}}{RESET}: "
-                if descriptions:
-                    lines.append(header.rstrip())
-                    for key in visible:
-                        lines.append(f"      ▶ {key}: {content[key]}")
-                        seen.add(key)
-                    if group == "Summary":
-                        lines.append(
-                            "      ▶ summarize: summarize the selected indexed file; "
-                            "summarize: name or full path selects a file for this turn. "
-                            "summary: is an alias. Without a pin, CLI opens path!; "
-                            "OpenWebUI offers recent grounded sources."
-                        )
-                    if group == "Orchestration strategy":
-                        lines.append(
-                            "      ▶ flow: show the current flow without running a query."
-                        )
-                else:
-                    line = header
-                    continuation = " " * (width + 8)
-                    for key in visible:
-                        if (
-                            self.COMMAND_SPECS.get(key, {}).get("section_break")
-                            == "before"
-                            and line != header
-                        ):
-                            lines.append(line.rstrip())
-                            line = continuation
-                        line += f"{display_names.get(key, key)}={content[key]!r}  "
-                    lines.append(line.rstrip())
+                entries: list[str] = []
+                for key in keys:
+                    steps = FlowVisionalizer.setting_steps(key) if flow_settings else ()
+                    marker = f" [{compact_markers(steps)}]" if steps else ""
+                    entries.append(
+                        f"{_DISPLAY_NAMES.get(key, key)}={content[key]!r}{marker}"
+                    )
+                prefix = header
+                indent = " " * (width + 8)  # as wide as the visible header
+                for line in fill_lines(entries, line_width - len(indent)):
+                    lines.append((prefix + line).rstrip())
+                    prefix = indent
+        if not flow_settings:
+            lines.append("")
+            for label, hint in (
+                ("Change settings", "enter chat, or the name of a setting"),
+                (
+                    "Flow settings",
+                    "enter flow for retrieval, reranking and answer settings",
+                ),
+            ):
+                lines.append(f"  {BOLD}{ORANGE}▶ {label:<{width + 2}}: {hint}{RESET}")
         return "\n".join(lines)
+
+    def _format_help(self, texts: dict[str, str], line_width: int) -> str:
+        """Lay out the explanations of all settings by the editor that shows them."""
+        lines: list[str] = []
+        for title, in_chat in (("Settings in chat", True), ("Settings in flow", False)):
+            lines.append(f"\n  ▶ {GREEN}{title}{RESET}")
+            for _, groups in self._setting_groups(texts, once=True):
+                for group, keys in groups:
+                    listed = [key for key in keys if _listed_in_chat(key) is in_chat]
+                    if listed:
+                        lines.append(f"    ▶ {CYAN}{group}{RESET}")
+                    for key in listed:
+                        steps = () if in_chat else FlowVisionalizer.setting_steps(key)
+                        marker = f" [{compact_markers(steps)}]" if steps else ""
+                        lines.append(
+                            textwrap.fill(
+                                f"{key}{marker}: {texts[key]}",
+                                line_width,
+                                initial_indent=" " * 6,
+                                subsequent_indent=" " * 8,
+                            )
+                        )
+        return "\n".join(lines)
+
+    def settings_rows(self) -> list[SettingsRow]:
+        """Return the settings of the short list as rows for the ``chat`` editor."""
+        values = self.session_values()
+        rows: list[SettingsRow] = []
+        for section, groups in self._setting_groups(
+            values, once=True, flow_settings=False
+        ):
+            for group, keys in groups:
+                cells: list[Cell] = []
+                for key in keys:
+                    value = values[key]
+                    text = (
+                        str(value).lower()
+                        if value is None or isinstance(value, bool)
+                        else str(value)
+                    )
+                    cells.append(
+                        Cell(f"{_DISPLAY_NAMES.get(key, key)}={value!r}", key, text)
+                    )
+                rows.append(SettingsRow(section, group, tuple(cells)))
+        rows.append(
+            SettingsRow(
+                "Flow settings",
+                "Flow",
+                (Cell("open the flow editor", reference="flow"),),
+            )
+        )
+        return rows
 
     def session_values(self, session: Session | None = None) -> dict[str, Any]:
         """Return the explicit allowlist of user-configurable session settings."""
@@ -196,7 +293,7 @@ class QuerySettingsPresenter:
             "path": getattr(s, "file_path", None),
             "metadata": (
                 "  ".join(
-                    f"{k}={v}"
+                    describe(k, v)
                     for k, v in (getattr(s, "metadata_filters", {}) or {}).items()
                 )
                 or None
@@ -283,141 +380,19 @@ class QuerySettingsPresenter:
         values["query_rewrite"] = resolve_rewrite_mode(self.cfg, s)
         return values
 
-    def _resolve_terminal_line_size(self, session: Session | None = None) -> int:
+    def _resolve_terminal_line_size(
+        self, session: Session | None = None, *, raw: Any = None
+    ) -> int:
         """Return the active terminal line size, resolving the debug/no_debug dict if needed.
 
         When TERMINAL_LINE_SIZE is a dict, the result is driven by the session's
         debug_level so that the width tracks the live session state rather than
-        the config string (which may lag after a mid-session change).
+        the config string (which may lag after a mid-session change). ``raw``
+        resolves another configured value than the active one.
         """
-        raw = self.cfg.get("TERMINAL_LINE_SIZE")
+        raw = self.cfg.get("TERMINAL_LINE_SIZE") if raw is None else raw
         if isinstance(raw, dict):
             if int(getattr(session or self.session, "debug_level", 0) or 0) != 0:
                 return int(raw.get("debug", 180))  # type: ignore[reportUnknownArgumentType]
             return int(raw.get("no_debug", 100))  # type: ignore[reportUnknownArgumentType]
         return int(str(raw)) if raw is not None else 160
-
-    def _web_search_display(self) -> str:
-        s = self.session
-        return (
-            "web_only"
-            if getattr(s, "retrieve_mode", None) == "WEB"
-            else ("local_and_web" if s.web_search else "local_only")
-        )
-
-    def _build_show_handlers(self) -> dict[str, Callable[[], None]]:
-        s = self.session
-
-        def _show_max_output_tokens() -> None:
-            override = s.max_output_tokens_override
-            used = s.max_output_tokens
-            if override is not None:
-                print(f"[max_output_tokens] override={override}  last_used={used}")
-            else:
-                print(f"[max_output_tokens] {used}  (dynamic, no override set)")
-
-        def _show_context_size() -> None:
-            override = s.context_size_override
-            if override is not None:
-                print(
-                    f"[context_size] override={override}  (auto={self.tokenBudget.get_context_limit()})"
-                )
-            else:
-                print(
-                    f"[context_size] {self.tokenBudget.get_context_limit()}  (auto, no override set)"
-                )
-
-        def _show_web_rerank_threshold() -> None:
-            val = getattr(s, "web_rerank_threshold", None)
-            if val is None:
-                val = self.cfg.get_float("_WEB_SEARCH.rerank_threshold") or 0.0
-            print(f"[web_rerank_threshold] {val}")
-
-        def _show_fetch_page_content() -> None:
-            mode = "fetch pages" if s.fetch_page_content else "snippets only"
-            print(f"[fetch_page_content] {mode}")
-
-        def _show_web_fetch_k() -> None:
-            val = getattr(s, "web_fetch_k", None)
-            if val is None:
-                val = self.cfg.get_int("_WEB_SEARCH.max_results") or 5
-            print(f"[web_fetch_k] {val}")
-
-        def _show_debug_level() -> None:
-            mode = getattr(s, "debug_mode", "le") or "le"
-            print(f"[debug_level] {int(s.debug_level or 0)}  mode={mode!r}")
-
-        def _show_debug_mode() -> None:
-            mode = getattr(s, "debug_mode", "le") or "le"
-            print(f"[debug_mode] {mode!r}")
-
-        handlers: dict[str, Callable[[], None]] = {
-            "referent_confidence_threshold": lambda: print(
-                f"[referent_confidence_threshold] {self.session_values()['referent_confidence_threshold']}"
-            ),
-            "referent_ambiguity_margin": lambda: print(
-                f"[referent_ambiguity_margin] {self.session_values()['referent_ambiguity_margin']}"
-            ),
-            "confidence_evaluation": lambda: print(
-                "[confidence_evaluation] "
-                + QualityDimensionEvaluator.resolve_mode(self.cfg, s)
-            ),
-            "strategy": lambda: print(f"[strategy] {s.strategy}"),
-            "orchestrator_flow": lambda: print(
-                f"[orchestrator_flow] {s.orchestrator_flow}"
-            ),
-            "flow_visualizer": lambda: print(f"[flow_visualizer] {s.flow_visualizer}"),
-            "main_retrieval_query_source": lambda: print(
-                f"[main_retrieval_query_source] {getattr(s, 'main_retrieval_query_source', None)}"
-            ),
-            "secondary_guardrail_query_source": lambda: print(
-                f"[secondary_guardrail_query_source] {getattr(s, 'secondary_guardrail_query_source', None)}"
-            ),
-            "reranking_query_source": lambda: print(
-                f"[reranking_query_source] {getattr(s, 'reranking_query_source', None)}"
-            ),
-            "retrieval_language": lambda: print(
-                f"[retrieval_language] {getattr(s, 'retrieval_language_override', None)}"
-            ),
-            "chat_name": lambda: print(f"[chat_name] {s.chat_name}"),
-            "context_chunks": lambda: print(
-                f"[context_chunks] {s.final_chunks_to_llm}"
-            ),
-            "fetch_k": lambda: print(f"[fetch_k] {s.retriever_k}"),
-            "threshold": lambda: print(f"[threshold] {s.chroma_threshold}"),
-            "max_output_tokens": _show_max_output_tokens,
-            "context_size": _show_context_size,
-            "temperature": lambda: print(f"[temperature] {s.temperature}"),
-            "top_p": lambda: print(f"[top_p] {s.top_p}"),
-            "top_k": lambda: print(f"[top_k] {s.top_k}"),
-            "file_cap": lambda: print(f"[file_cap] {s.per_file_limit}"),
-            "vector_weight": lambda: print(f"[vector_weight] {s.vector_weight}"),
-            "hyde_weight": lambda: print(f"[hyde_weight] {s.hyde_weight}"),
-            "bm25_weight": lambda: print(f"[bm25_weight] {s.bm25_weight}"),
-            "graph_weight": lambda: print(f"[graph_weight] {s.graph_weight}"),
-            "regex_weight": lambda: print(f"[regex_weight] {s.regex_weight}"),
-            "web_search": lambda: print(f"[web_search] {self._web_search_display()}"),
-            "web_weight": lambda: print(f"[web_weight] {s.web_weight}"),
-            "web_fetch_k": _show_web_fetch_k,
-            "web_rerank_threshold": _show_web_rerank_threshold,
-            "fetch_page_content": _show_fetch_page_content,
-            "rerank": lambda: print(f"[rerank] {s.rerank}"),
-            "collection": lambda: print(f"[collection] {s.collection_name}"),
-            "use_chat_context": lambda: print(
-                f"[use_chat_context] {s.use_chat_context}"
-            ),
-            "history_keep": lambda: print(f"[history_keep] {s.turns}"),
-            "history_prune": lambda: print(f"[history_prune] {s.prune_batch}"),
-            "rewrite_context": lambda: print(
-                f"[rewrite_context] {s.max_history_turns}"
-            ),
-            "terminal_line_size": lambda: print(
-                f"[terminal_line_size] {self._resolve_terminal_line_size()}"
-            ),
-            "debug_level": _show_debug_level,
-            "debug_mode": _show_debug_mode,
-            "mark_text": lambda: print(
-                f"[mark_text] {bool(getattr(s, 'mark_text', False))}"
-            ),
-        }
-        return handlers

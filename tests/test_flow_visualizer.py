@@ -1,6 +1,7 @@
 """Tests for the optional, turn-scoped execution overview."""
 
 from dataclasses import replace
+from os import terminal_size
 import re
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +12,7 @@ import pytest
 from Orchestrator.FlowVisionalizer import FlowVisionalizer
 from Orchestrator.OrchestratorTypes import OrchestrationFlowProfile
 from Globals.Session import Session
+from Gui.PrettyWriter import PrettyWriter
 
 
 def profile() -> OrchestrationFlowProfile:
@@ -47,12 +49,31 @@ def session(*, level: int = 3000, mode: str = "le", enabled: bool = True) -> Ses
     return current
 
 
+@pytest.fixture(autouse=True)
+def ignore_test_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep layouts independent of the window that runs the tests."""
+
+    def size(fallback: tuple[int, int] = (80, 24)) -> terminal_size:
+        return terminal_size(fallback)
+
+    monkeypatch.setattr("shutil.get_terminal_size", size)
+
+
+def wide_writer() -> Mock:
+    """Record chart lines and live markers together, in a window wide enough for all."""
+    writer = Mock(terminal_line_size=300)
+    writer.write_plain = writer.write
+    return writer
+
+
 def lines(writer: Mock) -> list[str]:
     return [call.args[2] for call in writer.write.call_args_list if len(call.args) >= 3]
 
 
 def test_chart_compacts_repeated_controls_without_losing_additions() -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
+    current.hyde_weight = 0.8
+    current.retriever_k = 60
     with FlowVisionalizer.scope(current, writer, include_answer=True) as tracker:
         assert tracker is not None
         tracker.chart(profile(), current)
@@ -60,26 +81,34 @@ def test_chart_compacts_repeated_controls_without_losing_additions() -> None:
 
     def control(marker: str, variant: str = "") -> str:
         label = f"[{marker}]" + (f" * {variant} " if variant else " ")
-        return next(
+        text = next(
             line.rsplit(" | ", 1)[1]
             for line in chart
             if label in line and " | " in line
         )
+        return re.sub(
+            r"  +", "  ", re.sub(r" \+ +", " + ", text)
+        )  # without column padding
 
     assert (
-        control("F20", "main") == "session: indexed_wordnet, per_language_indexed_query"
+        control("F20", "main")
+        == "indexed_wordnet=true  per_language_indexed_query=true"
     )
-    assert control("F20", "secondary") == "= F20/main + secondary_query"
-    assert (
-        control("F20", "alternate")
-        == "= F20/main + keyword_action_splitter, indexed_queries_alternatives"
+    assert control("F20", "secondary") == "= F20/main + secondary_query=true"
+    assert control("F20", "alternate") == (
+        "= F20/main + keyword_action_splitter=false  indexed_queries_alternatives=true"
     )
-    assert control("F30") == "session: hyde, hyde_weight"
-    assert (
-        control("F31", "translated")
-        == "= F30 + session: indexed_translate, per_language_indexed_query"
+    assert control("F30") == "hyde=true  hyde_weight=0.8"
+    assert next(line for line in chart if "[F31] primary" in line).endswith(
+        "| = F30 + fetch_k=60"
     )
-    assert control("F52") == "session: grounding, mark_text"
+    assert control("F31", "translated") == (
+        "= F30 + fetch_k=60  indexed_translate=true  per_language_indexed_query=true"
+    )
+    assert control("F23", "secondary") == (
+        "= F23/main + secondary_query=true  secondary_guardrail_query_source=ORIGINAL_QUERY"
+    )
+    assert control("F52") == "grounding=true  mark_text=true"
     assert control("F54") == "= F52"
     assert control("F01") == "–"
 
@@ -96,10 +125,11 @@ def test_flow_command_shows_effective_chart_even_when_visualizer_is_disabled(
     current.query = "flow:"
     current.orchestrator_flow = "NATIVE_ALL"
     current.vector_weight = 0
-    writer = Mock()
+    writer = wide_writer()
     host = SimpleNamespace(cfg=Config())
     overrides = OrchestratorOverrides(host)
-    rag = SimpleNamespace(
+    rag = Mock(
+        spec=RAGChatImpl,
         orchestrator=SimpleNamespace(orchestratorOverrides=overrides),
         parse_chat_command=RAGChatImpl.parse_chat_command,
         retrieve=Mock(),
@@ -112,12 +142,12 @@ def test_flow_command_shows_effective_chart_even_when_visualizer_is_disabled(
     )
 
     before = vars(current).copy()
+    assert before["_flow_visualizer"] is None
     assert chatter.run(current) == (True, None)
     chart = lines(writer)
     assert any("Flow NATIVE_ALL:" in line for line in chart)
     assert any("[F22]" in line and "retriever weight is zero" in line for line in chart)
     assert any("[F50]" in line for line in chart)
-    assert current._flow_visualizer is None
     assert vars(current) == before
     rag.retrieve.assert_not_called()
 
@@ -140,7 +170,9 @@ def test_flow_command_rejects_arguments_without_running_query(
     current.query = "flow: extra"
     chatter = object.__new__(Chatter)
     chatter.pretty = Mock()
-    chatter.rag = SimpleNamespace(parse_chat_command=RAGChatImpl.parse_chat_command)
+    chatter.rag = Mock(
+        spec=RAGChatImpl, parse_chat_command=RAGChatImpl.parse_chat_command
+    )
     monkeypatch.setattr(
         Chatter, "_run_flow", Mock(side_effect=AssertionError("query executed"))
     )
@@ -162,7 +194,7 @@ def test_flow_command_rejects_arguments_without_running_query(
 def test_setting_and_debug_modes(
     level: int, mode: str, enabled: bool, active: bool
 ) -> None:
-    current, writer = session(level=level, mode=mode, enabled=enabled), Mock()
+    current, writer = session(level=level, mode=mode, enabled=enabled), wide_writer()
     with FlowVisionalizer.scope(current, writer, include_answer=False) as tracker:
         assert (tracker is not None) is active
         if tracker:
@@ -172,7 +204,7 @@ def test_setting_and_debug_modes(
 
 
 def test_effective_switches_and_nested_runtime_markers() -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     current.vector_weight = 0
     current.mark_text = False
     configured = replace(
@@ -206,7 +238,7 @@ def test_effective_switches_and_nested_runtime_markers() -> None:
 
 @pytest.mark.parametrize("aborted", [False, True])
 def test_finish_does_not_repeat_unobserved_steps(aborted: bool) -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     with FlowVisionalizer.scope(current, writer, include_answer=True) as tracker:
         assert tracker is not None
         tracker.chart(profile(), current)
@@ -223,7 +255,7 @@ def test_finish_does_not_repeat_unobserved_steps(aborted: bool) -> None:
 
 
 def test_chart_and_runtime_use_matching_nested_indentation() -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     with FlowVisionalizer.scope(current, writer, include_answer=False) as tracker:
         assert tracker is not None
         tracker.chart(profile(), current)
@@ -250,15 +282,10 @@ def test_chart_and_runtime_use_matching_nested_indentation() -> None:
             line.startswith("        [F31]") and "started" in line
             for line in lines(writer)
         )
-        assert all(
-            call.kwargs.get("wrap") is False
-            for call in writer.write.call_args_list
-            if len(call.args) >= 3 and "For each" in call.args[2]
-        )
 
 
 def test_asterisk_marks_iterations_without_changing_searchable_markers() -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     with FlowVisionalizer.scope(current, writer, include_answer=False) as tracker:
         assert tracker is not None
         tracker.chart(profile(), current)
@@ -301,7 +328,7 @@ def test_asterisk_marks_iterations_without_changing_searchable_markers() -> None
 
 @pytest.mark.parametrize("split_enabled", [False, True])
 def test_chart_marks_per_question_reranking_as_conditional(split_enabled: bool) -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     configured = replace(profile(), enable_keyword_action_splitter=split_enabled)
     with FlowVisionalizer.scope(current, writer, include_answer=False) as tracker:
         assert tracker is not None
@@ -329,7 +356,7 @@ def test_chart_disables_per_question_reranking_when_unreachable(
     mode: str,
     reason: str,
 ) -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     current.retrieve_mode = mode
     configured = replace(
         profile(),
@@ -346,7 +373,7 @@ def test_chart_disables_per_question_reranking_when_unreachable(
 
 
 def test_operation_group_colors_are_distinct_and_match_runtime() -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     with FlowVisionalizer.scope(current, writer, include_answer=True) as tracker:
         assert tracker is not None
         tracker.use_color = True
@@ -427,7 +454,7 @@ def test_operation_group_colors_are_distinct_and_match_runtime() -> None:
 
 
 def test_nested_scopes_share_tracker_and_failure_cleans_up() -> None:
-    current, other, writer = session(), session(), Mock()
+    current, other, writer = session(), session(), wide_writer()
     before_failure_exit: list[str] = []
     with pytest.raises(RuntimeError, match="search failed"):
         with FlowVisionalizer.scope(current, writer, include_answer=True) as tracker:
@@ -452,7 +479,7 @@ def test_nested_scopes_share_tracker_and_failure_cleans_up() -> None:
 def test_chart_reports_known_states_and_styles_only_terminal_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     current.web_search = True
     current.hyde_weight = 0.0
     current.confidence_evaluation = "heuristic"
@@ -543,7 +570,7 @@ def test_chart_reports_known_states_and_styles_only_terminal_output(
 
 
 def test_disabled_web_reason_is_light_gray_without_coloring_control() -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     current.web_search = False
     with FlowVisionalizer.scope(current, writer, include_answer=False) as tracker:
         assert tracker is not None
@@ -568,7 +595,8 @@ def test_disabled_web_reason_is_light_gray_without_coloring_control() -> None:
 def test_chart_aligns_step_status_control_and_shows_actionable_controls() -> None:
     from Chat.Query.QueryCommandMetadata import COMMAND_SPECS, FRIENDLY_TOKEN_MAP
 
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
+    current.bm25_weight = 0.7
     with FlowVisionalizer.scope(current, writer, include_answer=True) as tracker:
         assert tracker is not None
         tracker.chart(profile(), current)
@@ -585,10 +613,11 @@ def test_chart_aligns_step_status_control_and_shows_actionable_controls() -> Non
             assert line.index("|", first_column + 1) == second_column
             _, status, control = (part.strip() for part in line.split("|"))
             assert status.startswith(("✓ scheduled", "? conditional", "– off"))
-            for segment in control.split("; "):
-                if segment.startswith("session: "):
-                    for token in segment.removeprefix("session: ").split(", "):
-                        assert token in COMMAND_SPECS or token in FRIENDLY_TOKEN_MAP
+            assert "session:" not in control
+            for entry in re.split(r" \+ +|  +", control):
+                if entry != "–" and not entry.startswith(("= ", "config: ", "env: ")):
+                    token = entry.split("=")[0]
+                    assert token in COMMAND_SPECS or token in FRIENDLY_TOKEN_MAP
 
         def columns(marker: str, variant: str = "") -> list[str]:
             return next(
@@ -598,7 +627,7 @@ def test_chart_aligns_step_status_control_and_shows_actionable_controls() -> Non
             )
 
         assert columns("F01")[2] == "–"
-        assert columns("F23", "main")[2] == "session: bm25, bm25_weight"
+        assert columns("F23", "main")[2].split()[:2] == ["bm25=true", "bm25_weight=0.7"]
         hyde_rows = [
             line
             for line in rows
@@ -607,20 +636,22 @@ def test_chart_aligns_step_status_control_and_shows_actionable_controls() -> Non
         assert len(hyde_rows) == 5
         assert all("_HYDE.weight" not in line.split("|")[2] for line in hyde_rows)
         assert all(
-            "hyde" in line.split("|")[2] or "= F30" in line.split("|")[2]
+            "hyde" in line.split("|")[2] or "= F3" in line.split("|")[2]
             for line in hyde_rows
         )
         assert "secondary_query" in columns("F23", "secondary")[2]
         assert "indexed_queries_alternatives" in columns("F23", "alternate")[2]
         assert "rerank_low_score_fallback" in columns("F43")[2]
-        assert columns("F41")[2] == "config: _CHUNK_DEDUP.enabled"
-        assert columns("F34")[2] == "session: web_search; env: WEB_SEARCH_MODE"
+        assert columns("F41")[2].startswith("config: _CHUNK_DEDUP.enabled=")
+        assert columns("F34")[2].startswith(
+            "web_search=local_only  env: WEB_SEARCH_MODE="
+        )
 
 
 def test_chart_uses_config_and_split_settings_for_alternates_and_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     values: dict[str, object] = {
         "_MULTI_QUERY.enabled": False,
         "_RERANK_LOW_SCORE_FALLBACK.enabled": False,
@@ -660,7 +691,7 @@ def test_chart_respects_session_overrides(
     override: bool | None,
     enabled: bool,
 ) -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
 
     def config_value(key: str, default: object = None, **_: object) -> object:
         if key in {
@@ -689,7 +720,7 @@ def test_chart_respects_session_overrides(
 def test_web_only_chart_and_runtime_variant_reporting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     current.retrieve_mode = "WEB"
     monkeypatch.setenv("WEB_SEARCH_MODE", "0")
     with FlowVisionalizer.scope(current, writer, include_answer=False) as tracker:
@@ -722,7 +753,7 @@ def test_web_only_chart_and_runtime_variant_reporting(
 def test_real_vector_and_indexed_paths_label_split_and_turn_wide_legs() -> None:
     from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
 
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     host: Any = SimpleNamespace(
         vector_store=SimpleNamespace(
             similarity_search_with_score=Mock(return_value=[])
@@ -800,7 +831,7 @@ def test_real_vector_and_indexed_paths_label_split_and_turn_wide_legs() -> None:
 def test_real_search_failure_identifies_the_failed_variant() -> None:
     from Chat.LocalRetrieverExecutor import LocalRetrieverExecutor
 
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     search = Mock(side_effect=[[], RuntimeError("guardrail unavailable"), []])
     host: Any = SimpleNamespace(
         vector_store=SimpleNamespace(similarity_search_with_score=search),
@@ -842,7 +873,7 @@ def test_split_gate_labels_questions_and_restores_context_on_failure(
     from Orchestrator.Orchestrator import Orchestrator
     from Orchestrator.OrchestratorTypes import RetrievalPlan
 
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     host = Mock()
     orchestrator = Orchestrator(host)
     monkeypatch.setattr(orchestrator, "orchestratorMessages", Mock())
@@ -886,7 +917,7 @@ def test_indexed_shaping_variants_and_failure_restore_context(
     from Commons.Exceptions import QueryTranslationError
     from Orchestrator.IndexedRetrievalPlanner import IndexedRetrievalPlanner
 
-    current, writer = session(), Mock()
+    current, writer = session(), wide_writer()
     planner = IndexedRetrievalPlanner(Mock(), Mock(), Mock(), Mock())
 
     def shape(session: Session, **kwargs: object) -> tuple[str, str]:
@@ -940,3 +971,189 @@ def test_indexed_shaping_variants_and_failure_restore_context(
             "[F20] * alternate " in line and "question=1 started Lang=de" in line
             for line in output
         )
+
+
+def quiet_session() -> Session:
+    """Set the rewrite mode so the bare test configuration logs no missing key."""
+    current = session()
+    current.query_rewrite_mode = "salient"
+    return current
+
+
+def printing_visualizer(width: int, *, color: bool = False) -> FlowVisionalizer:
+    class Writer(PrettyWriter):
+        @property
+        def terminal_line_size(self) -> int:
+            return width
+
+    visualizer = FlowVisionalizer(Writer(), include_answer=True)
+    visualizer.use_color = color
+    return visualizer
+
+
+@pytest.mark.parametrize("width", [200, 145, 135, 100, 80])
+def test_settings_wrap_between_entries_at_every_window_width(
+    capsys: pytest.CaptureFixture[str],
+    width: int,
+) -> None:
+    configured = replace(profile(), enable_keyword_action_splitter=True)
+    current = quiet_session()
+
+    def blocks(size: int) -> list[str]:
+        capsys.readouterr()
+        printing_visualizer(size).chart(configured, current)
+        chart = capsys.readouterr().out.splitlines()
+        assert max(map(len, chart[2:])) <= size
+        found: list[str] = []
+        for line in chart[2:]:
+            if re.match(r" *\[F\d+\]", line):
+                found.append(line)
+            elif found and "For each" not in line:
+                found[-1] += " " + line
+        return [" ".join(block.replace("|", " ").split()) for block in found]
+
+    def words(block: str) -> list[str]:
+        return sorted(word for word in block.split() if word != "–" or "off" in block)
+
+    # Whichever layout the width selects, each step keeps its status and values.
+    assert [words(block) for block in blocks(width)] == [
+        words(block) for block in blocks(400)
+    ]
+
+
+def test_settings_of_one_step_share_columns(capsys: pytest.CaptureFixture[str]) -> None:
+    current = quiet_session()
+
+    def settings(width: int, marker: str) -> list[str]:
+        capsys.readouterr()
+        printing_visualizer(width).chart(profile(), current)
+        chart = capsys.readouterr().out.splitlines()
+        first = next(index for index, line in enumerate(chart) if f"[{marker}]" in line)
+        found: list[str] = []
+        for line in chart[first:]:
+            if f"[{marker}]" not in line and line[: line.find("|")].strip():
+                break
+            found.append(line.split("|")[2][1:])
+        return found
+
+    fused = settings(199, "F26")
+    assert (
+        len(
+            {
+                line.index("_weight=") - len(name)
+                for line, name in zip(
+                    fused,
+                    ("vector", "bm25", "graph", "regex"),
+                    strict=True,
+                )
+            }
+        )
+        == 1
+    )
+    main, _, secondary, alternate, wrapped, _ = settings(199, "F24")
+    column = main.index("graph_weight=")
+    assert secondary.index("secondary_query=") == column
+    assert alternate.index("per_language_indexed_query=") == column
+    assert wrapped.index("indexed_queries_alternatives=") == column
+    # A long entry moves to its own line without giving up the other columns.
+    narrow = settings(140, "F24")
+    assert narrow[0].index("graph_weight=") == narrow[2].index("secondary_query=")
+    assert narrow[3].startswith("secondary_guardrail_query_source=")
+
+
+def test_narrower_window_overrides_the_configured_line_size(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def size(fallback: object = None) -> terminal_size:
+        return terminal_size((90, 24))
+
+    monkeypatch.setattr("shutil.get_terminal_size", size)
+    current = quiet_session()
+    capsys.readouterr()
+    printing_visualizer(200).chart(profile(), current)
+    assert max(map(len, capsys.readouterr().out.splitlines()[2:])) < 90
+
+
+def test_wrapped_off_reason_keeps_its_color(capsys: pytest.CaptureFixture[str]) -> None:
+    printing_visualizer(140, color=True).chart(
+        replace(profile(), enable_keyword_action_splitter=True),
+        session(),
+    )
+    output = capsys.readouterr().out
+    assert "\033[38;5;250m– off: alternates disabled for\033[0m" in output
+    assert "\033[38;5;250msplit requests\033[0m" in output
+
+
+def test_values_are_effective_rather_than_raw_session_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = session()
+    monkeypatch.setenv("WEB_SEARCH_MODE", "1")
+    current.enable_query_rewrite = None
+    current.confidence_evaluation = None
+    current.retrieve_mode = "WEB"
+    current.web_fetch_k = 7
+    configured = replace(
+        profile(),
+        enable_query_rewrite=False,
+        enable_rerank=False,
+        confidence_evaluation="llm",
+        retrieval_language_mode="NATIVE",
+    )
+    rows = FlowVisionalizer(wide_writer(), include_answer=True).rows(
+        configured, current
+    )
+    settings = {(row.step.marker, row.variant): row.settings for row in rows}
+    assert settings["F03", ""][:2] == ("query_rewrite=off", "pronoun_subst=true")
+    assert settings["F05", ""] == ("retrieval_language=native",)
+    assert settings["F34", ""] == (
+        "web_search=web_only",
+        "env: WEB_SEARCH_MODE=1",
+        "web_fetch_k=7",
+        "fetch_page_content=snippets only",
+    )
+    assert settings["F42", "overall"] == (
+        "rerank=false",
+        "reranking_query_source=REWRITTEN_QUERY",
+        "web_weight=0.5",
+    )
+    assert settings["F55", ""] == ("confidence_evaluation=llm",)
+
+
+def test_changes_show_only_affected_rows_with_new_status_color(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    visualizer = printing_visualizer(300, color=True)
+    current = quiet_session()
+    enabled = visualizer.rows(profile(), current)
+    disabled = visualizer.rows(replace(profile(), enable_rerank=False), current)
+    capsys.readouterr()
+    visualizer.show_changes(enabled, enabled)
+    assert capsys.readouterr().out == ""
+
+    visualizer.show_changes(enabled, disabled)
+    output = capsys.readouterr().out
+    assert set(re.findall(r"\[(F\d+)\]", output)) == {"F40", "F42", "F43", "F44"}
+    assert "\033[38;5;250m– off: disabled by flow or session\033[0m" in output
+    assert "rerank=false" in output
+
+    visualizer.show_changes(disabled, enabled)
+    output = capsys.readouterr().out
+    assert "\033[38;5;34m✓ scheduled\033[0m" in output
+    assert "\033[38;5;114m? conditional\033[0m" in output
+
+
+def test_plain_output_omits_label_but_reaches_the_log(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    logger = Mock()
+    writer = PrettyWriter(logger)
+    writer.write_plain(
+        "I", "Flow", "[F23] row", display_formatter=lambda text: f"<{text}>"
+    )
+    assert capsys.readouterr().out == "<[F23] row>\n"
+    assert logger.log.call_args.args[1] == "Flow: [F23] row"
+    with PrettyWriter.suppress_info():
+        writer.write_plain("I", "Flow", "hidden")
+    assert capsys.readouterr().out == ""

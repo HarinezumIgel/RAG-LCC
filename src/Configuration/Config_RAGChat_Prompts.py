@@ -129,10 +129,6 @@ Query:
 ### Answer
 """
 
-# Legacy aliases – both point to the unified prompt above
-_PROMPT_CHAT_MISTRAL = _PROMPT_CHAT
-_PROMPT_CHAT_LLAMA = _PROMPT_CHAT
-
 _PROMPT_KEYWORD_ACTION_ANSWER = """Complete user request:
 {user_query}
 
