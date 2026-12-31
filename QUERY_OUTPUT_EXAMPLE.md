@@ -2,8 +2,7 @@
 
 Please note that the **actual output includes more colors**; copying and pasting from the VS Code terminal may reduce it.
 
-First query at debug level **Grounding**, showing the retrieved chunks and the grounding.
-Second query at debug level **Standard**.
+Query is at debug level **Grounding**, showing the retrieved chunks and the grounding.
 You can choose between 18 debug levels to gain insights in the pipeline.
 
 ```text

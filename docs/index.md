@@ -173,6 +173,10 @@ Most RAG stacks optimize only retrieval score. RAG-LCC also optimizes context qu
   CLI transcript of a RAGLoad run, including startup checks, text extraction
   and OCR, chunking, compliance filtering, and index updates.
 
+- [DOC_CLASSIFICATION_OUTPUT_EXAMPLE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/DOC_CLASSIFICATION_OUTPUT_EXAMPLE.md)
+  CLI transcript of a DocClassify run, including startup checks, keyword
+  extraction, compliance filtering, and classified CSV/XLSX output.
+
 - [Gentle tuning showcase for dev.io](https://dev.to/harinezumigel/how-i-tune-rag-pipelines-with-rag-lcc-a-hands-on-local-guide-l8l)
   Beginner-friendly article that explains the RAG-LCC mental model,
   query-output reading, practical tuning paths across all four apps,
@@ -247,6 +251,8 @@ evidence links, not just CLI output; matching text is not proof of accuracy.
   [QUERY_OUTPUT_EXAMPLE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/QUERY_OUTPUT_EXAMPLE.md)
 - Document ingestion output
   [RAG_LOAD_OUTPUT_EXAMPLE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/RAG_LOAD_OUTPUT_EXAMPLE.md)
+- Document classification output
+  [DOC_CLASSIFICATION_OUTPUT_EXAMPLE.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/DOC_CLASSIFICATION_OUTPUT_EXAMPLE.md)
 - Hands-on tour
   [HANDS_ON_TOUR.md](https://github.com/HarinezumIgel/RAG-LCC/blob/main/HANDS_ON_TOUR.md)
 - Legal and compliance notes

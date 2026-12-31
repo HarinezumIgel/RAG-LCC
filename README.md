@@ -107,6 +107,8 @@ See a [Query Output Example](QUERY_OUTPUT_EXAMPLE.md) at standard debug level. P
 
 See the [RAGLoad Output Example](RAG_LOAD_OUTPUT_EXAMPLE.md) for a document-ingestion transcript covering startup checks, text extraction and OCR, chunking, compliance filtering, and index updates.
 
+See the [Document Classification Output Example](DOC_CLASSIFICATION_OUTPUT_EXAMPLE.md) for a DocClassify transcript covering startup checks, keyword extraction, compliance filtering, and classified CSV/XLSX output.
+
 ### Almost everything is a configuration item
 
 The goal of the lab is facilitating quick experimentation. Instead of changing code, you change parameters. Then run and evaluate by having a look at the confidence scores. Note: these scores are determined dynamically by a LLM judge as well as by static scores. There is no comparision with "golden answers". At the highest abstraction level are [orchestration flows](CONFIGURATION_REFERENCE.md#-orchestration-flows-config_orchestratorpy), which define the pipeline flow, and [retrieval strategies](CONFIGURATION_REFERENCE.md#-chunk-selection-strategy), which configure how candidate chunks are selected and passed to the model.
